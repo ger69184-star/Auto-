@@ -1,21 +1,24 @@
 <!DOCTYPE html>
-<html lang="ru">
+<html lang="ru" data-theme="dark">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Auto-Avito — Сканер брендовой одежды и обуви</title>
+  <title>Auto-Avito — Комбайн ресейлера одежды и обуви</title>
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
   <div class="app-layout">
-    <!-- Боковая панель -->
+    <!-- ==================== БОКОВАЯ ПАНЕЛЬ ==================== -->
     <aside class="sidebar">
       <div class="brand-head">
-        <div class="logo-mark">A</div>
-        <div class="logo-texts">
-          <div class="logo-title">Auto-Avito</div>
-          <div class="logo-sub">одежда и обувь · ресейл</div>
+        <div class="brand-left">
+          <div class="logo-mark">A</div>
+          <div class="logo-texts">
+            <div class="logo-title">Auto-Avito <span class="ver-tag">2.0</span></div>
+            <div class="logo-sub">одежда и обувь · ресейл</div>
+          </div>
         </div>
+        <button type="button" id="theme-toggle" class="icon-btn" title="Переключить тему (Тёмная / Светлая)">🌙</button>
       </div>
 
       <nav class="side-nav">
@@ -27,6 +30,10 @@
           <span>✅ Проверка</span>
           <span id="badge-review" class="nav-badge accent">0</span>
         </button>
+        <button class="nav-btn" data-tab="deals">
+          <span>💼 Закуп и контроль</span>
+          <span id="badge-watch" class="nav-badge">0</span>
+        </button>
         <button class="nav-btn" data-tab="filters">
           <span>⚙️ Фильтры</span>
         </button>
@@ -36,11 +43,14 @@
         <button class="nav-btn" data-tab="import">
           <span>⬇️ Импорт ссылок</span>
         </button>
+        <button class="nav-btn" data-tab="logs">
+          <span>📋 Журнал сканов</span>
+        </button>
         <button class="nav-btn" data-tab="settings">
           <span>🛡️ Настройки</span>
         </button>
         <button class="nav-btn" data-tab="stats">
-          <span>📊 Статистика</span>
+          <span>📊 Статистика и маржа</span>
         </button>
       </nav>
 
@@ -52,43 +62,45 @@
       </div>
     </aside>
 
-    <!-- Основная рабочая область -->
+    <!-- ==================== РАБОЧАЯ ОБЛАСТЬ ==================== -->
     <main class="main-area">
       <div class="page-wrap">
 
-        <!-- ==================== ВКЛАДКА 1: РУЧНОЙ СКАН + ЛЕНТА ==================== -->
+        <!-- ВКЛАДКА 1: РУЧНОЙ СКАН + ЛЕНТА -->
         <section id="tab-feed" class="tab active">
           <div class="panel scan-panel">
             <div class="panel-header">
               <div>
                 <h2 class="panel-title">⚡ Ручной скан Avito</h2>
-                <p class="panel-sub">Берёт реальные объявления с Avito, отсеивает реплики/коробки/услуги и раскладывает на одежду и обувь</p>
+                <p class="panel-sub">Забирает целевой ценовой диапазон с Avito, отсеивает реплики/коробки/спам и раскладывает на одежду и обувь</p>
               </div>
               <div class="header-actions">
-                <button id="run-all-filters" class="btn" title="Прогнать все включённые фильтры из вкладки Фильтры">
+                <button type="button" id="run-all-filters" class="btn" title="Прогнать все включённые фильтры">
                   ↻ По всем фильтрам
                 </button>
-                <button id="unlock-avito-top" class="btn warn-outline" title="Открыть реальное окно браузера Edge/Chrome, если Avito просит капчу">
+                <button type="button" id="unlock-avito-top" class="btn warn-outline" title="Открыть окно Edge/Chrome для разового прохождения капчи">
                   🔓 Капча / Куки
                 </button>
               </div>
             </div>
 
-            <!-- Быстрые пресеты реальных запросов -->
             <div class="preset-bar">
-              <span class="preset-label">Быстрый выбор:</span>
+              <span class="preset-label">Быстрые подборки:</span>
               <button type="button" class="chip" data-preset="mix">🔥 Топ-бренды (Одежда + Обувь)</button>
               <button type="button" class="chip" data-preset="clothing">👕 Куртки / Худи / Свитеры</button>
               <button type="button" class="chip" data-preset="footwear">👟 Кроссовки и Ботинки</button>
               <button type="button" class="chip" data-preset="gorp">🏔️ Outdoor (Arc'teryx, TNF, Salomon)</button>
+              <button type="button" class="chip" data-preset="casual">🧥 Casual (Ralph Lauren, Barbour, Lacoste)</button>
               <button type="button" class="chip" data-preset="lux">💎 Люкс (Prada, Balenciaga, Margiela)</button>
             </div>
 
             <form id="manual-scan-form" class="scan-form">
+              <datalist id="brands-datalist"></datalist>
+
               <div class="form-grid-main">
                 <div class="field field-wide">
                   <label for="m-query">Бренды или поисковый запрос (через запятую)</label>
-                  <input id="m-query" type="text" placeholder="Напр.: Nike, New Balance, Stone Island, Carhartt (пусто = авто-подборка одежды и обуви)" />
+                  <input id="m-query" list="brands-datalist" type="text" placeholder="Напр.: Nike, New Balance, Stone Island, Carhartt (пусто = авто-подборка одежды и обуви)" />
                 </div>
                 <div class="field">
                   <label for="m-type">Категория вещей</label>
@@ -113,6 +125,10 @@
                     <option value="samara">Самара</option>
                     <option value="rostov-na-donu">Ростов-на-Дону</option>
                     <option value="voronezh">Воронеж</option>
+                    <option value="tula">Тула</option>
+                    <option value="orel">Орёл</option>
+                    <option value="smolensk">Смоленск</option>
+                    <option value="kaluga">Калуга</option>
                   </select>
                 </div>
               </div>
@@ -152,163 +168,155 @@
                 </div>
               </div>
 
+              <div class="scan-options-row">
+                <label class="inline-check" title="Передавать фильтр Avito Доставки прямо в запрос">
+                  <input type="checkbox" id="m-delivery" />
+                  <span>📦 Только с Avito Доставкой</span>
+                </label>
+                <label class="inline-check" title="Дополнительно искать русское написание бренда (напр. «Стоун Айленд», «Ральф Лорен»)">
+                  <input type="checkbox" id="m-cyrillic" />
+                  <span>🔤 + Русское написание брендов</span>
+                </label>
+              </div>
+
               <div class="scan-submit-row">
                 <button type="submit" id="manual-scan-btn" class="btn primary lg">
                   🔍 Запустить ручной скан Avito
                 </button>
                 <button type="button" id="save-as-filter-btn" class="btn">
-                  💾 Сохранить как фильтр
+                  💾 Сохранить в фильтры
                 </button>
-                <div id="scan-live-hint" class="muted">Анти-мусор активен: реплики, патчи, коробки и размерные ряды отсекаются</div>
+                <span id="scan-live-hint" class="muted">Ценовой фильтр передаётся прямо в URL поиска Avito</span>
               </div>
             </form>
+
+            <!-- Живой прогресс-бар во время скана -->
+            <div id="scan-progress-wrap" class="progress-wrap hidden">
+              <div class="progress-top">
+                <span id="scan-progress-label">Сканируем Avito…</span>
+                <span id="scan-progress-pct">0%</span>
+              </div>
+              <div class="progress-track">
+                <div id="scan-progress-bar" class="progress-fill" style="width:10%"></div>
+              </div>
+            </div>
 
             <div id="scan-report" class="scan-report hidden"></div>
           </div>
 
-          <!-- Панель фильтрации уже найденной ленты -->
+          <!-- Панель фильтрации ленты -->
           <div class="feed-toolbar">
-            <div class="seg-group" id="cat-tabs">
-              <button type="button" class="seg-btn active" data-cat="">Все</button>
-              <button type="button" class="seg-btn" data-cat="clothing">👕 Одежда</button>
-              <button type="button" class="seg-btn" data-cat="footwear">👟 Обувь</button>
+            <div class="toolbar-left">
+              <div class="seg-group" id="cat-tabs">
+                <button type="button" class="seg-btn active" data-cat="">Все</button>
+                <button type="button" class="seg-btn" data-cat="clothing">👕 Одежда</button>
+                <button type="button" class="seg-btn" data-cat="footwear">👟 Обувь</button>
+              </div>
+              <button type="button" id="toggle-delivery-feed" class="chip-toggle" title="Показать лоты с Avito Доставкой">📦 Доставка</button>
+              <button type="button" id="toggle-drop-feed" class="chip-toggle" title="Показать лоты, где продавец снизил цену">📉 Скидка</button>
             </div>
 
             <div class="feed-filters">
-              <input id="search" type="text" placeholder="Фильтр по ленте (бренд, вещь, город)…" />
+              <input id="search" type="text" placeholder="Поиск по ленте (вещь, город, р-р)…" />
+              <select id="filter-brand">
+                <option value="">Все бренды</option>
+              </select>
               <select id="filter-status">
                 <option value="">Все статусы</option>
                 <option value="new">Новые</option>
-                <option value="authentic">Подлинные</option>
-                <option value="fake">Подделка</option>
-                <option value="bought">Куплено</option>
+                <option value="watch">⭐ На контроле</option>
+                <option value="authentic">✓ Подлинные</option>
+                <option value="bought">🛒 Куплено</option>
+                <option value="sold">💰 Продано</option>
+                <option value="fake">✕ Подделка</option>
                 <option value="skipped">Пропущено</option>
               </select>
               <select id="sort">
                 <option value="score">По выгоде ↓</option>
+                <option value="profit">По чистой марже 💰</option>
                 <option value="new">Сначала новые</option>
                 <option value="price_asc">Дешевле ↑</option>
                 <option value="price_desc">Дороже ↓</option>
               </select>
-              <button id="export-csv" class="btn" title="Скачать таблицу для Excel">⬇ CSV</button>
-              <button id="clear-feed" class="btn danger-outline" title="Очистить найденные объявления">🗑️</button>
+              <button type="button" id="export-csv" class="btn" title="Выгрузить таблицу для Excel">⬇ CSV</button>
+              <button type="button" id="clear-feed" class="btn danger-outline" title="Очистить объявления">🗑️</button>
             </div>
           </div>
 
           <div id="feed" class="cards-grid"></div>
         </section>
 
-        <!-- ==================== ВКЛАДКА 2: ПРОВЕРКА ПОДЛИННОСТИ ==================== -->
+        <!-- ВКЛАДКА 2: БЫСТРАЯ ПРОВЕРКА ПОДЛИННОСТИ -->
         <section id="tab-review" class="tab">
           <div class="page-head">
             <div>
               <h1>Проверка подлинности</h1>
-              <p class="muted">Новые объявления со статусом «Новое», отсортированные по потенциалу выгоды</p>
+              <p class="muted">Очередь новых лотов. Нажмите на фото для осмотра бирок и расчёта маржи</p>
             </div>
             <div class="header-actions">
-              <span id="review-count" class="pill-info"></span>
+              <span id="review-count" class="pill-info">К проверке: 0</span>
             </div>
           </div>
+
+          <div class="hotkey-bar">
+            <span>⌨️ Быстрые клавиши (верхняя карточка):</span>
+            <kbd>1</kbd> Оригинал
+            <kbd>2</kbd> Паль
+            <kbd>3</kbd> На контроль
+            <kbd>4</kbd> Скип
+            <kbd>Space</kbd> Осмотр фото
+            <kbd>O</kbd> Открыть Avito
+          </div>
+
           <div id="review" class="cards-grid"></div>
         </section>
 
-        <!-- ==================== ВКЛАДКА 3: ФИЛЬТРЫ ==================== -->
+        <!-- ВКЛАДКА 3: ЗАКУП И КОНТРОЛЬ -->
+        <section id="tab-deals" class="tab">
+          <div class="page-head">
+            <div>
+              <h1>Закуп, торг и продажи</h1>
+              <p class="muted">Объявления со статусами «⭐ На контроле», «✓ Подлинное», «🛒 Куплено» и «💰 Продано»</p>
+            </div>
+            <div class="seg-group" id="deals-tabs">
+              <button type="button" class="seg-btn active" data-dstatus="watch">⭐ На контроле</button>
+              <button type="button" class="seg-btn" data-dstatus="authentic">✓ Подлинные</button>
+              <button type="button" class="seg-btn" data-dstatus="bought">🛒 Куплено</button>
+              <button type="button" class="seg-btn" data-dstatus="sold">💰 Продано</button>
+            </div>
+          </div>
+          <div id="deals-grid" class="cards-grid"></div>
+        </section>
+
+        <!-- ВКЛАДКА 4: ФИЛЬТРЫ -->
         <section id="tab-filters" class="tab">
           <div class="page-head">
             <div>
               <h1>Сохранённые фильтры</h1>
-              <p class="muted">Настройте постоянные подборки брендов и цен для быстрого запуска в один клик</p>
+              <p class="muted">Готовые поисковые пресеты с лимитами цены и категорией вещей</p>
             </div>
             <div class="header-actions">
-              <button id="run-filters-tab" class="btn">↻ Запустить все</button>
-              <button id="new-filter" class="btn primary">+ Создать фильтр</button>
+              <button type="button" id="run-filters-tab" class="btn">↻ Запустить все</button>
+              <button type="button" id="new-filter" class="btn primary">+ Создать фильтр</button>
             </div>
           </div>
-
           <div id="filters" class="filter-list"></div>
-
-          <!-- Модальное окно фильтра -->
-          <div id="filter-modal" class="modal hidden">
-            <div class="modal-box">
-              <h2 id="filter-modal-title">Новый фильтр</h2>
-              <form id="filter-form" class="form-stack">
-                <input type="hidden" id="f-id" />
-                <div class="field">
-                  <label for="f-name">Название фильтра</label>
-                  <input id="f-name" required placeholder="Напр.: Куртки Stone Island и Carhartt" />
-                </div>
-                <div class="form-grid-2">
-                  <div class="field">
-                    <label for="f-type">Категория вещей</label>
-                    <select id="f-type">
-                      <option value="both">👕 + 👟 Одежда и обувь</option>
-                      <option value="clothing">👕 Только одежда</option>
-                      <option value="footwear">👟 Только обувь</option>
-                    </select>
-                  </div>
-                  <div class="field">
-                    <label for="f-region">Регион Avito</label>
-                    <input id="f-region" placeholder="all / moskva / sankt-peterburg" value="all" />
-                  </div>
-                </div>
-                <div class="field">
-                  <label for="f-brands">Бренды (через запятую — каждый сканируется отдельно)</label>
-                  <input id="f-brands" placeholder="Stone Island, Carhartt, Nike, New Balance" />
-                </div>
-                <div class="field">
-                  <label for="f-inc">Уточняющие слова (необязательно, через запятую)</label>
-                  <input id="f-inc" placeholder="куртка, худи, кроссовки" />
-                </div>
-                <div class="field">
-                  <label for="f-exc">Стоп-слова (исключать, через запятую)</label>
-                  <input id="f-exc" placeholder="реплика, копия, паль, дефект" />
-                </div>
-                <div class="form-grid-2">
-                  <div class="field">
-                    <label for="f-min">Цена от, ₽</label>
-                    <input id="f-min" type="number" min="0" placeholder="500" />
-                  </div>
-                  <div class="field">
-                    <label for="f-max">Цена до, ₽</label>
-                    <input id="f-max" type="number" min="0" placeholder="10000" />
-                  </div>
-                </div>
-                <div class="form-grid-2">
-                  <div class="field">
-                    <label for="f-size">Размер (необязательно)</label>
-                    <input id="f-size" placeholder="M, L, 42" />
-                  </div>
-                  <div class="field">
-                    <label for="f-cond">Состояние</label>
-                    <select id="f-cond">
-                      <option value="any">Любое</option>
-                      <option value="new">Только новое / с биркой</option>
-                    </select>
-                  </div>
-                </div>
-                <div class="modal-actions">
-                  <button type="button" id="filter-cancel" class="btn">Отмена</button>
-                  <button type="submit" class="btn primary">Сохранить фильтр</button>
-                </div>
-              </form>
-            </div>
-          </div>
         </section>
 
-        <!-- ==================== ВКЛАДКА 4: ПОИСК ПО ФОТО ==================== -->
+        <!-- ВКЛАДКА 5: ПОИСК ПО ФОТО -->
         <section id="tab-photo" class="tab">
           <div class="page-head">
             <div>
-              <h1>Поиск по фото (pHash)</h1>
-              <p class="muted">Загрузите фото вещи или укажите ссылку — найдём ту же самую вещь среди собранных объявлений Avito</p>
+              <h1>Поиск дублей по фото (pHash)</h1>
+              <p class="muted">Перетащите файл, вставьте скриншот клавишами <b>Ctrl+V</b> или укажите ссылку на фото</p>
             </div>
           </div>
 
           <div class="panel narrow-panel form-stack">
             <div class="drop" id="drop">
               <input type="file" id="photo-file" accept="image/*" />
-              <div class="drop-title">📷 Перетащите фото сюда или нажмите для выбора файла</div>
-              <div class="muted">JPG, PNG, WEBP</div>
+              <div class="drop-title">📷 Перетащите фото сюда, нажмите для выбора или нажмите Ctrl+V</div>
+              <div class="muted">Сравнивает фото со всеми собранными объявлениями в 8 потоков</div>
             </div>
 
             <img id="photo-preview" class="photo-preview hidden" alt="Превью фото" />
@@ -321,19 +329,19 @@
             <div class="form-grid-2">
               <div class="field">
                 <label for="photo-threshold">
-                  Порог расстояния Хэмминга: <strong id="photo-threshold-val">12</strong> (0 = копия, ≤12 = похоже)
+                  Порог расстояния Хэмминга: <strong id="photo-threshold-val">12</strong> (0 = копия, ≤12 = та же вещь)
                 </label>
                 <input type="range" id="photo-threshold" min="2" max="22" value="12" />
               </div>
               <div class="field">
-                <label for="photo-filter">Искать внутри фильтра</label>
+                <label for="photo-filter">Фильтр базы</label>
                 <select id="photo-filter"><option value="">Все собранные лоты</option></select>
               </div>
             </div>
 
             <div class="header-actions">
-              <button id="photo-search-btn" class="btn primary">🔍 Искать похожие объявления</button>
-              <button id="recompute-btn" class="btn">🔄 Досчитать хеши фото у лотов</button>
+              <button type="button" id="photo-search-btn" class="btn primary">🔍 Найти похожие объявления</button>
+              <button type="button" id="recompute-btn" class="btn">🔄 Досчитать хеши фото в базе</button>
             </div>
 
             <div id="photo-result" class="result-box"></div>
@@ -342,12 +350,12 @@
           <div id="photo-cards" class="cards-grid" style="margin-top:18px"></div>
         </section>
 
-        <!-- ==================== ВКЛАДКА 5: ИМПОРТ ==================== -->
+        <!-- ВКЛАДКА 6: ИМПОРТ -->
         <section id="tab-import" class="tab">
           <div class="page-head">
             <div>
               <h1>Импорт объявлений</h1>
-              <p class="muted">Вставьте прямые ссылки на объявления Avito (по одной в строке), JSON или CSV</p>
+              <p class="muted">Вставьте прямые ссылки на карточки Avito (по одной на строку), JSON или CSV</p>
             </div>
           </div>
 
@@ -357,27 +365,43 @@
               <textarea id="import-text" rows="9" placeholder="https://www.avito.ru/moskva/odezhda_obuv_aksessuary/...&#10;https://www.avito.ru/sankt-peterburg/odezhda_obuv_aksessuary/..."></textarea>
             </div>
             <div class="header-actions">
-              <button id="import-btn" class="btn primary">⬇️ Загрузить и оценить</button>
+              <button type="button" id="import-btn" class="btn primary">⬇️ Загрузить, подтянуть фото и оценить</button>
             </div>
             <div id="import-result" class="result-box"></div>
           </div>
         </section>
 
-        <!-- ==================== ВКЛАДКА 6: НАСТРОЙКИ ==================== -->
+        <!-- ВКЛАДКА 7: ЖУРНАЛ СКАНОВ -->
+        <section id="tab-logs" class="tab">
+          <div class="page-head">
+            <div>
+              <h1>Журнал сканирований</h1>
+              <p class="muted">История запросов к Avito, использованный движок и статистика отсева мусора</p>
+            </div>
+            <div class="header-actions">
+              <button type="button" id="refresh-logs-btn" class="btn">↻ Обновить</button>
+            </div>
+          </div>
+          <div class="panel">
+            <div id="scan-logs-box" class="logs-table-wrap"></div>
+          </div>
+        </section>
+
+        <!-- ВКЛАДКА 8: НАСТРОЙКИ -->
         <section id="tab-settings" class="tab">
           <div class="page-head">
             <div>
               <h1>Настройки сканера</h1>
-              <p class="muted">Локальная конфигурация (<code>data/settings.json</code>) без аккаунтов и облаков</p>
+              <p class="muted">Все настройки сохраняются локально в <code>data/settings.json</code></p>
             </div>
             <div class="header-actions">
-              <button id="save-settings" class="btn primary">💾 Сохранить настройки</button>
+              <button type="button" id="save-settings" class="btn primary">💾 Сохранить настройки</button>
             </div>
           </div>
 
           <div class="settings-layout">
             <div class="panel form-stack">
-              <h3 class="section-title">Параметры обхода Avito</h3>
+              <h3 class="section-title">Параметры парсинга и экономики</h3>
               <div class="form-grid-2">
                 <div class="field">
                   <label for="set-region">Регион по умолчанию</label>
@@ -400,6 +424,17 @@
                 </div>
               </div>
 
+              <div class="form-grid-2">
+                <div class="field">
+                  <label for="set-commission">Комиссия продажи / доставки, % (для расчёта маржи)</label>
+                  <input id="set-commission" type="number" min="0" max="40" step="0.5" />
+                </div>
+                <div class="field">
+                  <label for="set-interval">Интервал авто-скана (мин)</label>
+                  <input id="set-interval" type="number" min="2" max="180" />
+                </div>
+              </div>
+
               <div class="field">
                 <label for="set-engine">Движок подключения к Avito</label>
                 <select id="set-engine">
@@ -412,8 +447,16 @@
               <label class="check-card">
                 <input type="checkbox" id="set-strict" />
                 <div>
-                  <div class="check-title">Строгий отсев мусора и аксессуаров</div>
+                  <div class="check-title">Строгий отсев мусора и нецелевых аксессуаров</div>
                   <div class="muted">Отсекать реплики, байеров, пустые коробки, детские вещи и оставлять только одежду и обувь</div>
+                </div>
+              </label>
+
+              <label class="check-card">
+                <input type="checkbox" id="set-cyrillic" />
+                <div>
+                  <div class="check-title">Искать русские написания брендов по умолчанию</div>
+                  <div class="muted">Автоматически добавлять запросы вроде «Стоун Айленд», «Нью Баланс», «Ральф Лорен»</div>
                 </div>
               </label>
 
@@ -421,21 +464,16 @@
                 <input type="checkbox" id="set-autoscan" />
                 <div>
                   <div class="check-title">Фоновый авто-скан включённых фильтров по расписанию</div>
-                  <div class="muted">По умолчанию выключен, чтобы не нагружать сеть без вашей команды</div>
+                  <div class="muted">По умолчанию выключен — работает только когда вы сами его включите</div>
                 </div>
               </label>
-
-              <div class="field" style="max-width:280px">
-                <label for="set-interval">Интервал авто-скана (минут)</label>
-                <input id="set-interval" type="number" min="2" max="180" />
-              </div>
             </div>
 
             <div class="panel form-stack">
-              <h3 class="section-title">Антибот, Куки и Прокси</h3>
+              <h3 class="section-title">Антибот, Прокси и Чёрный список продавцов</h3>
               <p class="muted">
-                Если Avito временно ограничил ваш IP (ошибка 429 / 439), нажмите кнопку ниже — откроется окно вашего
-                Edge/Chrome, где достаточно один раз пройти проверку. Куки автоматически сохранятся в <code>data/avito_cookies.json</code>.
+                Если Avito ограничил IP (ошибки 429 / 439), нажмите кнопку ниже — откроется окно вашего Edge/Chrome.
+                Пройдите капчу один раз, и куки сохранятся в <code>data/avito_cookies.json</code>.
               </p>
               <div>
                 <button type="button" id="unlock-avito-settings" class="btn warn-outline">
@@ -443,25 +481,30 @@
                 </button>
               </div>
 
-              <div class="field" style="margin-top:8px">
-                <label for="set-proxies">Список прокси (необязательно, по одному на строку)</label>
-                <textarea id="set-proxies" rows="6" placeholder="http://user:pass@1.2.3.4:8080&#10;socks5://user:pass@5.6.7.8:1080"></textarea>
+              <div class="field">
+                <label for="set-proxies">Прокси (необязательно, по одному на строку)</label>
+                <textarea id="set-proxies" rows="5" placeholder="http://user:pass@1.2.3.4:8080&#10;socks5://user:pass@5.6.7.8:1080"></textarea>
               </div>
 
               <div class="header-actions">
                 <button type="button" id="test-proxies" class="btn">Проверить прокси</button>
               </div>
               <div id="proxy-result" class="result-box"></div>
+
+              <div class="field">
+                <label for="set-blocked-sellers">Чёрный список продавцов (по одному в строке)</label>
+                <textarea id="set-blocked-sellers" rows="4" placeholder="Имена магазинов пали, которые нужно скрывать"></textarea>
+              </div>
             </div>
           </div>
         </section>
 
-        <!-- ==================== ВКЛАДКА 7: СТАТИСТИКА ==================== -->
+        <!-- ВКЛАДКА 9: СТАТИСТИКА И МАРЖА -->
         <section id="tab-stats" class="tab">
           <div class="page-head">
             <div>
-              <h1>Статистика базы</h1>
-              <p class="muted">Сводка по найденной одежде, обуви и проверенным объявлениям</p>
+              <h1>Статистика и экономика ресейла</h1>
+              <p class="muted">Аналитика по одежде и обуви, топ брендов в базе, вложения и чистая прибыль</p>
             </div>
           </div>
           <div id="stats" class="stats-grid"></div>
@@ -469,6 +512,91 @@
 
       </div>
     </main>
+  </div>
+
+  <!-- ==================== МОДАЛКА СОЗДАНИЯ/РЕДАКТИРОВАНИЯ ФИЛЬТРА ==================== -->
+  <div id="filter-modal" class="modal hidden">
+    <div class="modal-box">
+      <div class="modal-head">
+        <h2 id="filter-modal-title">Новый фильтр</h2>
+        <button type="button" class="icon-btn" data-close-modal="filter-modal">✕</button>
+      </div>
+      <form id="filter-form" class="form-stack">
+        <input type="hidden" id="f-id" />
+        <div class="field">
+          <label for="f-name">Название фильтра</label>
+          <input id="f-name" required placeholder="Напр.: Куртки Stone Island и Carhartt" />
+        </div>
+        <div class="form-grid-2">
+          <div class="field">
+            <label for="f-type">Категория вещей</label>
+            <select id="f-type">
+              <option value="both">👕 + 👟 Одежда и обувь</option>
+              <option value="clothing">👕 Только одежда</option>
+              <option value="footwear">👟 Только обувь</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="f-region">Регион Avito</label>
+            <input id="f-region" placeholder="all / moskva / sankt-peterburg / bryansk" value="all" />
+          </div>
+        </div>
+        <div class="field">
+          <label for="f-brands">Бренды (через запятую — каждый обходится отдельным запросом)</label>
+          <input id="f-brands" placeholder="Stone Island, Carhartt, Nike, New Balance" />
+        </div>
+        <div class="field">
+          <label for="f-inc">Уточняющие слова (необязательно)</label>
+          <input id="f-inc" placeholder="куртка, худи, кроссовки" />
+        </div>
+        <div class="field">
+          <label for="f-exc">Стоп-слова (через запятую)</label>
+          <input id="f-exc" placeholder="реплика, копия, паль, дефект" />
+        </div>
+        <div class="form-grid-2">
+          <div class="field">
+            <label for="f-min">Цена от, ₽</label>
+            <input id="f-min" type="number" min="0" placeholder="500" />
+          </div>
+          <div class="field">
+            <label for="f-max">Цена до, ₽</label>
+            <input id="f-max" type="number" min="0" placeholder="10000" />
+          </div>
+        </div>
+        <div class="form-grid-2">
+          <div class="field">
+            <label for="f-size">Размер</label>
+            <input id="f-size" placeholder="M, L, 42" />
+          </div>
+          <div class="field">
+            <label for="f-cond">Состояние</label>
+            <select id="f-cond">
+              <option value="any">Любое</option>
+              <option value="new">Только новое / с биркой</option>
+            </select>
+          </div>
+        </div>
+        <label class="inline-check">
+          <input type="checkbox" id="f-delivery" />
+          <span>📦 Искать только с Avito Доставкой</span>
+        </label>
+        <div class="modal-actions">
+          <button type="button" class="btn" data-close-modal="filter-modal">Отмена</button>
+          <button type="submit" class="btn primary">Сохранить фильтр</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ==================== МОДАЛКА ДЕТАЛЬНОГО ОСМОТРА И КАЛЬКУЛЯТОРА МАРЖИ ==================== -->
+  <div id="inspect-modal" class="modal hidden">
+    <div class="modal-box modal-wide">
+      <div class="modal-head">
+        <h2 id="ins-title">Осмотр объявления</h2>
+        <button type="button" class="icon-btn" data-close-modal="inspect-modal">✕</button>
+      </div>
+      <div id="inspect-body" class="inspect-grid"></div>
+    </div>
   </div>
 
   <div id="toast" class="toast hidden"></div>

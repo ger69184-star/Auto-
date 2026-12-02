@@ -1,4 +1,4 @@
-"""Pydantic-модели для входных данных API."""
+"""Pydantic-схемы входных данных API."""
 from typing import Optional
 
 from pydantic import BaseModel, Field
@@ -15,6 +15,7 @@ class FilterCreate(BaseModel):
     size: str = ""
     region: str = "all"
     condition: str = "any"  # any | new | used
+    only_delivery: bool = False
     enabled: bool = True
 
 
@@ -29,15 +30,18 @@ class FilterUpdate(BaseModel):
     size: Optional[str] = None
     region: Optional[str] = None
     condition: Optional[str] = None
+    only_delivery: Optional[bool] = None
     enabled: Optional[bool] = None
 
 
 class ListingUpdate(BaseModel):
-    status: Optional[str] = None
+    status: Optional[str] = None  # new | watch | authentic | fake | bought | sold | skipped
     note: Optional[str] = None
     brand: Optional[str] = None
     category: Optional[str] = None
+    size: Optional[str] = None
     price: Optional[int] = None
+    target_price: Optional[int] = None
     title: Optional[str] = None
     filter_id: Optional[int] = None
 
@@ -48,7 +52,6 @@ class ImportRequest(BaseModel):
 
 
 class ScanManual(BaseModel):
-    """Параметры ручного скана Avito прямо из панели сканирования."""
     query: str = ""
     item_type: str = "both"  # both | clothing | footwear
     exclude_keywords: str = ""
@@ -57,4 +60,10 @@ class ScanManual(BaseModel):
     size: str = ""
     region: str = "all"
     pages: int = 1
-    sort_avito: str = "date"  # date (s=104) | price_asc (s=1) | default
+    sort_avito: str = "date"  # date | price_asc | default
+    only_delivery: bool = False
+    expand_cyrillic: Optional[bool] = None
+
+
+class BlacklistSellerRequest(BaseModel):
+    seller: str

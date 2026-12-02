@@ -1,16 +1,16 @@
 """
-Парсер и сканер Avito (Одежда + Обувь).
+Парсер и сканер Avito (👕 Одежда + 👟 Обувь).
 
-Особенности:
-  * Корректные URL категории Avito (`odezhda_obuv_aksessuary`) и регионов (`all`, `moskva`, ...).
-  * Раздельный обход брендов/запросов (без склейки через запятую, ломающей поиск Avito).
-  * Двухуровневый движок: быстрый Chrome TLS (curl_cffi + куки) -> автоматический фолбэк
-    на установленный в системе браузер Microsoft Edge / Google Chrome / Chromium (Playwright)
-    с сохранением профиля и кук при HTTP 429 / 439 / капче.
-  * Строгий отсев мусора (реплики, байеры, размерные ряды, коробки/пакеты/патчи, услуги)
-    и классификация каждого объявления на 👕 Одежду и 👟 Обувь.
+Улучшения:
+  * Передача pmin/pmax прямо в поисковый URL Avito — вся выдача на странице сразу попадает в целевой бюджет!
+  * Сбор полной галереи фотографий (все слайды из карточки + детальной страницы) для проверки бирок и швов.
+  * Извлечение значка «Avito Доставка», имени и рейтинга продавца.
+  * Опциональный добор русских написаний брендов («Стоун Айленд», «Нью Баланс», «Ральф Лорен»).
+  * Колбэк живого прогресса по шагам для отображения статус-бара в UI.
+  * Chrome TLS (curl_cffi + куки) -> авто-переключение на системный Microsoft Edge / Chrome (Playwright).
 """
 import asyncio
+from collections.abc import Callable
 import json
 import logging
 import random
@@ -27,6 +27,7 @@ from app import fetcher, settings
 from app.config import (
     AVITO_BASE,
     AVITO_CATEGORY_ALL,
+    BRAND_CYRILLIC_EQUIV,
     BROWSER_PROFILE_DIR,
     DEFAULT_CLOTHING_QUERIES,
     DEFAULT_FOOTWEAR_QUERIES,
@@ -39,6 +40,7 @@ from app.matcher import (
     FOOTWEAR_KEYWORDS,
     classify_item_type,
     detect_brand,
+    detect_nuances,
     extract_size,
     is_junk_listing,
 )
@@ -46,6 +48,8 @@ from app.matcher import (
 log = logging.getLogger("avito")
 
 _BROWSER_LOCK = threading.Lock()
+ITEM_HREF_RE = re.compile(r"_\d{7,}(?:[/?#]|$)")
+HTTP_URL_RE = re.compile(r"https?://[^\s,\"'<>]+")
 
 STEALTH_INIT_SCRIPT = """
 Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
@@ -72,15 +76,14 @@ def _extract_id_from_url(url: str) -> str:
 def _price_from_text(text: str) -> Optional[int]:
     if not text:
         return None
-    # Сначала ищем первую сумму перед знаком валюты (чтобы не склеить новую и старую перечёркнутую цену)
     m = re.search(r"(\d[\d\s\xa0\u2009\u202f]{0,12})\s*(?:₽|руб\.?|р\.)", text, re.IGNORECASE)
     if m:
         digits = re.sub(r"[^\d]", "", m.group(1))
         return int(digits) if digits else None
-    # Если это число из meta content="4500"
-    m2 = re.match(r"^\s*(\d+)(?:\.\d+)?\s*$", text)
+    m2 = re.match(r"^\s*(\d[\d\s\xa0\u2009\u202f]{0,9})(?:\.\d+)?\s*$", text)
     if m2:
-        return int(m2.group(1))
+        digits = re.sub(r"[^\d]", "", m2.group(1))
+        return int(digits) if digits else None
     digits = re.sub(r"[^\d]", "", text)
     return int(digits) if digits and len(digits) <= 7 else None
 
@@ -89,32 +92,51 @@ def _clean_text(node) -> str:
     return re.sub(r"\s+", " ", node.get_text(" ", strip=True)).strip() if node else ""
 
 
-def _extract_card_image(card) -> str:
-    # 1) Слайдер фото Avito: li[data-marker^="slider-image/image-https://..."]
-    slider_li = card.select_one('[data-marker^="slider-image/image-"]')
-    if slider_li:
-        dm = slider_li.get("data-marker") or ""
+def _extract_card_images(card) -> list[str]:
+    """Собирает все доступные фото из слайдера карточки Avito (до 8 штук)."""
+    urls: list[str] = []
+
+    def _add(u: str):
+        u = u.strip()
+        if u.startswith("//"):
+            u = "https:" + u
+        if not u.startswith("http") or u.endswith(".svg") or "data:" in u:
+            return
+        if u not in urls:
+            urls.append(u)
+
+    # 1) Все элементы слайдера li[data-marker^="slider-image/image-https://..."]
+    for li in card.select('[data-marker^="slider-image/image-"]'):
+        dm = li.get("data-marker") or ""
         idx = dm.find("http")
         if idx != -1:
-            return dm[idx:].strip()
+            _add(dm[idx:])
 
-    # 2) Обычные теги img (srcset -> самое крупное, иначе src)
+    # 2) Теги img (берём максимальное разрешение из srcset либо src)
     for img in card.select("img"):
         srcset = (img.get("srcset") or "").strip()
         if srcset:
-            parts = [p.strip().split(" ")[0] for p in srcset.split(",") if p.strip()]
-            for candidate in reversed(parts):
-                if candidate.startswith("http") or candidate.startswith("//"):
-                    return ("https:" + candidate) if candidate.startswith("//") else candidate
+            found_urls = HTTP_URL_RE.findall(srcset)
+            if found_urls:
+                _add(found_urls[-1])
+                continue
         for attr in ("src", "data-src"):
             val = (img.get(attr) or "").strip()
-            if not val or val.startswith("data:") or val.endswith(".svg"):
-                continue
-            if val.startswith("//"):
-                return "https:" + val
-            if val.startswith("http"):
-                return val
-    return ""
+            if val:
+                _add(val)
+
+    return urls[:8]
+
+
+def _find_item_link(card):
+    link = card.select_one('a[data-marker="item-title"]') or card.select_one('a[itemprop="url"]')
+    if link and link.get("href"):
+        return link
+    for a in card.select("a[href]"):
+        href = a.get("href") or ""
+        if ITEM_HREF_RE.search(href):
+            return a
+    return None
 
 
 def _parse_search_html(html: str, base_url: str = AVITO_BASE) -> list[dict]:
@@ -130,16 +152,10 @@ def _parse_search_html(html: str, base_url: str = AVITO_BASE) -> list[dict]:
             if card.get("data-marker") == "item-sold":
                 continue
 
-            link = (
-                card.select_one('a[data-marker="item-title"]')
-                or card.select_one('a[itemprop="url"]')
-                or card.select_one('a[href*="_"]')
-            )
+            link = _find_item_link(card)
             if not link:
                 continue
             href = (link.get("href") or "").strip()
-            if not href:
-                continue
             url = urljoin(base_url, href).split("?")[0]
             ext_id = card.get("data-item-id") or _extract_id_from_url(url)
             if not ext_id:
@@ -170,7 +186,8 @@ def _parse_search_html(html: str, base_url: str = AVITO_BASE) -> list[dict]:
             params_node = card.select_one('[data-marker="item-specific-params"]')
             params = _clean_text(params_node)
 
-            image_url = _extract_card_image(card)
+            images = _extract_card_images(card)
+            image_url = images[0] if images else ""
 
             loc_node = (
                 card.select_one('[data-marker="item-address"]')
@@ -181,8 +198,22 @@ def _parse_search_html(html: str, base_url: str = AVITO_BASE) -> list[dict]:
             date_node = card.select_one('[data-marker="item-date"]')
             posted_at = _clean_text(date_node)
 
-            seller_node = card.select_one('[class*="iva-item-sellerInfo"]')
+            seller_node = (
+                card.select_one('[data-marker*="seller-info/name"]')
+                or card.select_one('[class*="iva-item-sellerInfo"] a')
+            )
             seller = _clean_text(seller_node)
+
+            rating_node = (
+                card.select_one('[data-marker="seller-rating/score"]')
+                or card.select_one('[class*="SellerRating"]')
+            )
+            seller_rating = _clean_text(rating_node)
+
+            has_delivery = bool(
+                card.select_one('[data-marker*="delivery"]')
+                or "доставк" in _clean_text(card.select_one('[class*="delivery"]')).lower()
+            )
 
             results.append({
                 "source": "avito",
@@ -193,13 +224,16 @@ def _parse_search_html(html: str, base_url: str = AVITO_BASE) -> list[dict]:
                 "price": price,
                 "url": url,
                 "image_url": image_url,
+                "images": images,
                 "location": location,
                 "seller": seller,
+                "seller_rating": seller_rating,
+                "has_delivery": has_delivery,
                 "posted_at": posted_at,
                 "image_hash": "",
             })
         except Exception as e:  # noqa: BLE001
-            log.debug("Пропуск карточки при разборе: %s", e)
+            log.debug("Пропуск карточки: %s", e)
             continue
 
     if not results:
@@ -209,9 +243,7 @@ def _parse_search_html(html: str, base_url: str = AVITO_BASE) -> list[dict]:
 
 
 def _parse_embedded_json(html: str, base_url: str) -> list[dict]:
-    """Резервный парсер JSON-состояния (__initialData__), если Avito отдал SPA-разметку."""
     found: list[dict] = []
-    # Ищем блоки URL-encoded или обычного JSON с urlPath и priceDetailed
     candidates: list[str] = []
     for m in re.finditer(r'window\.__initialData__\s*=\s*"([^"]+)"', html):
         try:
@@ -229,14 +261,16 @@ def _parse_embedded_json(html: str, base_url: str) -> list[dict]:
                 pd = obj.get("priceDetailed")
                 if isinstance(pd, dict):
                     price_val = pd.get("value")
-                img_url = ""
+                images: list[str] = []
                 imgs = obj.get("images")
-                if isinstance(imgs, list) and imgs and isinstance(imgs[0], dict):
-                    # берём самое большое разрешение из словаря картинок
-                    vals = [v for v in imgs[0].values() if isinstance(v, str) and v.startswith("http")]
-                    if vals:
-                        img_url = vals[-1]
+                if isinstance(imgs, list):
+                    for im_dict in imgs[:8]:
+                        if isinstance(im_dict, dict):
+                            vals = [v for v in im_dict.values() if isinstance(v, str) and v.startswith("http")]
+                            if vals and vals[-1] not in images:
+                                images.append(vals[-1])
                 geo = obj.get("geo") if isinstance(obj.get("geo"), dict) else {}
+                has_deliv = bool(obj.get("delivery") or obj.get("hasDelivery"))
                 found.append({
                     "source": "avito",
                     "external_id": str(obj["id"]),
@@ -245,9 +279,12 @@ def _parse_embedded_json(html: str, base_url: str) -> list[dict]:
                     "params": "",
                     "price": int(price_val) if isinstance(price_val, (int, float)) else None,
                     "url": urljoin(base_url, str(obj["urlPath"])).split("?")[0],
-                    "image_url": img_url,
+                    "image_url": images[0] if images else "",
+                    "images": images,
                     "location": str(geo.get("formattedAddress") or ""),
                     "seller": "",
+                    "seller_rating": "",
+                    "has_delivery": has_deliv,
                     "posted_at": "",
                     "image_hash": "",
                 })
@@ -260,20 +297,34 @@ def _parse_embedded_json(html: str, base_url: str) -> list[dict]:
 
     for raw in candidates:
         try:
-            data = json.loads(raw)
-            _walk(data)
+            _walk(json.loads(raw))
         except Exception:
             continue
 
     return found
 
 
-def _build_avito_search_url(region: str, query: str, sort_avito: str = "date", page: int = 1) -> str:
+def _build_avito_search_url(
+    region: str,
+    query: str,
+    sort_avito: str = "date",
+    page: int = 1,
+    min_price: int | None = None,
+    max_price: int | None = None,
+    only_delivery: bool = False,
+) -> str:
     reg = normalize_region(region)
     base = f"{AVITO_BASE}/{reg}/{AVITO_CATEGORY_ALL}"
     params: list[str] = []
     if reg != "all":
         params.append("cd=1")
+    if only_delivery:
+        params.append("d=1")
+    # Отсекаем 1-рублёвый мусор прямо на стороне поиска Avito
+    eff_min = max(300, int(min_price)) if min_price else 300
+    params.append(f"pmin={eff_min}")
+    if max_price and int(max_price) > 0:
+        params.append(f"pmax={int(max_price)}")
     if query.strip():
         params.append(f"q={quote(query.strip())}")
     if sort_avito == "date":
@@ -282,7 +333,7 @@ def _build_avito_search_url(region: str, query: str, sort_avito: str = "date", p
         params.append("s=1")
     if page > 1:
         params.append(f"p={page}")
-    return f"{base}?{'&'.join(params)}" if params else base
+    return f"{base}?{'&'.join(params)}"
 
 
 def _has_type_keyword(q: str) -> bool:
@@ -290,12 +341,12 @@ def _has_type_keyword(q: str) -> bool:
     return any(k in ql for k in CLOTHING_KEYWORDS) or any(k in ql for k in FOOTWEAR_KEYWORDS)
 
 
-def _plan_queries(raw_query: str, item_type: str, include_keywords: str = "") -> list[str]:
-    """
-    Формирует список отдельных поисковых запросов к Avito:
-      * Разбивает бренды по запятой (чтобы Avito не искал два бренда одновременно в одном лоте!).
-      * Если запрос пустой — подставляет сбалансированный набор реальных запросов на одежду и обувь.
-    """
+def _plan_queries(
+    raw_query: str,
+    item_type: str,
+    include_keywords: str = "",
+    expand_cyrillic: bool = False,
+) -> list[str]:
     brands_or_parts = [p.strip() for p in (raw_query or "").split(",") if p.strip()]
     inc_parts = [k.strip() for k in (include_keywords or "").split(",") if k.strip()]
 
@@ -304,7 +355,6 @@ def _plan_queries(raw_query: str, item_type: str, include_keywords: str = "") ->
             return list(DEFAULT_CLOTHING_QUERIES[:3])
         if item_type == "footwear":
             return list(DEFAULT_FOOTWEAR_QUERIES[:3])
-        # both: и одежда, и обувь пополам!
         return [
             DEFAULT_CLOTHING_QUERIES[0],
             DEFAULT_FOOTWEAR_QUERIES[0],
@@ -312,14 +362,23 @@ def _plan_queries(raw_query: str, item_type: str, include_keywords: str = "") ->
             DEFAULT_FOOTWEAR_QUERIES[1],
         ]
 
+    # При включённой опции добираем русское написание бренда («Stone Island» -> «стоун айленд»)
+    if expand_cyrillic and brands_or_parts:
+        expanded: list[str] = []
+        for b in brands_or_parts:
+            expanded.append(b)
+            cyr = BRAND_CYRILLIC_EQUIV.get(b.lower())
+            if cyr and cyr not in [x.lower() for x in expanded]:
+                expanded.append(cyr)
+        brands_or_parts = expanded
+
     queries: list[str] = []
     if brands_or_parts and inc_parts:
-        # Комбинируем каждый бренд с первым/каждым ключом по отдельности (до 6 запросов макс.)
         for b in brands_or_parts[:4]:
             for kw in inc_parts[:2]:
                 queries.append(f"{b} {kw}".strip())
     elif brands_or_parts:
-        for b in brands_or_parts[:5]:
+        for b in brands_or_parts[:6]:
             if item_type == "footwear" and not _has_type_keyword(b):
                 queries.append(f"{b} кроссовки")
             else:
@@ -327,15 +386,10 @@ def _plan_queries(raw_query: str, item_type: str, include_keywords: str = "") ->
     else:
         queries.extend(inc_parts[:4])
 
-    return queries
+    return queries[:6]
 
 
 def _launch_browser_context(pw, headless: bool, proxy: str | None = None):
-    """
-    Запускает браузер с постоянным профилем data/avito_profile.
-    На Windows сначала использует уже установленный системный Microsoft Edge или Google Chrome
-    (не требует скачивания 300 МБ Chromium!).
-    """
     BROWSER_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
     args = [
         "--disable-blink-features=AutomationControlled",
@@ -370,8 +424,7 @@ def _launch_browser_context(pw, headless: bool, proxy: str | None = None):
             last_err = e
             continue
     raise RuntimeError(
-        f"Не удалось запустить браузер (Edge/Chrome/Chromium): {last_err}. "
-        "Убедитесь, что установлен Microsoft Edge / Google Chrome, или выполните: playwright install chromium"
+        f"Не удалось запустить браузер (Edge/Chrome/Chromium): {last_err}"
     )
 
 
@@ -386,11 +439,11 @@ def _export_context_cookies(ctx) -> int:
         return 0
 
 
-def _fetch_urls_via_browser(urls: list[str], headless: bool = True) -> tuple[list[str], str, list[str]]:
-    """
-    Обходит список URL через реальный браузер (Edge / Chrome / Chromium).
-    Возвращает (html_pages, engine_label, warnings).
-    """
+def _fetch_urls_via_browser(
+    urls_with_labels: list[tuple[str, str]],
+    headless: bool = True,
+    on_progress: Callable[[int, int, str], None] | None = None,
+) -> tuple[list[str], str, list[str]]:
     if sys.platform == "win32":
         try:
             asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
@@ -400,7 +453,7 @@ def _fetch_urls_via_browser(urls: list[str], headless: bool = True) -> tuple[lis
     try:
         from playwright.sync_api import sync_playwright  # type: ignore
     except ImportError:
-        return [], "none", ["Пакет playwright не установлен (запустите start.bat для автоустановки)."]
+        return [], "none", ["Пакет playwright не установлен (запустите start.bat)."]
 
     cfg = settings.load_settings()
     proxies = cfg.get("proxies") or []
@@ -409,6 +462,7 @@ def _fetch_urls_via_browser(urls: list[str], headless: bool = True) -> tuple[lis
     html_pages: list[str] = []
     warnings: list[str] = []
     engine_used = "browser"
+    total = len(urls_with_labels)
 
     with _BROWSER_LOCK:
         try:
@@ -417,27 +471,27 @@ def _fetch_urls_via_browser(urls: list[str], headless: bool = True) -> tuple[lis
                 engine_used = f"browser:{ch_name}"
                 try:
                     page = ctx.pages[0] if ctx.pages else ctx.new_page()
-                    for i, target_url in enumerate(urls):
+                    for i, (target_url, label) in enumerate(urls_with_labels):
+                        if on_progress:
+                            on_progress(i + 1, total, f"[{ch_name}] {label}")
                         try:
                             page.goto(target_url, wait_until="domcontentloaded", timeout=25000)
-                            # ждём появления карточек или блока капчи
                             try:
                                 page.wait_for_selector('[data-marker="item"], [class*="iva-item-root"]', timeout=6000)
                             except Exception:
-                                page.wait_for_timeout(1500)
+                                page.wait_for_timeout(1400)
                             content = page.content()
                             if is_blocked_html(content):
                                 warnings.append(
-                                    "Avito запросил капчу для вашего IP. Нажмите кнопку "
-                                    "«🔓 Разблокировать Avito в браузере», пройдите капчу один раз — куки сохранятся автоматически."
+                                    "Avito запросил капчу. Нажмите «🔓 Капча / Куки», один раз пройдите проверку в браузере — куки сохранятся."
                                 )
                                 break
                             html_pages.append(content)
                             _export_context_cookies(ctx)
-                            if i + 1 < len(urls):
-                                time.sleep(random.uniform(1.2, 2.4))
+                            if i + 1 < total:
+                                time.sleep(random.uniform(1.1, 2.2))
                         except Exception as e:  # noqa: BLE001
-                            warnings.append(f"Таймаут загрузки страницы в браузере ({e}).")
+                            warnings.append(f"Таймаут загрузки страницы ({e}).")
                             break
                 finally:
                     ctx.close()
@@ -448,10 +502,6 @@ def _fetch_urls_via_browser(urls: list[str], headless: bool = True) -> tuple[lis
 
 
 def unlock_avito_interactive(timeout_sec: int = 120) -> dict:
-    """
-    Открывает видимое окно Edge / Chrome на avito.ru, ждёт прохождения капчи пользователем
-    (или автоматической загрузки главной), сохраняет куки и закрывает окно.
-    """
     if sys.platform == "win32":
         try:
             asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
@@ -488,7 +538,7 @@ def unlock_avito_interactive(timeout_sec: int = 120) -> dict:
                                 break
                         except Exception:
                             pass
-                        page.wait_for_timeout(1500)
+                        page.wait_for_timeout(1400)
 
                     saved = _export_context_cookies(ctx)
                     if unlocked:
@@ -496,13 +546,13 @@ def unlock_avito_interactive(timeout_sec: int = 120) -> dict:
                             "ok": True,
                             "browser": ch_name,
                             "cookies_saved": saved,
-                            "message": f"Доступ к Avito подтверждён ({ch_name}), сохранено кук: {saved}. Теперь можно запускать скан!",
+                            "message": f"Доступ подтверждён ({ch_name}), сохранено кук: {saved}.",
                         }
                     return {
                         "ok": False,
                         "browser": ch_name,
                         "cookies_saved": saved,
-                        "error": "Окно закрыто или время ожидания капчи истекло.",
+                        "error": "Окно закрыто до загрузки Avito или истекло время ожидания.",
                     }
                 finally:
                     try:
@@ -512,7 +562,7 @@ def unlock_avito_interactive(timeout_sec: int = 120) -> dict:
         except Exception as e:  # noqa: BLE001
             return {
                 "ok": False,
-                "error": f"Не удалось открыть окно браузера ({e}). Функция работает при локальном запуске на ПК.",
+                "error": f"Не удалось открыть окно браузера ({e}). Доступно при локальном запуске на ПК.",
             }
 
 
@@ -524,72 +574,76 @@ def scan_avito_pipeline(
     region: str = "all",
     pages: int = 1,
     sort_avito: str = "date",
+    min_price: int | None = None,
+    max_price: int | None = None,
+    only_delivery: bool = False,
+    expand_cyrillic: bool | None = None,
+    on_progress: Callable[[int, int, str], None] | None = None,
 ) -> dict:
-    """
-    Полноценный конвейер сканирования Avito:
-      1. Строит корректные поисковые URL (одежда + обувь или выбранный тип).
-      2. Забирает страницы через Chrome TLS, а при HTTP 429/439/капче — автоматически
-         переключается на реальный браузер (Edge/Chrome).
-      3. Разбирает объявления, определяет бренд, размер и тип (👕 Одежда / 👟 Обувь).
-      4. Жёстко отсеивает мусор, фейки, пустые коробки и размерные ряды.
-    """
     cfg = settings.load_settings()
     engine_mode = cfg.get("engine_mode", "auto")
     strict_junk = cfg.get("strict_junk_filter", True)
+    blocked_sellers = cfg.get("blocked_sellers") or []
+    use_cyr = cfg.get("expand_cyrillic_brands", False) if expand_cyrillic is None else bool(expand_cyrillic)
     pages = max(1, min(5, int(pages or cfg.get("max_pages", 2))))
     reg = normalize_region(region or cfg.get("region") or "all")
     item_type = (item_type or "both").lower()
 
-    queries = _plan_queries(query, item_type=item_type, include_keywords=include_keywords)
-    urls: list[str] = []
+    queries = _plan_queries(
+        query, item_type=item_type, include_keywords=include_keywords, expand_cyrillic=use_cyr
+    )
+    urls_plan: list[tuple[str, str]] = []
     for q in queries:
-        # Если запросов несколько, берём по 1..pages страниц разумно (не более 6 страниц суммарно за раз)
         per_q_pages = pages if len(queries) == 1 else min(pages, 2)
         for pg in range(1, per_q_pages + 1):
-            urls.append(_build_avito_search_url(reg, q, sort_avito=sort_avito, page=pg))
-            if len(urls) >= 6:
+            u = _build_avito_search_url(
+                reg, q, sort_avito=sort_avito, page=pg,
+                min_price=min_price, max_price=max_price, only_delivery=only_delivery,
+            )
+            urls_plan.append((u, f"{q} (стр. {pg})"))
+            if len(urls_plan) >= 6:
                 break
-        if len(urls) >= 6:
+        if len(urls_plan) >= 6:
             break
 
     raw_cards: list[dict] = []
     warnings: list[str] = []
     blocked = False
     engine_used = "chrome_tls"
+    total_steps = len(urls_plan)
 
-    # Этап 1: быстрый Chrome TLS (если не выбран принудительно browser)
     need_browser = engine_mode == "browser"
     if not need_browser:
         http_sess = AvitoHttpSession()
         try:
             http_sess.warmup()
-            for idx, u in enumerate(urls):
+            for idx, (u, label) in enumerate(urls_plan):
+                if on_progress:
+                    on_progress(idx + 1, total_steps, f"Сканируем: {label}")
                 try:
                     resp = http_sess.get(u, referer=AVITO_BASE + "/")
                     if resp.status_code == 200:
-                        cards = _parse_search_html(resp.text, resp.url)
-                        raw_cards.extend(cards)
+                        raw_cards.extend(_parse_search_html(resp.text, resp.url))
                     else:
                         warnings.append(f"Avito вернул HTTP {resp.status_code}")
                         break
-                    if idx + 1 < len(urls):
+                    if idx + 1 < total_steps:
                         fetcher.human_delay()
                 except BlockedError as be:
                     if engine_mode == "auto":
-                        log.info("Прямой запрос ограничен (%s) — переключаемся на браузер...", be)
+                        log.info("Прямой TLS ограничен (%s) — переключаемся на браузер...", be)
                         need_browser = True
                     else:
                         blocked = True
-                        warnings.append(
-                            f"{be}. Включите режим «Авто / Браузер» в настройках или добавьте прокси."
-                        )
+                        warnings.append(f"{be}. Включите режим «Авто / Браузер» или добавьте прокси.")
                     break
         finally:
             http_sess.close()
 
-    # Этап 2: автоматический фолбэк на локальный браузер Edge / Chrome
     if need_browser and not raw_cards:
-        html_pages, browser_label, b_warns = _fetch_urls_via_browser(urls, headless=True)
+        html_pages, browser_label, b_warns = _fetch_urls_via_browser(
+            urls_plan, headless=True, on_progress=on_progress
+        )
         engine_used = browser_label
         warnings.extend(b_warns)
         for h in html_pages:
@@ -597,7 +651,6 @@ def scan_avito_pipeline(
         if not html_pages and b_warns:
             blocked = True
 
-    # Если при режиме "both" по одному бренду нашлась только обувь (0 одежды) или наоборот — добираем 1 страницу второго типа
     allow_kids = "детск" in (query or "").lower()
     deduped: list[dict] = []
     seen_ids: set[str] = set()
@@ -612,20 +665,24 @@ def scan_avito_pipeline(
         clean_out: list[dict] = []
         junk_cnt = 0
         for item in cards_in:
-            cat = classify_item_type(item.get("title", ""), item.get("description", ""), item.get("params", ""))
-            brand = detect_brand(f"{item.get('title', '')} {item.get('description', '')}")
-            # Если категория не распознана, но бренд известный и нет стоп-слов аксессуаров — относим к одежде по умолчанию
+            title = item.get("title", "")
+            desc = item.get("description", "")
+            params = item.get("params", "")
+            cat = classify_item_type(title, desc, params)
+            brand = detect_brand(f"{title} {desc}")
             if cat == "other" and brand:
                 cat = "clothing"
             item["category"] = cat
             item["brand"] = brand
-            item["size"] = extract_size(item.get("title", ""), item.get("description", ""), item.get("params", ""))
+            item["size"] = extract_size(title, desc, params)
+            item["nuances"] = detect_nuances(title, desc)
 
             junk, _reason = is_junk_listing(
                 item,
                 extra_exclude=exclude_keywords,
                 allow_kids=allow_kids,
                 strict_clothing_footwear=strict_junk,
+                blocked_sellers=blocked_sellers,
             )
             if junk:
                 junk_cnt += 1
@@ -646,8 +703,7 @@ def scan_avito_pipeline(
 
     clean_items, junk_filtered = _enrich_and_filter(deduped)
 
-    # Добор второй категории, если пользователь ввёл один бренд (напр. "Nike") с режимом "Одежда и обувь",
-    # а на первой странице оказалась только обувь или только одежда
+    # Балансировка Одежда + Обувь по одиночному бренду
     if (
         item_type == "both"
         and not blocked
@@ -658,16 +714,15 @@ def scan_avito_pipeline(
     ):
         c_cnt = sum(1 for x in clean_items if x["category"] == "clothing")
         f_cnt = sum(1 for x in clean_items if x["category"] == "footwear")
-        supp_q = None
-        if c_cnt == 0:
-            supp_q = f"{query.strip()} куртка"
-        elif f_cnt == 0:
-            supp_q = f"{query.strip()} кроссовки"
+        supp_q = f"{query.strip()} куртка" if c_cnt == 0 else (f"{query.strip()} кроссовки" if f_cnt == 0 else None)
         if supp_q:
-            supp_url = _build_avito_search_url(reg, supp_q, sort_avito=sort_avito, page=1)
+            supp_url = _build_avito_search_url(
+                reg, supp_q, sort_avito=sort_avito, page=1,
+                min_price=min_price, max_price=max_price, only_delivery=only_delivery,
+            )
             supp_cards: list[dict] = []
             if engine_used.startswith("browser"):
-                h_list, _, _ = _fetch_urls_via_browser([supp_url], headless=True)
+                h_list, _, _ = _fetch_urls_via_browser([(supp_url, supp_q)], headless=True)
                 for h in h_list:
                     supp_cards.extend(_parse_search_html(h, AVITO_BASE))
             else:
@@ -700,12 +755,15 @@ def scan_avito_pipeline(
         "engine": engine_used,
         "blocked": blocked,
         "warnings": warnings,
-        "urls_scanned": urls,
+        "urls_scanned": [u for u, _ in urls_plan],
     }
 
 
-def search_avito(f: dict, pages: int | None = None) -> tuple[list[dict], list[str], dict]:
-    """Обёртка для запуска скана по сохранённому фильтру `f`."""
+def search_avito(
+    f: dict,
+    pages: int | None = None,
+    on_progress: Callable[[int, int, str], None] | None = None,
+) -> tuple[list[dict], list[str], dict]:
     res = scan_avito_pipeline(
         query=f.get("brands") or f.get("name") or "",
         include_keywords=f.get("include_keywords") or "",
@@ -714,12 +772,16 @@ def search_avito(f: dict, pages: int | None = None) -> tuple[list[dict], list[st
         region=f.get("region") or "",
         pages=pages or settings.load_settings().get("max_pages", 2),
         sort_avito="date",
+        min_price=f.get("min_price"),
+        max_price=f.get("max_price"),
+        only_delivery=bool(f.get("only_delivery")),
+        on_progress=on_progress,
     )
     return res["items"], res["warnings"], res
 
 
 def fetch_avito_item(url: str) -> Optional[dict]:
-    """Парсит одно конкретное объявление Avito по прямой ссылке (для вкладки Импорт)."""
+    """Загружает карточку товара Avito целиком: все фото в высоком разрешении, полное описание, параметры и продавца."""
     sess = AvitoHttpSession()
     html = ""
     try:
@@ -727,11 +789,11 @@ def fetch_avito_item(url: str) -> Optional[dict]:
         if resp.status_code == 200:
             html = resp.text
     except BlockedError:
-        pages_html, _, _ = _fetch_urls_via_browser([url], headless=True)
+        pages_html, _, _ = _fetch_urls_via_browser([(url, "карточка товара")], headless=True)
         if pages_html:
             html = pages_html[0]
     except Exception as e:  # noqa: BLE001
-        log.info("Не удалось загрузить %s: %s", url, e)
+        log.info("Не удалось загрузить карточку %s: %s", url, e)
         return None
     finally:
         sess.close()
@@ -750,8 +812,8 @@ def fetch_avito_item(url: str) -> Optional[dict]:
         return None
 
     price_node = (
-        soup.select_one('span[data-marker="item-view/item-price"]')
-        or soup.select_one('meta[itemprop="price"]')
+        soup.select_one('meta[itemprop="price"]')
+        or soup.select_one('span[data-marker="item-view/item-price"]')
         or soup.select_one('[itemprop="price"]')
     )
     price = _price_from_text(
@@ -767,20 +829,34 @@ def fetch_avito_item(url: str) -> Optional[dict]:
     params_node = soup.select_one('[data-marker="item-view/item-params"]')
     params = _clean_text(params_node)
 
-    img = (
-        soup.select_one('[data-marker="image-frame/image-wrapper"] img')
-        or soup.select_one('img[itemprop="image"]')
-        or soup.select_one("img")
-    )
-    image_url = ""
-    if img:
-        image_url = img.get("src") or img.get("data-src") or ""
-        if image_url.startswith("//"):
-            image_url = "https:" + image_url
+    # Собираем все фото галереи (бирки, швы, артикул)
+    images: list[str] = []
+    for sel in (
+        '[data-marker="image-frame/image-wrapper"] img',
+        '[data-marker*="image-preview"] img',
+        'img[itemprop="image"]',
+    ):
+        for im in soup.select(sel):
+            u = (im.get("src") or im.get("data-src") or "").strip()
+            if u.startswith("//"):
+                u = "https:" + u
+            if u.startswith("http") and u not in images:
+                images.append(u)
+
+    # Также ищем полноразмерные фото в JSON-скриптах страницы (1280x960)
+    for m in re.finditer(r'"1280x960"\s*:\s*"(https?:[^"]+)"', html):
+        clean_u = m.group(1).replace("\\u002F", "/").replace("\\/", "/")
+        if clean_u not in images:
+            images.append(clean_u)
+
+    images = images[:12]
+    image_url = images[0] if images else ""
 
     loc_node = soup.select_one('[data-marker="item-view/item-address"]') or soup.select_one('[itemprop="address"]')
     location = _clean_text(loc_node)
     seller = _clean_text(soup.select_one('[data-marker="seller-info/name"]'))
+    seller_rating = _clean_text(soup.select_one('[data-marker="seller-rating/score"]'))
+    has_delivery = bool(soup.select_one('[data-marker*="delivery"]'))
 
     cat = classify_item_type(title, description, params)
     brand = detect_brand(f"{title} {description} {params}")
@@ -796,11 +872,15 @@ def fetch_avito_item(url: str) -> Optional[dict]:
         "category": cat,
         "size": extract_size(title, description, params),
         "brand": brand,
+        "nuances": detect_nuances(title, description),
         "price": price,
         "url": url.split("?")[0],
         "image_url": image_url,
+        "images": images,
         "location": location,
         "seller": seller,
+        "seller_rating": seller_rating,
+        "has_delivery": has_delivery,
         "posted_at": "",
         "image_hash": "",
     }

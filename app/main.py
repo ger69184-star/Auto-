@@ -1,6 +1,10 @@
 """
-FastAPI-приложение Auto-Avito: API сканера + раздача веб-интерфейса.
-Никаких демо-заглушек — работа напрямую с объявлениями Avito.
+FastAPI-приложение Auto-Avito v2.0:
+  * ручной и автоматический скан одежды и обуви с живым прогрессом;
+  * догрузка всех фото/описания с карточки Avito в один клик (/enrich);
+  * поиск дублей по фото лота и параллельное pHash-сравнение;
+  * расчёт чистой маржи перекупа и ROI;
+  * ЧС спам-продавцов и журнал сканов.
 """
 import asyncio
 import logging
@@ -14,13 +18,19 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from app import db, fetcher, scheduler, settings, vision
-from app.avito import search_avito, unlock_avito_interactive
-from app.config import AVITO_BASE, BRAND_ALIASES, known_brands
+from app.avito import fetch_avito_item, search_avito, unlock_avito_interactive
+from app.config import AVITO_BASE, BRAND_ALIASES, BRAND_EST_RESALE, known_brands
 from app.importer import import_text
-from app.models import FilterCreate, FilterUpdate, ImportRequest, ListingUpdate, ScanManual
+from app.models import (
+    BlacklistSellerRequest,
+    FilterCreate,
+    FilterUpdate,
+    ImportRequest,
+    ListingUpdate,
+    ScanManual,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s", datefmt="%H:%M:%S")
-# Убираем лишний шум в консоли от частых служебных запросов
 logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
 log = logging.getLogger("app")
 
@@ -38,7 +48,7 @@ async def lifespan(app: FastAPI):
         pass
 
 
-app = FastAPI(title="Auto-Avito — сканер выгодных вещей и обуви", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="Auto-Avito — комбайн ресейлера одежды и обуви", version="2.0.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -50,17 +60,26 @@ app.add_middleware(
 db.init_db()
 
 
+def _comm() -> float:
+    return float(settings.load_settings().get("commission_pct", 7.0))
+
+
 # ---------------------------------------------------------------------------
 # Health & справочники
 # ---------------------------------------------------------------------------
 @app.get("/api/health")
 def health():
-    return {"status": "ok"}
+    return {"status": "ok", "version": "2.0.0"}
 
 
 @app.get("/api/brands")
 def brands():
-    return {"brands": known_brands()}
+    return {"brands": known_brands(), "est_resale": BRAND_EST_RESALE}
+
+
+@app.get("/api/feed-brands")
+def feed_brands():
+    return {"brands": db.distinct_feed_brands()}
 
 
 @app.get("/api/brand-aliases")
@@ -69,11 +88,10 @@ def brand_aliases():
 
 
 # ---------------------------------------------------------------------------
-# Ручной и автоматический скан Avito
+# Сканирование Avito и журнал
 # ---------------------------------------------------------------------------
 @app.post("/api/scan/manual")
 async def scan_manual(payload: ScanManual):
-    """Ручной скан Avito прямо из верхней панели (одежда + обувь + анти-мусор)."""
     log.info(
         "Ручной скан: запрос=%r, тип=%s, регион=%s, стр=%s",
         payload.query or "(топ-бренды)", payload.item_type, payload.region, payload.pages,
@@ -81,23 +99,21 @@ async def scan_manual(payload: ScanManual):
     res = await scheduler.run_manual_scan(payload.model_dump())
     if not res.get("skipped"):
         log.info(
-            "Итог скана [%s]: сырых=%s, отсеяно мусора=%s, сохранено=%s (одежда=%s, обувь=%s)",
+            "Скан завершён [%s]: сырых=%s, мусор=%s, годных=%s (новых=%s, одежда=%s, обувь=%s)",
             res.get("engine"), res.get("raw_found"), res.get("junk_filtered"),
-            res.get("stored"), res.get("clothing_count"), res.get("footwear_count"),
+            res.get("stored"), res.get("newly_added"), res.get("clothing_count"), res.get("footwear_count"),
         )
     return res
 
 
 @app.post("/api/scan/now")
 async def scan_now():
-    """Немедленный прогон всех включённых фильтров."""
-    log.info("Запуск сканирования по всем включённым фильтрам...")
+    log.info("Запуск скана по всем включённым фильтрам...")
     return await scheduler.scan_all_filters()
 
 
 @app.get("/api/scan/status")
 def scan_status():
-    """Возвращает локальный статус сканера БЕЗ сетевых запросов к Avito."""
     s = settings.load_settings()
     return {
         "auto_scan": s.get("auto_scan"),
@@ -110,15 +126,19 @@ def scan_status():
     }
 
 
+@app.get("/api/scan/logs")
+def scan_logs(limit: int = 25):
+    return db.list_scan_logs(limit=limit)
+
+
 @app.post("/api/avito/unlock")
 async def avito_unlock():
-    """Открывает локальный браузер Edge/Chrome для разового прохождения капчи и сохранения кук."""
     log.info("Открываем окно браузера для подтверждения доступа к Avito...")
     return await asyncio.to_thread(unlock_avito_interactive, 120)
 
 
 # ---------------------------------------------------------------------------
-# Фильтры (сохранённые поиски)
+# Фильтры
 # ---------------------------------------------------------------------------
 @app.get("/api/filters")
 def get_filters(enabled: bool = False):
@@ -160,14 +180,33 @@ async def run_filter(fid: int):
 
     log.info("Запуск фильтра «%s»...", f["name"])
     items, warnings, meta = await asyncio.to_thread(search_avito, f)
-    stored, c_cnt, fw_cnt = await asyncio.to_thread(scheduler.store_items_for_filter, items, f)
+    stored, newly_added, c_cnt, fw_cnt = await asyncio.to_thread(
+        scheduler.store_items_for_filter, items, f
+    )
     total_junk = meta.get("junk_filtered", 0) + max(0, len(items) - stored)
+
+    await asyncio.to_thread(
+        db.add_scan_log,
+        {
+            "mode": "filter",
+            "query_label": f["name"],
+            "engine": meta.get("engine", ""),
+            "raw_found": meta.get("raw_found", 0),
+            "junk_filtered": total_junk,
+            "stored": stored,
+            "clothing_count": c_cnt,
+            "footwear_count": fw_cnt,
+            "blocked": meta.get("blocked", False),
+            "warning_text": "; ".join(warnings),
+        },
+    )
 
     return {
         "filter": f["name"],
         "raw_found": meta.get("raw_found", 0),
         "junk_filtered": total_junk,
         "stored": stored,
+        "newly_added": newly_added,
         "clothing_count": c_cnt,
         "footwear_count": fw_cnt,
         "engine": meta.get("engine", ""),
@@ -177,25 +216,37 @@ async def run_filter(fid: int):
 
 
 # ---------------------------------------------------------------------------
-# Объявления (лоты)
+# Объявления (лоты), обогащение и ЧС продавцов
 # ---------------------------------------------------------------------------
 @app.get("/api/listings")
 def get_listings(
     status: str | None = None,
     category: str | None = None,
+    brand: str | None = None,
     filter_id: int | None = None,
+    only_delivery: bool = False,
+    only_price_drop: bool = False,
     q: str | None = None,
     sort: str = "score",
     limit: int = 300,
 ):
     return db.list_listings(
-        status=status, category=category, filter_id=filter_id, q=q, sort=sort, limit=limit
+        status=status,
+        category=category,
+        brand=brand,
+        filter_id=filter_id,
+        only_delivery=only_delivery,
+        only_price_drop=only_price_drop,
+        q=q,
+        sort=sort,
+        limit=limit,
+        commission_pct=_comm(),
     )
 
 
 @app.get("/api/listings/{lid}")
 def read_listing(lid: int):
-    l = db.get_listing(lid)
+    l = db.get_listing(lid, commission_pct=_comm())
     if not l:
         raise HTTPException(404, "Лот не найден")
     return l
@@ -206,7 +257,42 @@ def patch_listing(lid: int, payload: ListingUpdate):
     ok = db.update_listing(lid, payload.model_dump(exclude_unset=True))
     if not ok:
         raise HTTPException(404, "Лот не найден")
-    return db.get_listing(lid)
+    return db.get_listing(lid, commission_pct=_comm())
+
+
+@app.post("/api/listings/{lid}/enrich")
+async def enrich_listing(lid: int):
+    """Подгружает полное описание, все фото бирок/швов в высоком разрешении и рейтинг продавца со страницы товара Avito."""
+    l = db.get_listing(lid, commission_pct=_comm())
+    if not l:
+        raise HTTPException(404, "Лот не найден")
+    if not l.get("url") or "avito.ru" not in l["url"]:
+        raise HTTPException(400, "У лота нет прямой ссылки на Avito")
+
+    full = await asyncio.to_thread(fetch_avito_item, l["url"])
+    if not full:
+        raise HTTPException(502, "Не удалось загрузить страницу объявления с Avito (возможно, снято или капча)")
+
+    updates = {
+        "description": full.get("description") or l.get("description") or "",
+        "params": full.get("params") or l.get("params") or "",
+        "size": full.get("size") or l.get("size") or "",
+        "brand": full.get("brand") or l.get("brand") or "",
+        "seller": full.get("seller") or l.get("seller") or "",
+        "seller_rating": full.get("seller_rating") or l.get("seller_rating") or "",
+        "has_delivery": bool(full.get("has_delivery") or l.get("has_delivery")),
+        "nuances": full.get("nuances") or l.get("nuances") or [],
+    }
+    if full.get("images") and len(full["images"]) >= len(l.get("images") or []):
+        updates["images"] = full["images"]
+        updates["image_url"] = full["images"][0]
+    if full.get("price"):
+        if l.get("price") and full["price"] != l["price"]:
+            updates["prev_price"] = l["price"]
+        updates["price"] = full["price"]
+
+    db.update_listing(lid, updates)
+    return db.get_listing(lid, commission_pct=_comm())
 
 
 @app.delete("/api/listings/{lid}")
@@ -221,6 +307,20 @@ def clear_listings(status: str | None = None):
     return {"deleted": deleted}
 
 
+@app.post("/api/blacklist-seller")
+def blacklist_seller(payload: BlacklistSellerRequest):
+    seller = payload.seller.strip()
+    if not seller:
+        raise HTTPException(400, "Имя продавца пустое")
+    s = settings.load_settings()
+    bl = s.get("blocked_sellers") or []
+    if seller not in bl:
+        bl.append(seller)
+        settings.save_settings({"blocked_sellers": bl})
+    removed = db.delete_listings_by_seller(seller)
+    return {"ok": True, "seller": seller, "removed_listings": removed}
+
+
 @app.post("/api/import")
 async def do_import(payload: ImportRequest):
     inserted, warnings = await asyncio.to_thread(import_text, payload.text, payload.urls)
@@ -229,12 +329,12 @@ async def do_import(payload: ImportRequest):
 
 @app.get("/api/stats")
 def stats():
-    return db.get_stats()
+    return db.get_stats(commission_pct=_comm())
 
 
 @app.get("/api/export/listings.csv")
 def export_csv():
-    csv_text = db.export_listings_csv()
+    csv_text = db.export_listings_csv(commission_pct=_comm())
     return Response(
         content=csv_text.encode("utf-8"),
         media_type="text/csv; charset=utf-8",
@@ -289,8 +389,40 @@ async def test_proxies():
 
 
 # ---------------------------------------------------------------------------
-# Поиск дублей / похожих вещей по фото (pHash)
+# Поиск похожих вещей по фото (параллельный pHash)
 # ---------------------------------------------------------------------------
+def _find_matches_by_hash(ref: str, threshold: int = 12, filter_id: int | None = None, exclude_id: int | None = None, limit: int = 500):
+    comm = _comm()
+    items = db.list_listings(filter_id=filter_id, limit=limit, commission_pct=comm)
+    # Многопоточно досчитываем отсутствующие хеши (8 потоков)
+    newly_hashed = vision.batch_compute_hashes(items, max_workers=8)
+    for lid, h_val in newly_hashed.items():
+        db.update_listing(lid, {"image_hash": h_val})
+
+    matches = []
+    scanned = 0
+    for l in items:
+        if exclude_id is not None and l["id"] == exclude_id:
+            continue
+        img_u = l.get("image_url") or ""
+        if not img_u.startswith("http") and not l.get("image_hash"):
+            continue
+        scanned += 1
+        h = l.get("image_hash") or newly_hashed.get(l["id"], "")
+        if not h:
+            continue
+        d = vision.hamming(ref, h)
+        if d is None or d > threshold:
+            continue
+        matches.append({
+            "distance": d,
+            "similarity": vision.similarity(ref, h),
+            "listing": l,
+        })
+    matches.sort(key=lambda x: (x["distance"], x["listing"].get("price") or 999999))
+    return scanned, matches
+
+
 @app.post("/api/photo-search")
 async def photo_search(
     file: UploadFile | None = File(None),
@@ -308,37 +440,34 @@ async def photo_search(
 
     if not ref:
         raise HTTPException(
-            400, "Не удалось прочитать эталонное фото: загрузите картинку или укажите прямую ссылку."
+            400, "Не удалось прочитать фото: загрузите файл, вставьте скриншот (Ctrl+V) или укажите ссылку."
         )
 
-    def _match_items():
-        items = db.list_listings(filter_id=filter_id, limit=limit)
-        matches = []
-        scanned = 0
-        for l in items:
-            img_u = l.get("image_url") or ""
-            if not img_u.startswith("http"):
-                continue
-            scanned += 1
-            h = l.get("image_hash") or ""
-            if not h:
-                h = vision.phash_url(img_u) or ""
-                if h:
-                    db.update_listing(l["id"], {"image_hash": h})
-            if not h:
-                continue
-            d = vision.hamming(ref, h)
-            if d is None or d > threshold:
-                continue
-            matches.append({
-                "distance": d,
-                "similarity": vision.similarity(ref, h),
-                "listing": l,
-            })
-        matches.sort(key=lambda x: x["distance"])
-        return scanned, matches
+    scanned, matches = await asyncio.to_thread(_find_matches_by_hash, ref, threshold, filter_id, None, limit)
+    return {
+        "ref_hash": ref,
+        "scanned": scanned,
+        "count": len(matches),
+        "threshold": threshold,
+        "matches": matches,
+    }
 
-    scanned, matches = await asyncio.to_thread(_match_items)
+
+@app.post("/api/listings/{lid}/similar-photos")
+async def similar_photos_for_listing(lid: int, threshold: int = 12):
+    """Ищет среди собранных лотов дубли или более дешёвые объявления с таким же фото."""
+    l = db.get_listing(lid, commission_pct=_comm())
+    if not l:
+        raise HTTPException(404, "Лот не найден")
+    ref = l.get("image_hash") or ""
+    if not ref and l.get("image_url"):
+        ref = await asyncio.to_thread(vision.phash_url, l["image_url"]) or ""
+        if ref:
+            db.update_listing(lid, {"image_hash": ref})
+    if not ref:
+        raise HTTPException(400, "У этого объявления нет доступного фото для сравнения")
+
+    scanned, matches = await asyncio.to_thread(_find_matches_by_hash, ref, threshold, None, lid, 500)
     return {
         "ref_hash": ref,
         "scanned": scanned,
@@ -349,19 +478,13 @@ async def photo_search(
 
 
 @app.post("/api/recompute-hashes")
-async def recompute_hashes(limit: int = 200):
+async def recompute_hashes(limit: int = 300):
     def _work():
-        items = db.list_listings(limit=limit)
-        done = 0
-        for l in items:
-            img_u = l.get("image_url") or ""
-            if l.get("image_hash") or not img_u.startswith("http"):
-                continue
-            h = vision.phash_url(img_u)
-            if h:
-                db.update_listing(l["id"], {"image_hash": h})
-                done += 1
-        return {"done": done, "remaining": db.count_listings_without_hash()}
+        items = db.list_listings(limit=limit, commission_pct=_comm())
+        computed = vision.batch_compute_hashes(items, max_workers=8)
+        for lid, h in computed.items():
+            db.update_listing(lid, {"image_hash": h})
+        return {"done": len(computed), "remaining": db.count_listings_without_hash()}
 
     return await asyncio.to_thread(_work)
 

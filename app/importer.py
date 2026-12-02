@@ -12,6 +12,7 @@ from app.matcher import (
     best_filter_for_listing,
     classify_item_type,
     detect_brand,
+    detect_nuances,
     extract_size,
     is_junk_listing,
 )
@@ -32,6 +33,9 @@ def _finalize(raw: dict, filters: list[dict]) -> dict:
     raw["brand"] = brand or ""
     raw["category"] = cat
     raw["size"] = raw.get("size") or extract_size(title, desc, params)
+    raw["nuances"] = raw.get("nuances") if raw.get("nuances") is not None else detect_nuances(title, desc)
+    if not raw.get("images") and raw.get("image_url"):
+        raw["images"] = [raw["image_url"]]
     best, score, reasons = best_filter_for_listing(raw, filters)
     raw["filter_id"] = best["id"] if best else None
     raw["score"] = max(0, score)
@@ -65,6 +69,7 @@ def import_urls(urls: list[str], filters: list[dict]) -> tuple[int, list[str]]:
                 "price": None,
                 "url": url,
                 "image_url": "",
+                "images": [],
                 "location": "",
                 "seller": "",
                 "posted_at": "",
@@ -85,16 +90,23 @@ def import_json(text: str, filters: list[dict]) -> tuple[int, list[str]]:
         return 0, ["JSON должен быть списком объектов"]
     inserted = 0
     for row in data:
+        if not isinstance(row, dict):
+            continue
+        imgs = row.get("images") if isinstance(row.get("images"), list) else []
+        img_u = str(row.get("image_url") or (imgs[0] if imgs else ""))
         raw = {
-            "source": _source_from_url(row.get("url", "")),
+            "source": _source_from_url(str(row.get("url", ""))),
             "external_id": str(row.get("id") or row.get("external_id") or row.get("url", "")),
             "title": str(row.get("title", "")),
             "description": str(row.get("description", "")),
+            "params": str(row.get("params", "")),
             "price": int(row["price"]) if row.get("price") not in (None, "") else None,
             "url": str(row.get("url", "")),
-            "image_url": str(row.get("image_url", "")),
+            "image_url": img_u,
+            "images": imgs or ([img_u] if img_u else []),
             "location": str(row.get("location", "")),
             "seller": str(row.get("seller", "")),
+            "has_delivery": bool(row.get("has_delivery", False)),
             "posted_at": str(row.get("posted_at", "")),
             "brand": str(row.get("brand", "")),
             "category": str(row.get("category", "")),
@@ -107,23 +119,30 @@ def import_json(text: str, filters: list[dict]) -> tuple[int, list[str]]:
 
 
 def import_csv(text: str, filters: list[dict]) -> tuple[int, list[str]]:
-    reader = csv.DictReader(io.StringIO(text))
+    # Автоопределение разделителя (, или ;)
+    first_line = text.splitlines()[0] if text.splitlines() else ""
+    delim = ";" if first_line.count(";") > first_line.count(",") else ","
+    reader = csv.DictReader(io.StringIO(text.lstrip("\ufeff")), delimiter=delim)
     inserted = 0
     for row in reader:
+        url = row.get("url") or row.get("Ссылка Avito") or ""
+        title = row.get("title") or row.get("Название") or ""
+        price_raw = row.get("price") or row.get("Цена (₽)") or ""
+        price_digits = "".join(ch for ch in str(price_raw) if ch.isdigit())
         raw = {
-            "source": _source_from_url(row.get("url", "")),
-            "external_id": str(row.get("id") or row.get("external_id") or row.get("url", "")),
-            "title": row.get("title", ""),
-            "description": row.get("description", ""),
-            "price": int(row["price"]) if row.get("price") not in (None, "") else None,
-            "url": row.get("url", ""),
-            "image_url": row.get("image_url", ""),
-            "location": row.get("location", ""),
-            "seller": row.get("seller", ""),
-            "posted_at": row.get("posted_at", ""),
-            "brand": row.get("brand", ""),
-            "category": row.get("category", ""),
-            "size": row.get("size", ""),
+            "source": _source_from_url(url),
+            "external_id": str(row.get("id") or row.get("ID") or row.get("external_id") or url),
+            "title": title,
+            "description": row.get("description") or "",
+            "price": int(price_digits) if price_digits else None,
+            "url": url,
+            "image_url": row.get("image_url") or "",
+            "location": row.get("location") or row.get("Город") or "",
+            "seller": row.get("seller") or row.get("Продавец") or "",
+            "posted_at": row.get("posted_at") or "",
+            "brand": row.get("brand") or row.get("Бренд") or "",
+            "category": row.get("category") or "",
+            "size": row.get("size") or row.get("Размер") or "",
         }
         raw = _finalize(raw, filters)
         db.upsert_listing(raw)
@@ -148,7 +167,7 @@ def import_text(text: str, urls: Optional[list[str]] = None) -> tuple[int, list[
         return import_json(text, filters)
 
     first = text.splitlines()[0].lower()
-    if "title" in first and ("price" in first or "url" in first):
+    if ("title" in first or "название" in first) and ("price" in first or "url" in first or "цена" in first):
         return import_csv(text, filters)
 
     return import_urls(lines, filters)
