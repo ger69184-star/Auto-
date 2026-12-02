@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Auto-Avito — трекер выгодных лотов</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <aside class="sidebar">
+    <div class="logo">
+      <span class="logo-mark">A</span>
+      <div>
+        <div class="logo-title">Auto-Avito</div>
+        <div class="logo-sub">трекер выгодных лотов</div>
+      </div>
+    </div>
+    <nav>
+      <button class="nav-btn active" data-tab="feed">🔎 Найденное</button>
+      <button class="nav-btn" data-tab="review">✅ Проверка</button>
+      <button class="nav-btn" data-tab="filters">⚙️ Фильтры</button>
+      <button class="nav-btn" data-tab="photo">📷 Поиск по фото</button>
+      <button class="nav-btn" data-tab="import">⬇️ Импорт</button>
+      <button class="nav-btn" data-tab="settings">🛡️ Настройки</button>
+      <button class="nav-btn" data-tab="stats">📊 Статистика</button>
+    </nav>
+    <div class="sidebar-foot">
+      <a href="https://www.avito.ru" target="_blank" rel="noopener">Открыть Avito ↗</a>
+    </div>
+  </aside>
+
+  <main>
+    <!-- FEED -->
+    <section id="tab-feed" class="tab active">
+      <header class="topbar">
+        <h1>Найденное</h1>
+        <div class="controls">
+          <input id="search" type="text" placeholder="Поиск по названию/бренду…" />
+          <select id="filter-status">
+            <option value="">Все статусы</option>
+            <option value="new">Новые</option>
+            <option value="authentic">Подлинные</option>
+            <option value="fake">Подделка</option>
+            <option value="bought">Куплено</option>
+            <option value="skipped">Пропущено</option>
+          </select>
+          <select id="sort">
+            <option value="score">По оценке ↓</option>
+            <option value="price_asc">Дешевле</option>
+            <option value="price_desc">Дороже</option>
+            <option value="new">Свежие</option>
+          </select>
+          <button id="run-all" class="btn primary">↻ Все фильтры</button>
+          <button id="export-csv" class="btn">⬇ CSV</button>
+        </div>
+        <div id="scan-status" class="scan-status"></div>
+      </header>
+      <div id="feed" class="cards"></div>
+    </section>
+
+    <!-- REVIEW -->
+    <section id="tab-review" class="tab">
+      <header class="topbar">
+        <h1>Проверка подлинности</h1>
+        <div class="controls">
+          <span id="review-count" class="muted"></span>
+        </div>
+      </header>
+      <div id="review" class="cards"></div>
+    </section>
+
+    <!-- FILTERS -->
+    <section id="tab-filters" class="tab">
+      <header class="topbar">
+        <h1>Фильтры (алерты)</h1>
+        <div class="controls">
+          <button id="new-filter" class="btn primary">+ Новый фильтр</button>
+        </div>
+      </header>
+      <div id="filters" class="filter-list"></div>
+
+      <div id="filter-modal" class="modal hidden">
+        <div class="modal-box">
+          <h2 id="filter-modal-title">Новый фильтр</h2>
+          <form id="filter-form">
+            <input type="hidden" id="f-id" />
+            <label>Название <input id="f-name" required placeholder="Напр. Stone Island L" /></label>
+            <label>Бренды (через запятую) <input id="f-brands" placeholder="Stone Island, CP Company" /></label>
+            <label>Ключевые слова (включать, через запятую) <input id="f-inc" placeholder="куртка, парка" /></label>
+            <label>Стоп-слова (исключать, через запятую) <input id="f-exc" placeholder="реплика, копия, ремонт" /></label>
+            <div class="row">
+              <label>Цена от <input id="f-min" type="number" min="0" placeholder="0" /></label>
+              <label>Цена до <input id="f-max" type="number" min="0" placeholder="7000" /></label>
+            </div>
+            <div class="row">
+              <label>Размер <input id="f-size" placeholder="L" /></label>
+              <label>Регион (slug) <input id="f-region" placeholder="moskva / rossiay" /></label>
+            </div>
+            <label>Состояние
+              <select id="f-cond">
+                <option value="any">Любое</option>
+                <option value="new">Только новое</option>
+                <option value="used">Только б/у</option>
+              </select>
+            </label>
+            <div class="modal-actions">
+              <button type="button" id="filter-cancel" class="btn">Отмена</button>
+              <button type="submit" class="btn primary">Сохранить</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    </section>
+
+    <!-- PHOTO SEARCH -->
+    <section id="tab-photo" class="tab">
+      <header class="topbar">
+        <h1>Поиск по фото</h1>
+      </header>
+      <div class="import-wrap">
+        <p class="muted">
+          Загрузи эталонное фото вещи (или вставь ссылку) — приложение найдёт похожие лоты
+          среди уже собранных с Avito по перцептивному хешу. Чем <b>меньше расстояние</b>,
+          тем похожее фото (0 — одинаковые). Работает лучше всего для поиска
+          <b>одной и той же вещи</b>, выставленной подешевле или в другом городе.
+        </p>
+        <div class="drop" id="drop">
+          <input type="file" id="photo-file" accept="image/*" />
+          <span>Перетащи фото сюда или выбери файл</span>
+        </div>
+        <img id="photo-preview" class="photo-preview hidden" alt="preview" />
+        <label class="muted" style="display:block;margin-top:8px">…или ссылка на фото
+          <input id="photo-url" placeholder="https://…/photo.jpg" style="width:100%" />
+        </label>
+        <div class="controls">
+          <label class="muted">Порог похожести (расстояние ≤)
+            <input type="range" id="photo-threshold" min="4" max="20" value="12" />
+            <span id="photo-threshold-val">12</span>
+          </label>
+          <label class="muted">Фильтр (необязательно)
+            <select id="photo-filter"><option value="">Все лоты</option></select>
+          </label>
+          <button id="photo-example" class="btn">Загрузить пример фото</button>
+          <button id="photo-search-btn" class="btn primary">Искать похожее</button>
+          <button id="recompute-btn" class="btn" title="Дозагрузить хеши фото у существующих лотов">Пересчитать хеши</button>
+        </div>
+        <div id="photo-result" class="result"></div>
+        <div id="photo-cards" class="cards"></div>
+      </div>
+    </section>
+
+    <!-- IMPORT -->
+    <section id="tab-import" class="tab">
+      <header class="topbar">
+        <h1>Импорт объявлений</h1>
+      </header>
+      <div class="import-wrap">
+        <p class="muted">
+          Вставьте ссылки на Avito (по одной на строку), либо готовый JSON/CSV
+          со столбцами <code>title, price, url, …</code>. Ссылки Avito будут
+          распознаны автоматически; по каждой подтянется цена, описание и фото.
+        </p>
+        <textarea id="import-text" rows="10" placeholder="https://www.avito.ru/.../kurtka-1234567890&#10;https://www.avito.ru/.../nike-1234567891"></textarea>
+        <div class="controls">
+          <button id="import-btn" class="btn primary">Импортировать</button>
+          <button id="seed-btn" class="btn">Загрузить демо-данные</button>
+        </div>
+        <div id="import-result" class="result"></div>
+      </div>
+    </section>
+
+    <!-- SETTINGS -->
+    <section id="tab-settings" class="tab">
+      <header class="topbar">
+        <h1>Настройки</h1>
+        <div class="controls">
+          <button id="test-proxies" class="btn">Проверить прокси</button>
+          <button id="save-settings" class="btn primary">Сохранить</button>
+        </div>
+      </header>
+      <div class="import-wrap">
+        <div class="row">
+          <label>Регион Avito (slug)
+            <input id="set-region" placeholder="rossiya / moskva / spb" /></label>
+          <label>Макс. страниц за прогон
+            <input id="set-pages" type="number" min="1" max="10" /></label>
+        </div>
+        <div class="row">
+          <label>Задержка мин (сек)
+            <input id="set-dmin" type="number" min="0" step="0.5" /></label>
+          <label>Задержка макс (сек)
+            <input id="set-dmax" type="number" min="0" step="0.5" /></label>
+        </div>
+        <label>Прокси (по одному на строку; http://user:pass@host:port или socks5://…)
+          <textarea id="set-proxies" rows="6" placeholder="http://1.2.3.4:8080&#10;socks5://user:pass@5.6.7.8:1080"></textarea></label>
+        <label class="muted" style="flex-direction:row;align-items:center;gap:8px">
+          <input type="checkbox" id="set-playwright" /> Использовать headless-браузер (Playwright) для рендеринга
+        </label>
+        <label class="muted" style="flex-direction:row;align-items:center;gap:8px">
+          <input type="checkbox" id="set-autoscan" /> Авто-скан включённых фильтров (живой режим)
+        </label>
+        <label>Интервал авто-скана (мин)
+          <input id="set-interval" type="number" min="1" max="120" />
+        </label>
+        <label class="muted" style="flex-direction:row;align-items:center;gap:8px">
+          <input type="checkbox" id="set-demostream" /> Демо-поток (симуляция живого поступления лотов)
+        </label>
+        <div id="proxy-result" class="result"></div>
+        <p class="muted" style="font-size:12px">
+          Все настройки хранятся локально в <code>data/settings.json</code>. Регистрация не требуется.
+          Парсинг Avito ведётся «тихо»: ротация прокси и User-Agent, реалистичные заголовки,
+          случайные паузы и уважение к 429. Не используйте для массового сбора в нарушение правил Avito.
+        </p>
+      </div>
+    </section>
+
+    <!-- STATS -->
+    <section id="tab-stats" class="tab">
+      <header class="topbar"><h1>Статистика</h1></header>
+      <div id="stats" class="stats-grid"></div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/app.js"></script>
+</body>
+</html>
