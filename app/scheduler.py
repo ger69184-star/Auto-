@@ -1,76 +1,196 @@
 """
-Фоновый планировщик: периодически обходит все включённые фильтры (тихо, с задержками)
-и при необходимости подмешивает демо-поток, имитирующий живое поступление лотов.
-Запускается в lifespan приложения (см. app/main.py).
+Фоновый планировщик сканирования включённых фильтров.
+По умолчанию авто-скан ВЫКЛЮЧЕН — никаких самопроизвольных запросов и WARNING при старте.
+Когда пользователь запускает скан вручную или включает авто-скан в настройках,
+планировщик аккуратно обходит фильтры по очереди.
 """
 import asyncio
 import logging
 from datetime import datetime, timezone
 
 from app import db, settings
-from app.avito import search_avito
-from app.matcher import detect_brand, score_against_filter
+from app.avito import scan_avito_pipeline, search_avito
+from app.matcher import score_against_filter
 
 log = logging.getLogger("scheduler")
 
 STATE = {
+    "running": False,
     "last_scan_at": None,
     "last_found": 0,
-    "last_demo_added": 0,
-    "running": False,
+    "last_raw": 0,
+    "last_junk": 0,
+    "last_clothing": 0,
+    "last_footwear": 0,
+    "last_engine": "",
+    "last_blocked": False,
+    "last_warnings": [],
 }
 
 
-def _store_filter_results(f: dict, items: list[dict]) -> int:
+def _now_str() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def store_items_for_filter(items: list[dict], f: dict | None = None) -> tuple[int, int, int]:
+    """
+    Оценивает и сохраняет объявления в БД.
+    Возвращает (stored_count, clothing_stored, footwear_stored).
+    """
     stored = 0
+    c_cnt = 0
+    fw_cnt = 0
+    fid = f["id"] if f and f.get("id") else None
+
     for raw in items:
         score, reasons, passed = score_against_filter(raw, f)
-        raw["score"] = 0 if not passed else score
+        if not passed:
+            continue
+        raw["score"] = score
         raw["reasons"] = reasons
-        raw["filter_id"] = f["id"]
-        raw["brand"] = raw.get("brand") or detect_brand(
-            f"{raw.get('title','')} {raw.get('description','')}"
-        )
+        raw["filter_id"] = fid
         db.upsert_listing(raw)
         stored += 1
-    db.update_filter_run(f["id"], stored)
-    return stored
+        if raw.get("category") == "clothing":
+            c_cnt += 1
+        elif raw.get("category") == "footwear":
+            fw_cnt += 1
+
+    if fid is not None:
+        db.update_filter_run(fid, stored)
+
+    return stored, c_cnt, fw_cnt
 
 
-async def scan_once() -> dict:
-    """Один цикл: прогон всех включённых фильтров + опциональный демо-поток."""
+async def run_manual_scan(params: dict) -> dict:
+    """Ручной скан по параметрам из панели сканирования."""
     if STATE["running"]:
-        return {"skipped": True}
+        return {"skipped": True, "message": "Сканирование уже выполняется, подождите пару секунд."}
+
     STATE["running"] = True
     try:
-        s = settings.load_settings()
-        found_total = 0
-        filters_run = 0
+        res = await asyncio.to_thread(
+            scan_avito_pipeline,
+            query=params.get("query", ""),
+            include_keywords="",
+            exclude_keywords=params.get("exclude_keywords", ""),
+            item_type=params.get("item_type", "both"),
+            region=params.get("region", "all"),
+            pages=params.get("pages", 1),
+            sort_avito=params.get("sort_avito", "date"),
+        )
 
-        if s.get("auto_scan"):
-            for f in db.list_filters(only_enabled=True):
-                try:
-                    items, warnings = await asyncio.to_thread(search_avito, f)
-                except Exception as e:  # noqa: BLE001
-                    items, warnings = [], [str(e)]
-                if warnings:
-                    log.warning("Фильтр «%s»: %s", f["name"], warnings[0])
-                found_total += _store_filter_results(f, items)
-                filters_run += 1
-                # небольшая пауза между фильтрами, чтобы не «активить»
-                await asyncio.sleep(1.0)
+        virtual_filter = {
+            "id": None,
+            "brands": params.get("query", ""),
+            "exclude_keywords": params.get("exclude_keywords", ""),
+            "item_type": params.get("item_type", "both"),
+            "min_price": params.get("min_price"),
+            "max_price": params.get("max_price"),
+            "size": params.get("size", ""),
+            "condition": "any",
+        }
+        stored, c_cnt, fw_cnt = await asyncio.to_thread(store_items_for_filter, res["items"], virtual_filter)
+        filtered_by_conds = max(0, len(res["items"]) - stored)
+        total_junk = res["junk_filtered"] + filtered_by_conds
 
-        demo_added = 0
-        if s.get("demo_stream"):
-            demo_added = await asyncio.to_thread(db.insert_demo_stream_listing)
-
-        STATE["last_scan_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        STATE["last_found"] = found_total
-        STATE["last_demo_added"] = demo_added
+        STATE.update({
+            "last_scan_at": _now_str(),
+            "last_found": stored,
+            "last_raw": res["raw_found"],
+            "last_junk": total_junk,
+            "last_clothing": c_cnt,
+            "last_footwear": fw_cnt,
+            "last_engine": res["engine"],
+            "last_blocked": res["blocked"],
+            "last_warnings": res["warnings"],
+        })
         return {
-            "filters_run": filters_run,
-            "found": found_total,
-            "demo_added": demo_added,
+            "skipped": False,
+            "raw_found": res["raw_found"],
+            "junk_filtered": total_junk,
+            "stored": stored,
+            "clothing_count": c_cnt,
+            "footwear_count": fw_cnt,
+            "engine": res["engine"],
+            "blocked": res["blocked"],
+            "warnings": res["warnings"],
+            "scanned_at": STATE["last_scan_at"],
+        }
+    finally:
+        STATE["running"] = False
+
+
+async def scan_all_filters() -> dict:
+    """Прогон всех включённых фильтров (вручную кнопкой «Запустить все» или по расписанию)."""
+    if STATE["running"]:
+        return {"skipped": True, "message": "Сканирование уже выполняется"}
+
+    enabled = db.list_filters(only_enabled=True)
+    if not enabled:
+        return {
+            "skipped": False,
+            "filters_run": 0,
+            "raw_found": 0,
+            "junk_filtered": 0,
+            "stored": 0,
+            "clothing_count": 0,
+            "footwear_count": 0,
+            "blocked": False,
+            "warnings": ["Нет включённых фильтров. Создайте фильтр или используйте ручной скан."],
+        }
+
+    STATE["running"] = True
+    try:
+        total_raw = 0
+        total_junk = 0
+        total_stored = 0
+        total_c = 0
+        total_fw = 0
+        all_warnings: list[str] = []
+        blocked_any = False
+        engine = "chrome_tls"
+
+        for idx, f in enumerate(enabled):
+            items, warns, meta = await asyncio.to_thread(search_avito, f)
+            engine = meta.get("engine", engine)
+            total_raw += meta.get("raw_found", 0)
+            st, c_cnt, fw_cnt = await asyncio.to_thread(store_items_for_filter, items, f)
+            total_junk += meta.get("junk_filtered", 0) + max(0, len(items) - st)
+            total_stored += st
+            total_c += c_cnt
+            total_fw += fw_cnt
+            for w in warns:
+                if w not in all_warnings:
+                    all_warnings.append(w)
+            if meta.get("blocked"):
+                blocked_any = True
+                break
+            if idx + 1 < len(enabled):
+                await asyncio.sleep(1.5)
+
+        STATE.update({
+            "last_scan_at": _now_str(),
+            "last_found": total_stored,
+            "last_raw": total_raw,
+            "last_junk": total_junk,
+            "last_clothing": total_c,
+            "last_footwear": total_fw,
+            "last_engine": engine,
+            "last_blocked": blocked_any,
+            "last_warnings": all_warnings,
+        })
+        return {
+            "skipped": False,
+            "filters_run": len(enabled),
+            "raw_found": total_raw,
+            "junk_filtered": total_junk,
+            "stored": total_stored,
+            "clothing_count": total_c,
+            "footwear_count": total_fw,
+            "engine": engine,
+            "blocked": blocked_any,
+            "warnings": all_warnings,
             "scanned_at": STATE["last_scan_at"],
         }
     finally:
@@ -78,20 +198,23 @@ async def scan_once() -> dict:
 
 
 async def _loop() -> None:
-    # первый прогон сразу после старта, чтобы превью «ожило»
-    try:
-        await scan_once()
-    except Exception as e:  # noqa: BLE001
-        log.warning("первый скан не удался: %s", e)
-
+    """Фоновый цикл: спит и запускается ТОЛЬКО если пользователь явно включил auto_scan."""
     while True:
-        s = settings.load_settings()
-        interval = max(1, int(s.get("scan_interval_min", 5)))
-        await asyncio.sleep(interval * 60)
+        await asyncio.sleep(30)
+        cfg = settings.load_settings()
+        if not cfg.get("auto_scan"):
+            continue
+        interval_sec = max(120, int(cfg.get("scan_interval_min", 15)) * 60)
+        # Проверяем, прошло ли достаточно времени с последнего запуска
+        last_ts = getattr(_loop, "_last_auto_ts", 0.0)
+        now_ts = asyncio.get_running_loop().time()
+        if now_ts - last_ts < interval_sec:
+            continue
+        _loop._last_auto_ts = now_ts  # type: ignore[attr-defined]
         try:
-            await scan_once()
+            await scan_all_filters()
         except Exception as e:  # noqa: BLE001
-            log.warning("ошибка скана: %s", e)
+            log.info("Авто-скан пропущен: %s", e)
 
 
 def start() -> asyncio.Task:
@@ -99,9 +222,4 @@ def start() -> asyncio.Task:
 
 
 def status() -> dict:
-    return {
-        "running": STATE["running"],
-        "last_scan_at": STATE["last_scan_at"],
-        "last_found": STATE["last_found"],
-        "last_demo_added": STATE["last_demo_added"],
-    }
+    return dict(STATE)

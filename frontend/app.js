@@ -8,9 +8,44 @@ const STATUS_LABEL = {
   skipped: "Пропущено",
 };
 
-let filtersCache = [];
+const TYPE_LABEL = {
+  both: "👕+👟 Одежда и обувь",
+  clothing: "👕 Только одежда",
+  footwear: "👟 Только обувь",
+};
 
-// ---------- helpers ----------
+const PRESETS = {
+  mix: {
+    query: "Stone Island, Carhartt, New Balance, Nike",
+    type: "both",
+    max: "12000",
+  },
+  clothing: {
+    query: "Stone Island куртка, Carhartt толстовка, Ralph Lauren свитер, CP Company",
+    type: "clothing",
+    max: "13000",
+  },
+  footwear: {
+    query: "New Balance кроссовки, Nike Air, Salomon кроссовки, Asics",
+    type: "footwear",
+    max: "10000",
+  },
+  gorp: {
+    query: "Arc'teryx, The North Face, Salomon, Patagonia",
+    type: "both",
+    max: "15000",
+  },
+  lux: {
+    query: "Prada, Balenciaga, Maison Margiela, Rick Owens",
+    type: "both",
+    max: "25000",
+  },
+};
+
+let filtersCache = [];
+let activeCategory = "";
+
+// ---------- Утилиты ----------
 async function api(method, path, body) {
   const opts = { method, headers: {} };
   if (body !== undefined) {
@@ -19,33 +54,36 @@ async function api(method, path, body) {
   }
   const res = await fetch(path, opts);
   if (!res.ok) {
-    let msg = "Ошибка запроса";
-    try { msg = (await res.json()).detail || msg; } catch (_) {}
+    let msg = `Ошибка HTTP ${res.status}`;
+    try {
+      const data = await res.json();
+      msg = data.detail || msg;
+    } catch (_) {}
     throw new Error(msg);
   }
   if (res.status === 204) return null;
   return res.json();
 }
 
-function toast(msg, isError) {
+function toast(msg, isError = false) {
   const t = document.getElementById("toast");
   t.textContent = msg;
-  t.style.borderColor = isError ? "var(--red)" : "var(--line)";
+  t.style.borderColor = isError ? "var(--red)" : "var(--accent)";
   t.classList.remove("hidden");
   clearTimeout(toast._t);
-  toast._t = setTimeout(() => t.classList.add("hidden"), 2600);
+  toast._t = setTimeout(() => t.classList.add("hidden"), 3800);
 }
 
 function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, (c) =>
-    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])
+  );
 }
 
 function scoreColor(s) {
-  if (s >= 80) return "var(--green)";
+  if (s >= 75) return "var(--green)";
   if (s >= 50) return "var(--yellow)";
-  if (s >= 25) return "var(--accent)";
-  return "var(--muted)";
+  return "#93c5fd";
 }
 
 function fmtPrice(p) {
@@ -53,61 +91,120 @@ function fmtPrice(p) {
   return new Intl.NumberFormat("ru-RU").format(p) + " ₽";
 }
 
-// ---------- nav ----------
-document.querySelectorAll(".nav-btn").forEach((b) => {
-  b.addEventListener("click", () => switchTab(b.dataset.tab));
+function debounce(fn, ms) {
+  let timer;
+  return (...args) => {
+    clearTimeout(timer);
+    timer = setTimeout(() => fn(...args), ms);
+  };
+}
+
+// ---------- Навигация ----------
+document.querySelectorAll(".nav-btn").forEach((btn) => {
+  btn.addEventListener("click", () => switchTab(btn.dataset.tab));
 });
 
 function switchTab(tab) {
   document.querySelectorAll(".nav-btn").forEach((b) =>
-    b.classList.toggle("active", b.dataset.tab === tab));
-  document.querySelectorAll(".tab").forEach((s) =>
-    s.classList.toggle("active", s.id === "tab-" + tab));
-  if (tab === "feed") { loadFeed(); loadScanStatus(); }
-  if (tab === "review") loadReview();
-  if (tab === "filters") loadFilters();
-  if (tab === "photo") loadPhoto();
-  if (tab === "settings") loadSettings();
-  if (tab === "stats") loadStats();
+    b.classList.toggle("active", b.dataset.tab === tab)
+  );
+  document.querySelectorAll(".tab").forEach((sec) =>
+    sec.classList.toggle("active", sec.id === "tab-" + tab)
+  );
+  if (tab === "feed") {
+    loadFeed();
+    refreshCounters();
+  } else if (tab === "review") {
+    loadReview();
+  } else if (tab === "filters") {
+    loadFilters();
+  } else if (tab === "photo") {
+    loadPhotoTab();
+  } else if (tab === "settings") {
+    loadSettings();
+  } else if (tab === "stats") {
+    loadStats();
+  }
 }
 
-// ---------- listing card ----------
+async function refreshCounters() {
+  try {
+    const [st, sc] = await Promise.all([
+      api("GET", "/api/stats"),
+      api("GET", "/api/scan/status"),
+    ]);
+    document.getElementById("badge-total").textContent = st.total ?? 0;
+    document.getElementById("badge-review").textContent = st.new_to_review ?? 0;
+
+    const side = document.getElementById("side-status");
+    if (sc.running) {
+      side.textContent = "⏳ Идёт сканирование Avito…";
+    } else if (sc.last_scan_at) {
+      const eng = sc.last_engine && sc.last_engine.startsWith("browser") ? "Браузер" : "Chrome TLS";
+      side.textContent = `Последний скан: +${sc.last_found} лотов (${eng})`;
+    } else {
+      side.textContent = sc.has_cookies
+        ? "🟢 Куки Avito активны · готов к скану"
+        : "Готов к ручному сканированию";
+    }
+  } catch (_) {}
+}
+
+// ---------- Карточка объявления ----------
 function cardHtml(l) {
   const img = l.image_url
-    ? `<img src="${esc(l.image_url)}" alt="" onerror="this.style.display='none'" />`
-    : "нет фото";
+    ? `<img src="${esc(l.image_url)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.style.display='none'" />`
+    : `<span>Нет фото</span>`;
+
+  let catBadge = "";
+  if (l.category === "clothing") {
+    catBadge = `<span class="cat-badge cat-clothing">👕 Одежда</span>`;
+  } else if (l.category === "footwear") {
+    catBadge = `<span class="cat-badge cat-footwear">👟 Обувь</span>`;
+  }
+
   const brand = l.brand ? `<span class="brand-badge">${esc(l.brand)}</span>` : "";
-  const reasons = (l.reasons || []).map((r) => `<li>${esc(r)}</li>`).join("");
+  const size = l.size ? `<span class="size-badge">${esc(l.size)}</span>` : "";
   const status = l.status || "new";
-  const ct = l.created_at ? Date.parse(l.created_at.replace(" ", "T") + "Z") : 0;
-  const isNew = ct && (Date.now() - ct) < 15 * 60000;
-  const newBadge = isNew ? `<span class="new-badge">🆕</span>` : "";
+  const locParts = [l.location, l.posted_at].filter(Boolean).join(" · ");
+  const desc = l.description
+    ? `<div class="desc-snippet">${esc(l.description)}</div>`
+    : "";
+  const reasons = (l.reasons || []).slice(0, 4).map((r) => `<li>${esc(r)}</li>`).join("");
+
+  const titleEl = l.url
+    ? `<a class="title-link" href="${esc(l.url)}" target="_blank" rel="noopener">${esc(l.title || "Объявление Avito")} ↗</a>`
+    : `<div class="title-link">${esc(l.title || "(без названия)")}</div>`;
+
   return `
-  <div class="card" data-id="${l.id}">
+  <article class="card" data-id="${l.id}">
     <div class="thumb">
       ${img}
-      <span class="score-badge" style="color:${scoreColor(l.score)}">${l.score}</span>
+      ${catBadge}
+      <span class="score-badge" style="color:${scoreColor(l.score)}" title="Оценка ресейл-выгоды">${l.score}</span>
     </div>
     <div class="body">
-      <div class="title">${newBadge}${esc(l.title || "(без названия)")}</div>
-      <div class="meta">
+      ${titleEl}
+      <div class="meta-row">
         <span class="price">${fmtPrice(l.price)}</span>
         ${brand}
-        <span class="loc">${esc(l.location || "")}</span>
+        ${size}
       </div>
-      <div class="meta"><span class="status-pill status-${status}">${STATUS_LABEL[status] || status}</span></div>
+      <div class="meta-row">
+        <span class="status-pill status-${status}">${STATUS_LABEL[status] || status}</span>
+        ${locParts ? `<span class="loc-line">${esc(locParts)}</span>` : ""}
+      </div>
+      ${desc}
       ${reasons ? `<ul class="reasons">${reasons}</ul>` : ""}
-      ${l.url ? `<a class="muted" href="${esc(l.url)}" target="_blank" rel="noopener">Открыть на Avito ↗</a>` : ""}
-      <input class="note-input" placeholder="Заметка (подлинность, швы, договорённость…)"
-             value="${esc(l.note)}" data-note="${l.id}" />
-      <div class="actions">
-        <button class="btn sm green" data-act="authentic">Подлинное</button>
-        <button class="btn sm red" data-act="fake">Подделка</button>
-        <button class="btn sm purple" data-act="bought">Куплено</button>
-        <button class="btn sm" data-act="skipped">Пропустить</button>
+      <input class="note-input" type="text" placeholder="Заметка (бирки, замеры, торг…)" value="${esc(l.note)}" data-note="${l.id}" />
+      <div class="card-actions">
+        <button type="button" class="btn sm green ${status === "authentic" ? "is-active" : ""}" data-act="authentic">✓ Ориг</button>
+        <button type="button" class="btn sm red ${status === "fake" ? "is-active" : ""}" data-act="fake">✕ Паль</button>
+        <button type="button" class="btn sm purple ${status === "bought" ? "is-active" : ""}" data-act="bought">Куплено</button>
+        <button type="button" class="btn sm ${status === "skipped" ? "is-active" : ""}" data-act="skipped">Скип</button>
       </div>
     </div>
-  </div>`;
+  </article>`;
 }
 
 function bindCardActions(root) {
@@ -117,136 +214,367 @@ function bindCardActions(root) {
       btn.addEventListener("click", async () => {
         try {
           await api("PATCH", `/api/listings/${id}`, { status: btn.dataset.act });
-          toast("Статус обновлён");
-          if (document.getElementById("tab-review").classList.contains("active")) loadReview();
-          else loadFeed();
-        } catch (e) { toast(e.message, true); }
+          toast(`Статус: ${STATUS_LABEL[btn.dataset.act]}`);
+          refreshCounters();
+          if (document.getElementById("tab-review").classList.contains("active")) {
+            loadReview();
+          } else {
+            loadFeed();
+          }
+        } catch (e) {
+          toast(e.message, true);
+        }
       });
     });
     const note = card.querySelector("[data-note]");
     if (note) {
-      note.addEventListener("blur", async () => {
-        try { await api("PATCH", `/api/listings/${id}`, { note: note.value }); }
-        catch (e) { toast(e.message, true); }
+      note.addEventListener("change", async () => {
+        try {
+          await api("PATCH", `/api/listings/${id}`, { note: note.value });
+          toast("Заметка сохранена");
+        } catch (e) {
+          toast(e.message, true);
+        }
       });
     }
   });
 }
 
-// ---------- feed ----------
+// ---------- Ручной скан Avito ----------
+document.querySelectorAll("[data-preset]").forEach((chip) => {
+  chip.addEventListener("click", () => {
+    const p = PRESETS[chip.dataset.preset];
+    if (!p) return;
+    document.getElementById("m-query").value = p.query;
+    document.getElementById("m-type").value = p.type;
+    document.getElementById("m-max").value = p.max;
+    toast("Подставлен шаблон — нажмите «Запустить ручной скан Avito»");
+  });
+});
+
+function renderScanReport(r) {
+  const box = document.getElementById("scan-report");
+  box.classList.remove("hidden", "blocked");
+  if (r.blocked) box.classList.add("blocked");
+
+  const engLabel = (r.engine || "").startsWith("browser")
+    ? `Браузер (${r.engine.replace("browser:", "")})`
+    : "Chrome TLS";
+
+  const metrics = `
+    <div class="report-metrics">
+      <span class="metric-pill">Карточек с Avito: <b>${r.raw_found ?? 0}</b></span>
+      <span class="metric-pill">Отсеяно мусора/реплик: <b>${r.junk_filtered ?? 0}</b></span>
+      <span class="metric-pill">Сохранено годных: <b>${r.stored ?? 0}</b></span>
+      <span class="metric-pill">👕 Одежда: <b>${r.clothing_count ?? 0}</b></span>
+      <span class="metric-pill">👟 Обувь: <b>${r.footwear_count ?? 0}</b></span>
+      <span class="muted">Движок: ${esc(engLabel)}</span>
+    </div>
+  `;
+
+  let warnHtml = "";
+  if (r.warnings && r.warnings.length) {
+    warnHtml = `<div class="muted" style="color:#fcd34d">⚠️ ${esc(r.warnings.join(" "))}</div>`;
+  }
+  if (r.blocked) {
+    warnHtml += `
+      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:4px">
+        <button type="button" class="btn sm warn-outline" id="report-unlock-btn">
+          🔓 Открыть браузер Edge/Chrome и пройти капчу
+        </button>
+        <span class="muted">После разового прохождения куки сохранятся автоматически.</span>
+      </div>
+    `;
+  }
+
+  box.innerHTML = metrics + warnHtml;
+  const unlockBtn = document.getElementById("report-unlock-btn");
+  if (unlockBtn) unlockBtn.addEventListener("click", triggerBrowserUnlock);
+}
+
+document.getElementById("manual-scan-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const btn = document.getElementById("manual-scan-btn");
+  const hint = document.getElementById("scan-live-hint");
+  const payload = {
+    query: document.getElementById("m-query").value.trim(),
+    item_type: document.getElementById("m-type").value,
+    region: document.getElementById("m-region").value,
+    min_price: valOrNull("m-min"),
+    max_price: valOrNull("m-max"),
+    size: document.getElementById("m-size").value.trim(),
+    exclude_keywords: document.getElementById("m-exc").value.trim(),
+    sort_avito: document.getElementById("m-sort").value,
+    pages: Number(document.getElementById("m-pages").value) || 1,
+  };
+
+  btn.disabled = true;
+  btn.textContent = "⏳ Сканируем Avito…";
+  hint.textContent = "Загружаем выдачу Avito и фильтруем объявления (обычно 3–15 сек)…";
+
+  try {
+    const r = await api("POST", "/api/scan/manual", payload);
+    if (r.skipped) {
+      toast(r.message || "Скан уже идёт");
+    } else {
+      renderScanReport(r);
+      toast(`Готово: +${r.stored} объявлений (👕 ${r.clothing_count}, 👟 ${r.footwear_count})`);
+      await loadFeed();
+      await refreshCounters();
+    }
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "🔍 Запустить ручной скан Avito";
+    hint.textContent = "Анти-мусор активен: реплики, патчи, коробки и размерные ряды отсекаются";
+  }
+});
+
+document.getElementById("save-as-filter-btn").addEventListener("click", async () => {
+  const q = document.getElementById("m-query").value.trim();
+  const itemType = document.getElementById("m-type").value;
+  const name = q
+    ? `${q.slice(0, 38)} (${itemType === "clothing" ? "одежда" : itemType === "footwear" ? "обувь" : "всё"})`
+    : "Авто-подборка брендов (одежда и обувь)";
+  const payload = {
+    name,
+    brands: q,
+    include_keywords: "",
+    exclude_keywords: document.getElementById("m-exc").value.trim() || "реплика, копия, паль, под заказ",
+    item_type: itemType,
+    min_price: valOrNull("m-min"),
+    max_price: valOrNull("m-max"),
+    size: document.getElementById("m-size").value.trim(),
+    region: document.getElementById("m-region").value || "all",
+    condition: "any",
+    enabled: true,
+  };
+  try {
+    await api("POST", "/api/filters", payload);
+    toast(`Фильтр «${name}» сохранён!`);
+  } catch (e) {
+    toast(e.message, true);
+  }
+});
+
+async function runAllSavedFilters(triggerBtn) {
+  const oldText = triggerBtn.textContent;
+  triggerBtn.disabled = true;
+  triggerBtn.textContent = "⏳ Сканируем…";
+  try {
+    const r = await api("POST", "/api/scan/now");
+    if (r.skipped) {
+      toast(r.message || "Сканирование уже идёт");
+    } else {
+      renderScanReport(r);
+      toast(`Проверено фильтров: ${r.filters_run}, сохранено: ${r.stored}`);
+      await loadFeed();
+      await refreshCounters();
+      if (document.getElementById("tab-filters").classList.contains("active")) {
+        loadFilters();
+      }
+    }
+  } catch (e) {
+    toast(e.message, true);
+  } finally {
+    triggerBtn.disabled = false;
+    triggerBtn.textContent = oldText;
+  }
+}
+
+document.getElementById("run-all-filters").addEventListener("click", (e) => runAllSavedFilters(e.currentTarget));
+document.getElementById("run-filters-tab").addEventListener("click", (e) => runAllSavedFilters(e.currentTarget));
+
+async function triggerBrowserUnlock() {
+  toast("Открываем браузер Edge/Chrome… Если появится капча Avito — пройдите её, окно закроется само.");
+  try {
+    const r = await api("POST", "/api/avito/unlock");
+    if (r.ok) {
+      toast(r.message || "Доступ подтверждён, куки сохранены!");
+      refreshCounters();
+    } else {
+      toast(r.error || "Не удалось подтвердить доступ", true);
+    }
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+document.getElementById("unlock-avito-top").addEventListener("click", triggerBrowserUnlock);
+document.getElementById("unlock-avito-settings").addEventListener("click", triggerBrowserUnlock);
+
+// ---------- Лента объявлений ----------
+document.querySelectorAll("#cat-tabs .seg-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll("#cat-tabs .seg-btn").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    activeCategory = btn.dataset.cat || "";
+    loadFeed();
+  });
+});
+
 async function loadFeed() {
   const status = document.getElementById("filter-status").value;
   const sort = document.getElementById("sort").value;
   const q = document.getElementById("search").value.trim();
+
   const params = new URLSearchParams({ sort });
   if (status) params.set("status", status);
+  if (activeCategory) params.set("category", activeCategory);
   if (q) params.set("q", q);
+
   const feed = document.getElementById("feed");
-  feed.innerHTML = "<div class='empty'>Загрузка…</div>";
   try {
     const items = await api("GET", `/api/listings?${params.toString()}`);
     if (!items.length) {
-      feed.innerHTML = "<div class='empty'>Пока пусто. Создайте фильтр и запустите поиск или импортируйте ссылки.</div>";
+      feed.innerHTML = `
+        <div class="empty">
+          Объявлений пока нет. Выберите быстрый шаблон выше или введите бренд и нажмите
+          <b>«🔍 Запустить ручной скан Avito»</b>.
+        </div>`;
       return;
     }
     feed.innerHTML = items.map(cardHtml).join("");
     bindCardActions(feed);
-  } catch (e) { feed.innerHTML = `<div class='empty'>${esc(e.message)}</div>`; }
+  } catch (e) {
+    feed.innerHTML = `<div class="empty">${esc(e.message)}</div>`;
+  }
 }
 
-document.getElementById("search").addEventListener("input", debounce(loadFeed, 300));
+document.getElementById("search").addEventListener("input", debounce(loadFeed, 280));
 document.getElementById("filter-status").addEventListener("change", loadFeed);
 document.getElementById("sort").addEventListener("change", loadFeed);
 
-// ---------- review ----------
+document.getElementById("export-csv").addEventListener("click", () => {
+  window.location.href = "/api/export/listings.csv";
+});
+
+document.getElementById("clear-feed").addEventListener("click", async () => {
+  const st = document.getElementById("filter-status").value;
+  const label = st ? `все объявления со статусом «${STATUS_LABEL[st]}»` : "всю ленту объявлений";
+  if (!confirm(`Удалить ${label}?`)) return;
+  try {
+    const url = st ? `/api/listings?status=${encodeURIComponent(st)}` : "/api/listings";
+    const r = await api("DELETE", url);
+    toast(`Удалено объявлений: ${r.deleted}`);
+    loadFeed();
+    refreshCounters();
+  } catch (e) {
+    toast(e.message, true);
+  }
+});
+
+// ---------- Проверка подлинности ----------
 async function loadReview() {
   const box = document.getElementById("review");
-  box.innerHTML = "<div class='empty'>Загрузка…</div>";
   try {
     const items = await api("GET", "/api/listings?status=new&sort=score");
-    document.getElementById("review-count").textContent =
-      items.length ? `К проверке: ${items.length}` : "";
+    document.getElementById("review-count").textContent = `К проверке: ${items.length}`;
     if (!items.length) {
-      box.innerHTML = "<div class='empty'>Всё проверено 🎉 Новых лотов нет.</div>";
+      box.innerHTML = `<div class="empty">Все найденные лоты проверены. Запустите новый скан на первой вкладке!</div>`;
       return;
     }
     box.innerHTML = items.map(cardHtml).join("");
     bindCardActions(box);
-  } catch (e) { box.innerHTML = `<div class='empty'>${esc(e.message)}</div>`; }
+  } catch (e) {
+    box.innerHTML = `<div class="empty">${esc(e.message)}</div>`;
+  }
 }
 
-// ---------- filters ----------
+// ---------- Фильтры ----------
 async function loadFilters() {
   const box = document.getElementById("filters");
-  box.innerHTML = "<div class='empty'>Загрузка…</div>";
   try {
     filtersCache = await api("GET", "/api/filters");
     if (!filtersCache.length) {
-      box.innerHTML = "<div class='empty'>Фильтров нет. Создайте первый — он задаёт, какие бренды/цены искать.</div>";
+      box.innerHTML = `<div class="empty">Сохранённых фильтров нет. Нажмите «+ Создать фильтр».</div>`;
       return;
     }
     box.innerHTML = filtersCache.map(filterCardHtml).join("");
     bindFilterActions(box);
-  } catch (e) { box.innerHTML = `<div class='empty'>${esc(e.message)}</div>`; }
+  } catch (e) {
+    box.innerHTML = `<div class="empty">${esc(e.message)}</div>`;
+  }
 }
 
 function filterCardHtml(f) {
   const tags = [];
+  tags.push(`<span class="tag">${esc(TYPE_LABEL[f.item_type] || TYPE_LABEL.both)}</span>`);
   if (f.brands) tags.push(`<span class="tag">Бренды: ${esc(f.brands)}</span>`);
   if (f.include_keywords) tags.push(`<span class="tag">+ ${esc(f.include_keywords)}</span>`);
   if (f.exclude_keywords) tags.push(`<span class="tag">− ${esc(f.exclude_keywords)}</span>`);
-  if (f.max_price) tags.push(`<span class="tag">до ${fmtPrice(f.max_price)}</span>`);
   if (f.min_price) tags.push(`<span class="tag">от ${fmtPrice(f.min_price)}</span>`);
-  if (f.size) tags.push(`<span class="tag">размер ${esc(f.size)}</span>`);
+  if (f.max_price) tags.push(`<span class="tag">до ${fmtPrice(f.max_price)}</span>`);
+  if (f.size) tags.push(`<span class="tag">р-р: ${esc(f.size)}</span>`);
   if (f.region) tags.push(`<span class="tag">регион: ${esc(f.region)}</span>`);
-  if (f.condition && f.condition !== "any")
-    tags.push(`<span class="tag">${f.condition === "new" ? "только новое" : "только б/у"}</span>`);
-  const enabled = f.enabled ? "" : " (выкл.)";
+
   const lastRun = f.last_run_at
-    ? `<div class="muted" style="margin-top:6px;font-size:12px">Последний запуск: ${esc(f.last_run_at)} · найдено ${f.last_run_found}</div>`
-    : `<div class="muted" style="margin-top:6px;font-size:12px">Ещё не запускался</div>`;
+    ? `Последний скан: ${esc(f.last_run_at)} · сохранено ${f.last_run_found}`
+    : "Ещё не запускался";
+
   return `
   <div class="filter-card" data-id="${f.id}">
-    <h3>${esc(f.name)}${enabled}</h3>
-    <div class="ftags">${tags.join("") || "<span class='muted'>без условий</span>"}</div>
-    ${lastRun}
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+      <h3>${esc(f.name)}</h3>
+      <span class="status-pill ${f.enabled ? "status-authentic" : "status-skipped"}">
+        ${f.enabled ? "Включён" : "Выкл"}
+      </span>
+    </div>
+    <div class="ftags">${tags.join("")}</div>
+    <div class="muted">${lastRun}</div>
     <div class="factions">
-      <button class="btn sm primary" data-run="${f.id}">▶ Запустить поиск</button>
-      <button class="btn sm" data-edit="${f.id}">Изменить</button>
-      <button class="btn sm red" data-del="${f.id}">Удалить</button>
+      <button type="button" class="btn sm primary" data-run="${f.id}">▶ Сканировать</button>
+      <button type="button" class="btn sm" data-edit="${f.id}">Изменить</button>
+      <button type="button" class="btn sm" data-toggle="${f.id}">${f.enabled ? "Выключить" : "Включить"}</button>
+      <button type="button" class="btn sm red" data-del="${f.id}">Удалить</button>
     </div>
   </div>`;
 }
 
 function bindFilterActions(box) {
   box.querySelectorAll("[data-run]").forEach((b) =>
-    b.addEventListener("click", () => runFilter(b.dataset.run)));
+    b.addEventListener("click", () => runSingleFilter(b.dataset.run, b))
+  );
   box.querySelectorAll("[data-edit]").forEach((b) =>
-    b.addEventListener("click", () => openFilterModal(b.dataset.edit)));
+    b.addEventListener("click", () => openFilterModal(b.dataset.edit))
+  );
+  box.querySelectorAll("[data-toggle]").forEach((b) =>
+    b.addEventListener("click", async () => {
+      const f = filtersCache.find((x) => String(x.id) === String(b.dataset.toggle));
+      if (!f) return;
+      await api("PUT", `/api/filters/${f.id}`, { enabled: !f.enabled });
+      loadFilters();
+    })
+  );
   box.querySelectorAll("[data-del]").forEach((b) =>
     b.addEventListener("click", async () => {
-      if (!confirm("Удалить фильтр?")) return;
-      try { await api("DELETE", `/api/filters/${b.dataset.del}`); toast("Удалено"); loadFilters(); }
-      catch (e) { toast(e.message, true); }
-    }));
+      if (!confirm("Удалить этот фильтр?")) return;
+      await api("DELETE", `/api/filters/${b.dataset.del}`);
+      toast("Фильтр удалён");
+      loadFilters();
+    })
+  );
 }
 
-async function runFilter(id) {
-  const btn = document.querySelector(`[data-run="${id}"]`);
+async function runSingleFilter(id, btn) {
   const old = btn.textContent;
-  btn.textContent = "…идёт поиск";
   btn.disabled = true;
+  btn.textContent = "⏳ Скан…";
   try {
     const r = await api("POST", `/api/filters/${id}/run`);
-    let msg = `«${r.filter}»: найдено ${r.found}, добавлено ${r.stored}`;
-    if (r.warnings.length) msg += "\n⚠ " + r.warnings.join(" ");
-    toast(msg);
-    loadFeed();
-  } catch (e) { toast(e.message, true); }
-  finally { btn.textContent = old; btn.disabled = false; }
+    toast(`«${r.filter}»: сохранено ${r.stored} (👕 ${r.clothing_count}, 👟 ${r.footwear_count}), отсеяно ${r.junk_filtered}`);
+    loadFilters();
+    refreshCounters();
+  } catch (e) {
+    toast(e.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = old;
+  }
 }
 
-// ---------- filter modal ----------
+// Модалка фильтра
 const modal = document.getElementById("filter-modal");
 document.getElementById("new-filter").addEventListener("click", () => openFilterModal());
 document.getElementById("filter-cancel").addEventListener("click", () => modal.classList.add("hidden"));
@@ -256,13 +584,14 @@ function openFilterModal(id) {
   document.getElementById("filter-modal-title").textContent = f ? "Изменить фильтр" : "Новый фильтр";
   document.getElementById("f-id").value = f ? f.id : "";
   document.getElementById("f-name").value = f ? f.name : "";
+  document.getElementById("f-type").value = f && f.item_type ? f.item_type : "both";
+  document.getElementById("f-region").value = f && f.region ? f.region : "all";
   document.getElementById("f-brands").value = f ? f.brands : "";
   document.getElementById("f-inc").value = f ? f.include_keywords : "";
-  document.getElementById("f-exc").value = f ? f.exclude_keywords : "";
+  document.getElementById("f-exc").value = f ? f.exclude_keywords : "реплика, копия, паль, под заказ";
   document.getElementById("f-min").value = f && f.min_price != null ? f.min_price : "";
   document.getElementById("f-max").value = f && f.max_price != null ? f.max_price : "";
   document.getElementById("f-size").value = f ? f.size : "";
-  document.getElementById("f-region").value = f ? f.region : "";
   document.getElementById("f-cond").value = f ? f.condition : "any";
   modal.classList.remove("hidden");
 }
@@ -272,121 +601,63 @@ document.getElementById("filter-form").addEventListener("submit", async (e) => {
   const id = document.getElementById("f-id").value;
   const payload = {
     name: document.getElementById("f-name").value.trim(),
+    item_type: document.getElementById("f-type").value,
+    region: document.getElementById("f-region").value.trim() || "all",
     brands: document.getElementById("f-brands").value.trim(),
     include_keywords: document.getElementById("f-inc").value.trim(),
     exclude_keywords: document.getElementById("f-exc").value.trim(),
-    min_price: numOrNull("f-min"),
-    max_price: numOrNull("f-max"),
+    min_price: valOrNull("f-min"),
+    max_price: valOrNull("f-max"),
     size: document.getElementById("f-size").value.trim(),
-    region: document.getElementById("f-region").value.trim(),
     condition: document.getElementById("f-cond").value,
   };
   try {
     if (id) await api("PUT", `/api/filters/${id}`, payload);
     else await api("POST", "/api/filters", payload);
     modal.classList.add("hidden");
-    toast("Сохранено");
+    toast("Фильтр сохранён");
     loadFilters();
-  } catch (e) { toast(e.message, true); }
+  } catch (err) {
+    toast(err.message, true);
+  }
 });
 
-function numOrNull(el) {
-  const v = document.getElementById(el).value;
+function valOrNull(elId) {
+  const v = document.getElementById(elId).value.trim();
   return v === "" ? null : Number(v);
 }
 
-// ---------- import ----------
-document.getElementById("import-btn").addEventListener("click", async () => {
-  const text = document.getElementById("import-text").value;
-  const btn = document.getElementById("import-btn");
-  btn.disabled = true; btn.textContent = "Импорт…";
-  try {
-    const r = await api("POST", "/api/import", { text });
-    let msg = `Добавлено: ${r.inserted}`;
-    if (r.warnings.length) msg += "\n⚠ " + r.warnings.join(" ");
-    document.getElementById("import-result").innerHTML =
-      `<div class="ok">${esc("Добавлено: " + r.inserted)}</div>` +
-      (r.warnings.length ? `<div class="warn">${esc(r.warnings.join("; "))}</div>` : "");
-    toast(msg);
-    loadFeed();
-  } catch (e) { toast(e.message, true); }
-  finally { btn.disabled = false; btn.textContent = "Импортировать"; }
-});
-
-document.getElementById("seed-btn").addEventListener("click", async () => {
-  try {
-    const r = await api("POST", "/api/seed-demo");
-    toast(`Демо-данные загружены: ${r.inserted}`);
-    loadFeed();
-  } catch (e) { toast(e.message, true); }
-});
-
-// ---------- stats ----------
-async function loadStats() {
-  const box = document.getElementById("stats");
-  box.innerHTML = "<div class='empty'>Загрузка…</div>";
-  try {
-    const s = await api("GET", "/api/stats");
-    const byStatus = s.by_status || {};
-    const rows = Object.entries(byStatus).map(([k, v]) =>
-      `<div class="row"><span>${STATUS_LABEL[k] || k}</span><b>${v}</b></div>`).join("");
-    box.innerHTML = `
-      <div class="stat-card"><div class="num">${s.total}</div><div class="lbl">Всего лотов</div></div>
-      <div class="stat-card"><div class="num">${s.filters}</div><div class="lbl">Фильтров</div></div>
-      <div class="stat-card"><div class="num">${s.avg_score}</div><div class="lbl">Средняя оценка</div></div>
-      <div class="stat-card"><div class="num">${fmtPrice(s.bought_sum)}</div><div class="lbl">Потрачено (куплено)</div></div>
-      <div class="stat-card" style="grid-column:1/-1">
-        <div class="lbl" style="margin-bottom:8px">По статусам</div>
-        <div class="stat-bar">${rows || "<span class='muted'>нет данных</span>"}</div>
-      </div>`;
-  } catch (e) { box.innerHTML = `<div class='empty'>${esc(e.message)}</div>`; }
-}
-
-// ---------- photo search ----------
-async function loadPhoto() {
-  // заполняем список фильтров
+// ---------- Поиск по фото ----------
+async function loadPhotoTab() {
   const sel = document.getElementById("photo-filter");
   try {
     const fs = await api("GET", "/api/filters");
-    sel.innerHTML = '<option value="">Все лоты</option>' +
+    sel.innerHTML =
+      '<option value="">Все собранные лоты</option>' +
       fs.map((f) => `<option value="${f.id}">${esc(f.name)}</option>`).join("");
-  } catch (e) { /* ignore */ }
+  } catch (_) {}
 }
 
 document.getElementById("photo-threshold").addEventListener("input", (e) => {
   document.getElementById("photo-threshold-val").textContent = e.target.value;
 });
 
-document.getElementById("photo-search-btn").addEventListener("click", photoSearch);
-
-// Одним кликом: подгружаем локальный пример-фото (/sample/1) и сразу ищем похожее
-document.getElementById("photo-example").addEventListener("click", async () => {
-  try {
-    const res = await fetch("/sample/1");
-    const blob = await res.blob();
-    const file = new File([blob], "sample.png", { type: "image/png" });
-    const dt = new DataTransfer();
-    dt.items.add(file);
-    const input = document.getElementById("photo-file");
-    input.files = dt.files;
-    const prev = document.getElementById("photo-preview");
-    prev.src = URL.createObjectURL(blob);
+document.getElementById("photo-file").addEventListener("change", (e) => {
+  const f = e.target.files[0];
+  const prev = document.getElementById("photo-preview");
+  if (!f) {
+    prev.classList.add("hidden");
+    return;
+  }
+  const reader = new FileReader();
+  reader.onload = (ev) => {
+    prev.src = ev.target.result;
     prev.classList.remove("hidden");
-    await photoSearch();
-  } catch (e) { toast("Не удалось загрузить пример: " + e.message, true); }
+  };
+  reader.readAsDataURL(f);
 });
 
-document.getElementById("recompute-btn").addEventListener("click", async () => {
-  const btn = document.getElementById("recompute-btn");
-  btn.disabled = true; btn.textContent = "Считаем…";
-  try {
-    const r = await api("POST", "/api/recompute-hashes");
-    toast(`Хешей дозагружено: ${r.done}, осталось без фото: ${r.remaining}`);
-  } catch (e) { toast(e.message, true); }
-  finally { btn.disabled = false; btn.textContent = "Пересчитать хеши"; }
-});
-
-async function photoSearch() {
+document.getElementById("photo-search-btn").addEventListener("click", async () => {
   const btn = document.getElementById("photo-search-btn");
   const fileInput = document.getElementById("photo-file");
   const url = document.getElementById("photo-url").value.trim();
@@ -394,7 +665,7 @@ async function photoSearch() {
   const fid = document.getElementById("photo-filter").value;
 
   if (!fileInput.files.length && !url) {
-    toast("Загрузите фото или вставьте ссылку", true);
+    toast("Выберите файл фотографии или укажите ссылку", true);
     return;
   }
 
@@ -404,138 +675,158 @@ async function photoSearch() {
   fd.append("threshold", threshold);
   if (fid) fd.append("filter_id", fid);
 
-  btn.disabled = true; btn.textContent = "Ищем…";
-  document.getElementById("photo-result").innerHTML = "<span class='muted'>Сравниваем с фото лотов…</span>";
+  btn.disabled = true;
+  btn.textContent = "⏳ Сравниваем фото…";
+  document.getElementById("photo-result").innerHTML = `<span class="muted">Скачиваем и сравниваем хеши фотографий…</span>`;
+
   try {
     const res = await fetch("/api/photo-search", { method: "POST", body: fd });
     const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || "ошибка");
-    const box = document.getElementById("photo-cards");
+    if (!res.ok) throw new Error(data.detail || "Ошибка поиска");
     document.getElementById("photo-result").innerHTML =
-      `<span class="ok">Проверено фото: ${data.scanned}, найдено похожих: ${data.count} (порог ${data.threshold})</span>`;
+      `<span class="ok">Проверено объявлений с фото: ${data.scanned} · Найдено совпадений: ${data.count}</span>`;
+    const box = document.getElementById("photo-cards");
     if (!data.matches.length) {
-      box.innerHTML = "<div class='empty'>Похожих лотов не найдено. Импортируйте больше объявлений с фото или ослабьте порог.</div>";
+      box.innerHTML = `<div class="empty">Похожих вещей среди собранных лотов не найдено. Сначала просканируйте Avito по нужным брендам или увеличьте порог.</div>`;
       return;
     }
-    box.innerHTML = data.matches.map(photoCardHtml).join("");
+    box.innerHTML = data.matches.map((m) => {
+      const badge = `<div class="meta-row"><span class="status-pill status-authentic">Сходство ${m.similarity}% · dist ${m.distance}</span></div>`;
+      return cardHtml(m.listing).replace('<div class="body">', `<div class="body">${badge}`);
+    }).join("");
     bindCardActions(box);
-  } catch (e) { toast(e.message, true); document.getElementById("photo-result").innerHTML = ""; }
-  finally { btn.disabled = false; btn.textContent = "Искать похожее"; }
-}
+  } catch (e) {
+    toast(e.message, true);
+    document.getElementById("photo-result").innerHTML = "";
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "🔍 Искать похожие объявления";
+  }
+});
 
-function photoCardHtml(m) {
-  const l = m.listing;
-  const simLine =
-    `<div class="meta"><span class="brand-badge" style="background:#143a2a;color:#9fffd0">` +
-    `Похожесть ${m.similarity}% · расстояние ${m.distance}</span></div>`;
-  let html = cardHtml(l);
-  return html.replace('<div class="body">', `<div class="body">${simLine}`);
-}
+document.getElementById("recompute-btn").addEventListener("click", async () => {
+  const btn = document.getElementById("recompute-btn");
+  btn.disabled = true;
+  btn.textContent = "⏳ Считаем хеши…";
+  try {
+    const r = await api("POST", "/api/recompute-hashes");
+    toast(`Готово: обработано ${r.done} фото, осталось ${r.remaining}`);
+  } catch (e) {
+    toast(e.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "🔄 Досчитать хеши фото у лотов";
+  }
+});
 
-// ---------- settings ----------
+// ---------- Импорт ----------
+document.getElementById("import-btn").addEventListener("click", async () => {
+  const text = document.getElementById("import-text").value;
+  const btn = document.getElementById("import-btn");
+  btn.disabled = true;
+  btn.textContent = "⏳ Загружаем с Avito…";
+  try {
+    const r = await api("POST", "/api/import", { text });
+    document.getElementById("import-result").innerHTML =
+      `<div class="ok">Импортировано объявлений: ${r.inserted}</div>` +
+      (r.warnings.length ? `<div class="warn">${esc(r.warnings.join("; "))}</div>` : "");
+    toast(`Импортировано: ${r.inserted}`);
+    refreshCounters();
+  } catch (e) {
+    toast(e.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "⬇️ Загрузить и оценить";
+  }
+});
+
+// ---------- Настройки ----------
 async function loadSettings() {
   try {
     const s = await api("GET", "/api/settings");
-    document.getElementById("set-region").value = s.region || "";
-    document.getElementById("set-pages").value = s.max_pages || 2;
-    document.getElementById("set-dmin").value = s.delay_min ?? 2;
-    document.getElementById("set-dmax").value = s.delay_max ?? 5;
-    document.getElementById("set-proxies").value = (s.proxies || []).join("\n");
-    document.getElementById("set-playwright").checked = !!s.use_playwright;
+    document.getElementById("set-region").value = s.region || "all";
+    document.getElementById("set-pages").value = s.max_pages ?? 2;
+    document.getElementById("set-dmin").value = s.delay_min ?? 1.5;
+    document.getElementById("set-dmax").value = s.delay_max ?? 3.5;
+    document.getElementById("set-engine").value = s.engine_mode || "auto";
+    document.getElementById("set-strict").checked = s.strict_junk_filter !== false;
     document.getElementById("set-autoscan").checked = !!s.auto_scan;
-    document.getElementById("set-interval").value = s.scan_interval_min ?? 5;
-    document.getElementById("set-demostream").checked = !!s.demo_stream;
-  } catch (e) { toast(e.message, true); }
+    document.getElementById("set-interval").value = s.scan_interval_min ?? 15;
+    document.getElementById("set-proxies").value = (s.proxies || []).join("\n");
+  } catch (e) {
+    toast(e.message, true);
+  }
 }
 
 document.getElementById("save-settings").addEventListener("click", async () => {
   const payload = {
-    region: document.getElementById("set-region").value.trim(),
-    max_pages: Number(document.getElementById("set-pages").value),
-    delay_min: Number(document.getElementById("set-dmin").value),
-    delay_max: Number(document.getElementById("set-dmax").value),
-    use_playwright: document.getElementById("set-playwright").checked,
+    region: document.getElementById("set-region").value.trim() || "all",
+    max_pages: Number(document.getElementById("set-pages").value) || 2,
+    delay_min: Number(document.getElementById("set-dmin").value) || 1.5,
+    delay_max: Number(document.getElementById("set-dmax").value) || 3.5,
+    engine_mode: document.getElementById("set-engine").value,
+    strict_junk_filter: document.getElementById("set-strict").checked,
     auto_scan: document.getElementById("set-autoscan").checked,
-    scan_interval_min: Number(document.getElementById("set-interval").value),
-    demo_stream: document.getElementById("set-demostream").checked,
-    proxies: document.getElementById("set-proxies").value.split("\n").map((x) => x.trim()).filter(Boolean),
+    scan_interval_min: Number(document.getElementById("set-interval").value) || 15,
+    proxies: document.getElementById("set-proxies").value
+      .split("\n")
+      .map((x) => x.trim())
+      .filter(Boolean),
   };
   try {
     await api("POST", "/api/settings", payload);
     toast("Настройки сохранены");
-    loadScanStatus();
-  } catch (e) { toast(e.message, true); }
+    refreshCounters();
+  } catch (e) {
+    toast(e.message, true);
+  }
 });
 
 document.getElementById("test-proxies").addEventListener("click", async () => {
   const box = document.getElementById("proxy-result");
-  box.innerHTML = "<span class='muted'>Проверяем прокси…</span>";
+  box.innerHTML = `<span class="muted">Проверяем прокси…</span>`;
   try {
     const r = await api("POST", "/api/test-proxies");
-    if (!r.results.length) { box.innerHTML = "<span class='warn'>Прокси не заданы</span>"; return; }
-    box.innerHTML = r.results.map((x) =>
-      `<div class="${x.ok ? "ok" : "warn"}">${esc(x.proxy)} → ${x.ok ? "OK (" + x.status + ")" : "FAIL " + (x.error || "")}</div>`
-    ).join("");
-  } catch (e) { toast(e.message, true); }
-});
-
-// ---------- live / scan ----------
-async function loadScanStatus() {
-  const el = document.getElementById("scan-status");
-  if (!el) return;
-  try {
-    const s = await api("GET", "/api/scan/status");
-    const avito = s.avito_reachable
-      ? '<span class="dot ok"></span> Avito доступен'
-      : '<span class="dot bad"></span> Avito недоступен';
-    const demo = s.demo_stream ? " · демо-поток вкл" : "";
-    const auto = s.auto_scan ? `авто-скан ${s.scan_interval_min}м` : "авто-скан выкл";
-    const last = s.last_scan_at ? ` · последний: ${s.last_scan_at}` : "";
-    el.innerHTML = `${avito} · ${auto}${demo}${last}`;
-  } catch (e) { /* ignore */ }
-}
-
-async function runAllFilters() {
-  const btn = document.getElementById("run-all");
-  btn.disabled = true; btn.textContent = "Сканируем…";
-  try {
-    const r = await api("POST", "/api/scan/now");
-    if (r.skipped) {
-      toast("Сканирование уже выполняется");
-    } else {
-      let msg = `Прогон: фильтров ${r.filters_run}, найдено ${r.found}`;
-      if (r.demo_added) msg += `, демо +${r.demo_added}`;
-      if (r.new_in_feed != null) msg += `, новых в ленте ${r.new_in_feed}`;
-      toast(msg);
+    if (!r.results.length) {
+      box.innerHTML = `<span class="warn">Список прокси пуст (не забудьте нажать «Сохранить настройки»).</span>`;
+      return;
     }
-    loadFeed(); loadScanStatus();
-  } catch (e) { toast(e.message, true); }
-  finally { btn.disabled = false; btn.textContent = "↻ Все фильтры"; }
-}
-
-function exportCsv() {
-  window.location.href = "/api/export/listings.csv";
-}
-
-document.getElementById("photo-file").addEventListener("change", (e) => {
-  const f = e.target.files[0];
-  const prev = document.getElementById("photo-preview");
-  if (!f) { prev.classList.add("hidden"); return; }
-  const reader = new FileReader();
-  reader.onload = (ev) => { prev.src = ev.target.result; prev.classList.remove("hidden"); };
-  reader.readAsDataURL(f);
+    box.innerHTML = r.results
+      .map((x) => `<div class="${x.ok ? "ok" : "warn"}">${esc(x.proxy)} → ${x.ok ? "Доступен (HTTP 200)" : "Ошибка: " + esc(x.error || "HTTP " + x.status)}</div>`)
+      .join("");
+  } catch (e) {
+    toast(e.message, true);
+  }
 });
 
-document.getElementById("run-all").addEventListener("click", runAllFilters);
-document.getElementById("export-csv").addEventListener("click", exportCsv);
+// ---------- Статистика ----------
+async function loadStats() {
+  const box = document.getElementById("stats");
+  try {
+    const s = await api("GET", "/api/stats");
+    const byStatus = s.by_status || {};
+    const statusRows = Object.entries(byStatus)
+      .map(([k, v]) => `<div class="srow"><span>${STATUS_LABEL[k] || k}</span><b>${v}</b></div>`)
+      .join("");
 
-// ---------- util ----------
-function debounce(fn, ms) {
-  let t;
-  return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); };
+    box.innerHTML = `
+      <div class="stat-card"><div class="num">${s.total}</div><div class="lbl">Всего лотов в базе</div></div>
+      <div class="stat-card"><div class="num" style="color:#93c5fd">👕 ${s.clothing ?? 0}</div><div class="lbl">Одежда</div></div>
+      <div class="stat-card"><div class="num" style="color:#5eead4">👟 ${s.footwear ?? 0}</div><div class="lbl">Обувь</div></div>
+      <div class="stat-card"><div class="num">${s.avg_score}</div><div class="lbl">Средний балл выгоды</div></div>
+      <div class="stat-card"><div class="num">${fmtPrice(s.bought_sum)}</div><div class="lbl">Сумма выкупленного</div></div>
+      <div class="stat-card"><div class="num">${s.enabled_filters} / ${s.filters}</div><div class="lbl">Активных фильтров</div></div>
+      <div class="stat-card" style="grid-column:1 / -1">
+        <div class="lbl">Распределение по статусам проверки</div>
+        <div class="stat-bar">${statusRows || `<span class="muted">Пока нет объявлений</span>`}</div>
+      </div>
+    `;
+  } catch (e) {
+    box.innerHTML = `<div class="empty">${esc(e.message)}</div>`;
+  }
 }
 
-// initial
+// Старт
 loadFeed();
-loadScanStatus();
-setInterval(loadScanStatus, 30000);
+refreshCounters();
+setInterval(refreshCounters, 20000);

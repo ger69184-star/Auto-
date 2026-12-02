@@ -1,46 +1,52 @@
 """
 Слой работы с SQLite.
-База хранит фильтры (алерты) и найденные объявления (лоты).
+Хранит сохранённые фильтры и реальные объявления с Avito (без каких-либо демо-заглушек).
 """
 import csv
 import io
 import json
-import random
 import sqlite3
-import time
 from datetime import datetime, timezone
 from pathlib import Path
 
 from app.config import DB_PATH
 
 _SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT
+);
+
 CREATE TABLE IF NOT EXISTS filters (
-    id              INTEGER PRIMARY KEY AUTOINCREMENT,
-    name            TEXT NOT NULL,
-    brands          TEXT DEFAULT '',
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    name             TEXT NOT NULL,
+    brands           TEXT DEFAULT '',
     include_keywords TEXT DEFAULT '',
     exclude_keywords TEXT DEFAULT '',
-    min_price       INTEGER,
-    max_price       INTEGER,
-    size            TEXT DEFAULT '',
-    region          TEXT DEFAULT '',
-    condition       TEXT DEFAULT 'any',   -- any | new | used
-    enabled         INTEGER DEFAULT 1,
-    last_run_at     TEXT DEFAULT '',
-    last_run_found  INTEGER DEFAULT 0,
-    created_at      TEXT DEFAULT (datetime('now'))
+    item_type        TEXT DEFAULT 'both',  -- both | clothing | footwear
+    min_price        INTEGER,
+    max_price        INTEGER,
+    size             TEXT DEFAULT '',
+    region           TEXT DEFAULT 'all',
+    condition        TEXT DEFAULT 'any',   -- any | new | used
+    enabled          INTEGER DEFAULT 1,
+    last_run_at      TEXT DEFAULT '',
+    last_run_found   INTEGER DEFAULT 0,
+    created_at       TEXT DEFAULT (datetime('now'))
 );
 
 CREATE TABLE IF NOT EXISTS listings (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     filter_id       INTEGER,
-    source          TEXT DEFAULT 'avito',   -- avito | manual | demo_stream
+    source          TEXT DEFAULT 'avito',
     external_id     TEXT DEFAULT '',
     title           TEXT DEFAULT '',
     description     TEXT DEFAULT '',
     price           INTEGER,
     currency        TEXT DEFAULT 'RUB',
     brand           TEXT DEFAULT '',
+    category        TEXT DEFAULT '',       -- clothing | footwear
+    size            TEXT DEFAULT '',
     url             TEXT DEFAULT '',
     image_url       TEXT DEFAULT '',
     image_hash      TEXT DEFAULT '',
@@ -51,11 +57,13 @@ CREATE TABLE IF NOT EXISTS listings (
     reasons         TEXT DEFAULT '[]',
     status          TEXT DEFAULT 'new',
     note            TEXT DEFAULT '',
-    created_at      TEXT DEFAULT (datetime('now')),
-    UNIQUE(source, external_id)
+    created_at      TEXT DEFAULT (datetime('now'))
 );
+"""
 
+_INDEXES = """
 CREATE INDEX IF NOT EXISTS idx_listings_status ON listings(status);
+CREATE INDEX IF NOT EXISTS idx_listings_category ON listings(category);
 CREATE INDEX IF NOT EXISTS idx_listings_filter ON listings(filter_id);
 CREATE INDEX IF NOT EXISTS idx_listings_url ON listings(url);
 CREATE INDEX IF NOT EXISTS idx_listings_created ON listings(created_at);
@@ -64,37 +72,91 @@ CREATE INDEX IF NOT EXISTS idx_listings_created ON listings(created_at);
 
 def _connect() -> sqlite3.Connection:
     Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=15)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL;")
     return conn
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def init_db() -> None:
     conn = _connect()
     try:
         conn.executescript(_SCHEMA)
-        # миграции для старых баз
-        for col, typ in (
-            ("image_hash", "TEXT DEFAULT ''"),
-            ("last_run_at", "TEXT DEFAULT ''"),
-            ("last_run_found", "INTEGER DEFAULT 0"),
+        # Безопасные миграции колонок для существующих баз
+        for table, col, typ in (
+            ("listings", "image_hash", "TEXT DEFAULT ''"),
+            ("listings", "category", "TEXT DEFAULT ''"),
+            ("listings", "size", "TEXT DEFAULT ''"),
+            ("filters", "item_type", "TEXT DEFAULT 'both'"),
+            ("filters", "last_run_at", "TEXT DEFAULT ''"),
+            ("filters", "last_run_found", "INTEGER DEFAULT 0"),
         ):
             try:
-                conn.execute(f"ALTER TABLE listings ADD COLUMN {col} {typ}")
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
             except sqlite3.OperationalError:
                 pass
-            try:
-                conn.execute(f"ALTER TABLE filters ADD COLUMN {col} {typ}")
-            except sqlite3.OperationalError:
-                pass
+
+        conn.executescript(_INDEXES)
+
+        # Удаляем старые синтетические демо-записи, если остались с прошлых запусков
+        conn.execute(
+            """
+            DELETE FROM listings
+            WHERE source = 'demo_stream'
+               OR external_id LIKE 'demo-%'
+               OR external_id LIKE 'stream-%'
+               OR url LIKE 'https://www.avito.ru/example/%'
+               OR image_url LIKE '/sample/%'
+            """
+        )
+
+        # Однократно создаём 2 стартовых реальных фильтра (Одежда + Обувь), если фильтров ещё не было
+        seeded = conn.execute("SELECT value FROM meta WHERE key = 'starter_filters_v1'").fetchone()
+        f_count = conn.execute("SELECT COUNT(*) AS c FROM filters").fetchone()["c"]
+        if not seeded and f_count == 0:
+            conn.execute(
+                """
+                INSERT INTO filters
+                    (name, brands, include_keywords, exclude_keywords, item_type, max_price, region, condition, enabled)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'any', 1)
+                """,
+                (
+                    "Брендовая одежда (выгодные)",
+                    "Stone Island, Carhartt, The North Face, Ralph Lauren",
+                    "",
+                    "реплика, копия, паль, под заказ",
+                    "clothing",
+                    12000,
+                    "all",
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO filters
+                    (name, brands, include_keywords, exclude_keywords, item_type, max_price, region, condition, enabled)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'any', 1)
+                """,
+                (
+                    "Кроссовки и обувь (оригинал)",
+                    "New Balance, Nike, Salomon, Adidas",
+                    "",
+                    "реплика, копия, паль, люкс, под заказ",
+                    "footwear",
+                    9500,
+                    "all",
+                ),
+            )
+            conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('starter_filters_v1', '1')")
+        elif not seeded:
+            conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('starter_filters_v1', '1')")
+
         conn.commit()
     finally:
         conn.close()
-
-
-def _now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
 # ---------------------------------------------------------------------------
@@ -106,25 +168,26 @@ def insert_filter(data: dict) -> int:
         cur = conn.execute(
             """
             INSERT INTO filters
-                (name, brands, include_keywords, exclude_keywords,
+                (name, brands, include_keywords, exclude_keywords, item_type,
                  min_price, max_price, size, region, condition, enabled)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 data["name"],
                 data.get("brands", ""),
                 data.get("include_keywords", ""),
                 data.get("exclude_keywords", ""),
+                data.get("item_type", "both"),
                 data.get("min_price"),
                 data.get("max_price"),
                 data.get("size", ""),
-                data.get("region", ""),
+                data.get("region", "all") or "all",
                 data.get("condition", "any"),
                 1 if data.get("enabled", True) else 0,
             ),
         )
         conn.commit()
-        return cur.lastrowid
+        return int(cur.lastrowid)
     finally:
         conn.close()
 
@@ -136,8 +199,7 @@ def list_filters(only_enabled: bool = False) -> list[dict]:
         if only_enabled:
             sql += " WHERE enabled = 1"
         sql += " ORDER BY id DESC"
-        rows = conn.execute(sql).fetchall()
-        return [dict(r) for r in rows]
+        return [dict(r) for r in conn.execute(sql).fetchall()]
     finally:
         conn.close()
 
@@ -154,15 +216,18 @@ def get_filter(fid: int) -> dict | None:
 def update_filter(fid: int, data: dict) -> bool:
     conn = _connect()
     try:
-        fields = {k: v for k, v in data.items() if k in {
-            "name", "brands", "include_keywords", "exclude_keywords",
+        allowed = {
+            "name", "brands", "include_keywords", "exclude_keywords", "item_type",
             "min_price", "max_price", "size", "region", "condition", "enabled",
-        }}
+        }
+        fields = {}
+        for k, v in data.items():
+            if k in allowed:
+                fields[k] = (1 if v else 0) if k == "enabled" and isinstance(v, bool) else v
         if not fields:
             return False
         sets = ", ".join(f"{k} = ?" for k in fields)
-        vals = list(fields.values())
-        vals.append(fid)
+        vals = list(fields.values()) + [fid]
         cur = conn.execute(f"UPDATE filters SET {sets} WHERE id = ?", vals)
         conn.commit()
         return cur.rowcount > 0
@@ -196,31 +261,40 @@ def delete_filter(fid: int) -> bool:
 # ---------------------------------------------------------------------------
 # Listings
 # ---------------------------------------------------------------------------
-def listing_exists(source: str, external_id: str, url: str = "") -> int | None:
-    conn = _connect()
-    try:
+def _find_existing(conn: sqlite3.Connection, source: str, external_id: str, url: str) -> sqlite3.Row | None:
+    if external_id:
         row = conn.execute(
-            "SELECT id FROM listings WHERE (source = ? AND external_id = ?) OR url = ? LIMIT 1",
-            (source, external_id or "", url or ""),
+            "SELECT id, image_hash FROM listings WHERE source = ? AND external_id = ? LIMIT 1",
+            (source, external_id),
         ).fetchone()
-        return row["id"] if row else None
-    finally:
-        conn.close()
+        if row:
+            return row
+    if url:
+        row = conn.execute(
+            "SELECT id, image_hash FROM listings WHERE url = ? LIMIT 1",
+            (url,),
+        ).fetchone()
+        if row:
+            return row
+    return None
 
 
 def upsert_listing(data: dict) -> int:
-    """Вставляет лот или обновляет цену/оценку, если уже есть (по source+external_id / url)."""
+    """Вставляет объявление или обновляет цену/оценку (сохраняя уже проставленный статус и заметку)."""
     conn = _connect()
     try:
-        existing = listing_exists(
-            data.get("source", "avito"), data.get("external_id", ""), data.get("url", "")
-        )
+        source = data.get("source", "avito")
+        ext_id = str(data.get("external_id") or "").strip()
+        url = str(data.get("url") or "").strip()
+        existing = _find_existing(conn, source, ext_id, url)
         if existing:
+            keep_hash = data.get("image_hash") or existing["image_hash"] or ""
             conn.execute(
                 """
                 UPDATE listings
-                SET title=?, description=?, price=?, brand=?, url=?, image_url=?,
-                    image_hash=?, location=?, seller=?, posted_at=?, score=?, reasons=?, filter_id=?
+                SET title=?, description=?, price=?, brand=?, category=?, size=?,
+                    url=?, image_url=?, image_hash=?, location=?, seller=?,
+                    posted_at=?, score=?, reasons=?, filter_id=COALESCE(?, filter_id)
                 WHERE id=?
                 """,
                 (
@@ -228,37 +302,43 @@ def upsert_listing(data: dict) -> int:
                     data.get("description", ""),
                     data.get("price"),
                     data.get("brand", ""),
-                    data.get("url", ""),
+                    data.get("category", ""),
+                    data.get("size", ""),
+                    url,
                     data.get("image_url", ""),
-                    data.get("image_hash", ""),
+                    keep_hash,
                     data.get("location", ""),
                     data.get("seller", ""),
                     data.get("posted_at", ""),
                     data.get("score", 0),
                     json.dumps(data.get("reasons", []), ensure_ascii=False),
                     data.get("filter_id"),
-                    existing,
+                    existing["id"],
                 ),
             )
             conn.commit()
-            return existing
+            return int(existing["id"])
+
         cur = conn.execute(
             """
             INSERT INTO listings
                 (filter_id, source, external_id, title, description, price, currency,
-                 brand, url, image_url, image_hash, location, seller, posted_at, score, reasons, status)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new')
+                 brand, category, size, url, image_url, image_hash, location, seller,
+                 posted_at, score, reasons, status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new')
             """,
             (
                 data.get("filter_id"),
-                data.get("source", "avito"),
-                data.get("external_id", ""),
+                source,
+                ext_id,
                 data.get("title", ""),
                 data.get("description", ""),
                 data.get("price"),
                 data.get("currency", "RUB"),
                 data.get("brand", ""),
-                data.get("url", ""),
+                data.get("category", ""),
+                data.get("size", ""),
+                url,
                 data.get("image_url", ""),
                 data.get("image_hash", ""),
                 data.get("location", ""),
@@ -269,7 +349,7 @@ def upsert_listing(data: dict) -> int:
             ),
         )
         conn.commit()
-        return cur.lastrowid
+        return int(cur.lastrowid)
     finally:
         conn.close()
 
@@ -289,10 +369,11 @@ def get_listing(lid: int) -> dict | None:
 
 def list_listings(
     status: str | None = None,
+    category: str | None = None,
     filter_id: int | None = None,
     q: str | None = None,
     sort: str = "score",
-    limit: int = 200,
+    limit: int = 300,
     since: str | None = None,
 ) -> list[dict]:
     conn = _connect()
@@ -302,21 +383,24 @@ def list_listings(
         if status:
             sql += " AND status = ?"
             params.append(status)
+        if category:
+            sql += " AND category = ?"
+            params.append(category)
         if filter_id is not None:
             sql += " AND filter_id = ?"
             params.append(filter_id)
         if q:
-            sql += " AND (title LIKE ? OR description LIKE ? OR brand LIKE ?)"
+            sql += " AND (title LIKE ? OR description LIKE ? OR brand LIKE ? OR location LIKE ?)"
             like = f"%{q}%"
-            params.extend([like, like, like])
+            params.extend([like, like, like, like])
         if since:
             sql += " AND created_at >= ?"
             params.append(since)
         order = {
             "score": "score DESC, id DESC",
-            "price_asc": "price ASC, id DESC",
-            "price_desc": "price DESC, id DESC",
-            "new": "created_at DESC, id DESC",
+            "price_asc": "CASE WHEN price IS NULL THEN 1 ELSE 0 END, price ASC, id DESC",
+            "price_desc": "CASE WHEN price IS NULL THEN 1 ELSE 0 END, price DESC, id DESC",
+            "new": "id DESC",
         }.get(sort, "score DESC, id DESC")
         sql += f" ORDER BY {order} LIMIT ?"
         params.append(limit)
@@ -334,16 +418,38 @@ def list_listings(
 def update_listing(lid: int, data: dict) -> bool:
     conn = _connect()
     try:
-        allowed = {"status", "note", "brand", "price", "title", "filter_id", "image_hash"}
-        fields = {k: v for k, v in data.items() if k in allowed}
+        allowed = {"status", "note", "brand", "category", "size", "price", "title", "filter_id", "image_hash"}
+        fields = {k: v for k, v in data.items() if k in allowed and v is not None}
         if not fields:
             return False
         sets = ", ".join(f"{k} = ?" for k in fields)
-        vals = list(fields.values())
-        vals.append(lid)
+        vals = list(fields.values()) + [lid]
         cur = conn.execute(f"UPDATE listings SET {sets} WHERE id = ?", vals)
         conn.commit()
         return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def delete_listing(lid: int) -> bool:
+    conn = _connect()
+    try:
+        cur = conn.execute("DELETE FROM listings WHERE id = ?", (lid,))
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def clear_listings(status: str | None = None) -> int:
+    conn = _connect()
+    try:
+        if status:
+            cur = conn.execute("DELETE FROM listings WHERE status = ?", (status,))
+        else:
+            cur = conn.execute("DELETE FROM listings")
+        conn.commit()
+        return cur.rowcount
     finally:
         conn.close()
 
@@ -352,9 +458,9 @@ def count_listings_without_hash() -> int:
     conn = _connect()
     try:
         row = conn.execute(
-            "SELECT COUNT(*) AS c FROM listings WHERE (image_hash IS NULL OR image_hash = '') AND image_url <> ''"
+            "SELECT COUNT(*) AS c FROM listings WHERE (image_hash IS NULL OR image_hash = '') AND image_url LIKE 'http%'"
         ).fetchone()
-        return row["c"]
+        return int(row["c"])
     finally:
         conn.close()
 
@@ -362,69 +468,45 @@ def count_listings_without_hash() -> int:
 def export_listings_csv() -> str:
     rows = list_listings(limit=100000)
     buf = io.StringIO()
-    w = csv.writer(buf)
-    w.writerow(["id", "created_at", "title", "brand", "price", "location",
-                "url", "score", "status", "note", "filter_id"])
+    buf.write("\ufeff")  # UTF-8 BOM для корректного открытия кириллицы в Excel на Windows
+    w = csv.writer(buf, delimiter=";")
+    w.writerow([
+        "id", "created_at", "category", "brand", "size", "title",
+        "price", "location", "score", "status", "note", "url",
+    ])
     for r in rows:
-        w.writerow([r["id"], r["created_at"], r["title"], r["brand"], r["price"],
-                    r["location"], r["url"], r["score"], r["status"], r["note"], r["filter_id"]])
+        cat_label = "Одежда" if r.get("category") == "clothing" else ("Обувь" if r.get("category") == "footwear" else "")
+        w.writerow([
+            r["id"], r["created_at"], cat_label, r["brand"], r.get("size", ""),
+            r["title"], r["price"], r["location"], r["score"], r["status"],
+            r["note"], r["url"],
+        ])
     return buf.getvalue()
-
-
-def insert_demo_stream_listing() -> int:
-    """Генерирует 1–2 synthetic-лота, имитирующих живое поступление (для демо/превью)."""
-    brands = ["Stone Island", "Nike", "Adidas", "Canada Goose", "Supreme",
-              "CP Company", "The North Face", "Carhartt", "New Balance", "Bape", "Arc'teryx"]
-    items = ["куртка", "худи", "джинсы", "пуховик", "сникеры", "толстовка",
-             "футболка", "рюкзак", "палатка", "ветровка"]
-    cities = ["Москва", "СПб", "Казань", "Екатеринбург", "Новосибирск",
-              "Краснодар", "Самара", "Красноярск"]
-    sizes = ["S", "M", "L", "XL", "42", "44", "48", "52"]
-    n = random.randint(1, 2)
-    added = 0
-    for _ in range(n):
-        brand = random.choice(brands)
-        item = random.choice(items)
-        price = random.randint(800, 12000)
-        title = f"{brand} {item} размер {random.choice(sizes)}"
-        ext = f"stream-{int(time.time() * 1000)}-{random.randint(0, 9999)}"
-        upsert_listing({
-            "source": "demo_stream",
-            "external_id": ext,
-            "title": title,
-            "description": "Авто-поток (демо-симуляция живого поступления).",
-            "price": price,
-            "brand": brand,
-            "url": "",
-            "image_url": "",
-            "image_hash": "",
-            "location": random.choice(cities),
-            "seller": "",
-            "posted_at": "",
-            "score": random.randint(45, 95),
-            "reasons": ["демо-поток"],
-            "filter_id": None,
-        })
-        added += 1
-    return added
 
 
 def get_stats() -> dict:
     conn = _connect()
     try:
         total = conn.execute("SELECT COUNT(*) AS c FROM listings").fetchone()["c"]
-        by_status = {}
-        for row in conn.execute("SELECT status, COUNT(*) AS c FROM listings GROUP BY status"):
-            by_status[row["status"]] = row["c"]
+        by_status = {
+            row["status"]: row["c"]
+            for row in conn.execute("SELECT status, COUNT(*) AS c FROM listings GROUP BY status")
+        }
+        by_category = {
+            (row["category"] or "other"): row["c"]
+            for row in conn.execute("SELECT category, COUNT(*) AS c FROM listings GROUP BY category")
+        }
         avg_score = conn.execute("SELECT AVG(score) AS s FROM listings").fetchone()["s"] or 0
-        total_price = conn.execute(
-            "SELECT SUM(price) AS s FROM listings WHERE status='bought'"
-        ).fetchone()["s"] or 0
+        bought_sum = conn.execute("SELECT SUM(price) AS s FROM listings WHERE status='bought'").fetchone()["s"] or 0
         return {
             "total": total,
             "by_status": by_status,
+            "by_category": by_category,
+            "clothing": by_category.get("clothing", 0),
+            "footwear": by_category.get("footwear", 0),
+            "new_to_review": by_status.get("new", 0),
             "avg_score": round(avg_score, 1),
-            "bought_sum": total_price,
+            "bought_sum": bought_sum,
             "filters": len(list_filters()),
             "enabled_filters": len(list_filters(only_enabled=True)),
         }
@@ -439,50 +521,3 @@ def _parse_json(value):
         return json.loads(value)
     except (json.JSONDecodeError, TypeError):
         return []
-
-
-def seed_demo() -> int:
-    """Создаёт демо-лоты с локальными фото (по seed), чтобы сразу потренироваться
-    и в проверке подлинности, и в поиске по фото — полностью офлайн."""
-    from app import vision
-
-    samples = [
-        ("Stone Island", "Куртка Stone Island ломаный камуфляж, размер L",
-         "Оригинал, состояние отличное, арт не стирался. Продаю недорого, цена занижена.",
-         4500, "Москва", 92, ["Бренд: stone island", "Цена ≤ порога", "Цена значительно ниже порога"]),
-        ("Nike", "Nike Air Max 90 белые, новые, размер 42",
-         "Кроссовки новые, без коробки. Бренд Nike. Торг у капота.",
-         3200, "СПб", 78, ["Бренд: nike", "Цена ≤ порога"]),
-        ("Canada Goose", "Пуховик Canada Goose Expedition, M",
-         "Подлинник, чек прилагается. Редкая расцветка. Цена ниже рынка.",
-         9800, "Екатеринбург", 85, ["Бренд: canada goose", "Цена ≤ порога"]),
-        ("Adidas", "Adidas Originals толстовка, S",
-         "Б/у, хорошее состояние. Adidas. Копия не интересует, только оригинал.",
-         1500, "Казань", 64, ["Бренд: adidas", "Цена ≤ порога"]),
-        ("Supreme", "Supreme Box Logo худи (РЕПЛИКА)",
-         "Качественная реплика, не оригинал. Дешево отдам.",
-         1200, "Новосибирск", 0, ["Стоп-слово: реплика"]),
-    ]
-    count = 0
-    for i, (brand, title, desc, price, loc, score, reasons) in enumerate(samples, start=1):
-        img = vision.make_sample_image(i)
-        db_hash = vision.phash_bytes(img)
-        upsert_listing({
-            "source": "manual",
-            "external_id": f"demo-{i}",
-            "title": title,
-            "description": desc,
-            "price": price,
-            "brand": brand,
-            "url": f"https://www.avito.ru/example/{i}",
-            "image_url": f"/sample/{i}",
-            "image_hash": db_hash,
-            "location": loc,
-            "seller": f"user{i}",
-            "posted_at": _now(),
-            "score": score,
-            "reasons": reasons,
-            "filter_id": None,
-        })
-        count += 1
-    return count
