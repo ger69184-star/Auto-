@@ -1,6 +1,6 @@
 """
-Координатор ручного и фонового сканирования с жёсткой защитой от зависаний,
-живым прогрессом по шагам и записью истории сканов в SQLite.
+Координатор ручного и фонового сканирования Avito + Юла + Мешок с жёсткой защитой от зависаний,
+живым прогрессом, статистикой по площадкам, режимом «🔥 Весь жир» и журналом сканов в SQLite.
 """
 import asyncio
 import logging
@@ -8,10 +8,15 @@ import time
 from datetime import datetime, timezone
 
 from app import db, settings
-from app.avito import reset_all_engines, scan_avito_pipeline, search_avito
+from app.avito import reset_all_engines
+from app.config import SOURCES, normalize_sources
 from app.matcher import score_against_filter
+from app.scanner import filter_to_params, scan_marketplaces
 
 log = logging.getLogger("scheduler")
+
+SCAN_TIMEOUT_SEC = 170.0
+STUCK_AFTER_SEC = 185.0
 
 STATE = {
     "running": False,
@@ -27,9 +32,12 @@ STATE = {
     "last_junk": 0,
     "last_clothing": 0,
     "last_footwear": 0,
+    "last_fat": 0,
     "last_engine": "",
+    "last_mode": "normal",
     "last_blocked": False,
     "last_warnings": [],
+    "last_by_source": {},
 }
 
 
@@ -46,9 +54,9 @@ def _set_progress(step: int, total: int, label: str) -> None:
 
 
 def _check_stuck_running() -> bool:
-    """Автоматически снимает флаг running, если предыдущая задача зависла дольше 170 сек."""
+    """Автоматически снимает флаг running, если предыдущая задача зависла дольше лимита."""
     if STATE["running"] and STATE.get("started_ts"):
-        if time.time() - float(STATE["started_ts"]) > 170.0:
+        if time.time() - float(STATE["started_ts"]) > STUCK_AFTER_SEC:
             log.warning("Предыдущий скан превысил лимит времени — сбрасываем блокировку.")
             STATE["running"] = False
             reset_all_engines(clear_cookies=False)
@@ -65,19 +73,23 @@ def force_reset(clear_cookies: bool = False) -> dict:
     return {"ok": True, **res}
 
 
-def store_items_for_filter(items: list[dict], f: dict | None = None) -> tuple[int, int, int, int]:
+def store_items_for_filter(items: list[dict], f: dict | None = None) -> tuple[int, int, int, int, int, dict]:
     """
     Оценивает и сохраняет объявления в БД.
-    Возвращает (stored_count, newly_inserted, clothing_stored, footwear_stored).
+    Возвращает (stored, newly_inserted, clothing, footwear, fat_count, stored_by_source).
     """
     stored = 0
     newly_inserted = 0
     c_cnt = 0
     fw_cnt = 0
+    fat_cnt = 0
+    by_src: dict[str, int] = {}
     fid = f["id"] if f and f.get("id") else None
+    cfg = settings.load_settings()
+    comm = float(cfg.get("commission_pct", 7.0) or 7.0)
 
     for raw in items:
-        score, reasons, passed = score_against_filter(raw, f)
+        score, reasons, passed = score_against_filter(raw, f, commission_pct=comm, cfg=cfg)
         if not passed:
             continue
         raw["score"] = score
@@ -85,50 +97,70 @@ def store_items_for_filter(items: list[dict], f: dict | None = None) -> tuple[in
         raw["filter_id"] = fid
         _, is_new = db.upsert_listing(raw)
         stored += 1
+        src = raw.get("source") or "avito"
+        by_src[src] = by_src.get(src, 0) + 1
         if is_new:
             newly_inserted += 1
         if raw.get("category") == "clothing":
             c_cnt += 1
         elif raw.get("category") == "footwear":
             fw_cnt += 1
+        if int(raw.get("fat_score") or 0) >= 50:
+            fat_cnt += 1
 
     if fid is not None:
         db.update_filter_run(fid, stored)
 
-    return stored, newly_inserted, c_cnt, fw_cnt
+    return stored, newly_inserted, c_cnt, fw_cnt, fat_cnt, by_src
+
+
+def _merge_by_source(scan_by_src: dict, stored_by_src: dict) -> dict:
+    out = {}
+    for src, st in (scan_by_src or {}).items():
+        out[src] = {**st, "stored": int(stored_by_src.get(src, 0))}
+    return out
+
+
+def _timeout_result(mode: str) -> dict:
+    return {
+        "skipped": False,
+        "raw_found": 0,
+        "junk_filtered": 0,
+        "stored": 0,
+        "newly_added": 0,
+        "clothing_count": 0,
+        "footwear_count": 0,
+        "fat_count": 0,
+        "engine": "timeout",
+        "mode": mode,
+        "blocked": True,
+        "by_source": {},
+        "warnings": ["Превышен лимит ожидания ответа площадок. Сессии автоматически перезапущены — повторите скан."],
+        "scanned_at": _now_str(),
+    }
 
 
 async def run_manual_scan(params: dict) -> dict:
     if _check_stuck_running():
         return {"skipped": True, "message": "Сканирование уже выполняется, подождите пару секунд."}
 
+    mode = params.get("mode") or "normal"
+    cfg = settings.load_settings()
+    sources = normalize_sources(params.get("sources") or cfg.get("sources_enabled"))
     STATE["running"] = True
     STATE["started_ts"] = time.time()
-    _set_progress(0, 1, "Подготовка запроса к Avito…")
+    names = ", ".join(SOURCES[s]["label"] for s in sources)
+    _set_progress(0, 1, f"{'🔥 Весь жир' if mode == 'fat' else 'Скан'}: подготовка запросов ({names})…")
     try:
         res = await asyncio.wait_for(
-            asyncio.to_thread(
-                scan_avito_pipeline,
-                query=params.get("query", ""),
-                include_keywords="",
-                exclude_keywords=params.get("exclude_keywords", ""),
-                item_type=params.get("item_type", "both"),
-                region=params.get("region", "all"),
-                pages=params.get("pages", 1),
-                sort_avito=params.get("sort_avito", "date"),
-                min_price=params.get("min_price"),
-                max_price=params.get("max_price"),
-                only_delivery=bool(params.get("only_delivery", False)),
-                expand_cyrillic=params.get("expand_cyrillic"),
-                on_progress=_set_progress,
-            ),
-            timeout=160.0,
+            asyncio.to_thread(scan_marketplaces, params, sources, mode, _set_progress),
+            timeout=SCAN_TIMEOUT_SEC,
         )
 
-        STATE["progress_label"] = "Оценка состояния, маржи и сохранение в базу…"
+        STATE["progress_label"] = "Оценка состояния, подделок, маржи и сохранение в базу…"
         virtual_filter = {
             "id": None,
-            "brands": params.get("query", ""),
+            "brands": params.get("query", "") if mode != "fat" else "",
             "exclude_keywords": params.get("exclude_keywords", ""),
             "item_type": params.get("item_type", "both"),
             "min_price": params.get("min_price"),
@@ -137,11 +169,24 @@ async def run_manual_scan(params: dict) -> dict:
             "only_delivery": bool(params.get("only_delivery", False)),
             "condition": params.get("condition") or "any",
         }
-        stored, newly_added, c_cnt, fw_cnt = await asyncio.to_thread(
+        stored, newly_added, c_cnt, fw_cnt, fat_cnt, stored_by_src = await asyncio.to_thread(
             store_items_for_filter, res["items"], virtual_filter
         )
         filtered_by_conds = max(0, len(res["items"]) - stored)
         total_junk = res["junk_filtered"] + filtered_by_conds
+        by_source = _merge_by_source(res.get("by_source") or {}, stored_by_src)
+
+        top_fat = []
+        if mode == "fat":
+            top_fat = [
+                {
+                    "id": x["id"], "title": x["title"], "price": x["price"], "source": x.get("source"),
+                    "est_profit": x.get("est_profit"), "est_roi": x.get("est_roi"), "fat_score": x.get("fat_score"),
+                }
+                for x in await asyncio.to_thread(
+                    lambda: db.list_listings(sort="fat", fat_only=True, limit=10, commission_pct=float(cfg.get("commission_pct", 7.0)))
+                )
+            ]
 
         STATE.update({
             "progress_pct": 100,
@@ -153,22 +198,27 @@ async def run_manual_scan(params: dict) -> dict:
             "last_junk": total_junk,
             "last_clothing": c_cnt,
             "last_footwear": fw_cnt,
+            "last_fat": fat_cnt,
             "last_engine": res["engine"],
+            "last_mode": mode,
             "last_blocked": res["blocked"],
             "last_warnings": res["warnings"],
+            "last_by_source": by_source,
         })
 
         await asyncio.to_thread(
             db.add_scan_log,
             {
-                "mode": "manual",
-                "query_label": params.get("query") or "Авто-подборка топ-брендов",
+                "mode": "fat" if mode == "fat" else "manual",
+                "query_label": res.get("query_used") or params.get("query") or "Авто-подборка топ-брендов",
                 "engine": res["engine"],
                 "raw_found": res["raw_found"],
                 "junk_filtered": total_junk,
                 "stored": stored,
                 "clothing_count": c_cnt,
                 "footwear_count": fw_cnt,
+                "fat_count": fat_cnt,
+                "sources": ",".join(res.get("sources") or sources),
                 "blocked": res["blocked"],
                 "warning_text": "; ".join(res["warnings"]),
             },
@@ -176,34 +226,47 @@ async def run_manual_scan(params: dict) -> dict:
 
         return {
             "skipped": False,
+            "mode": mode,
             "raw_found": res["raw_found"],
             "junk_filtered": total_junk,
             "stored": stored,
             "newly_added": newly_added,
             "clothing_count": c_cnt,
             "footwear_count": fw_cnt,
+            "fat_count": fat_cnt,
+            "top_fat": top_fat,
             "engine": res["engine"],
             "blocked": res["blocked"],
             "warnings": res["warnings"],
+            "by_source": by_source,
+            "sources": res.get("sources") or sources,
             "scanned_at": STATE["last_scan_at"],
         }
     except asyncio.TimeoutError:
         reset_all_engines(clear_cookies=False)
-        return {
-            "skipped": False,
-            "raw_found": 0,
-            "junk_filtered": 0,
-            "stored": 0,
-            "newly_added": 0,
-            "clothing_count": 0,
-            "footwear_count": 0,
-            "engine": "timeout",
-            "blocked": True,
-            "warnings": ["Превышен лимит ожидания ответа Avito. Сессия автоматически перезапущена — повторите скан."],
-            "scanned_at": _now_str(),
-        }
+        return _timeout_result(mode)
     finally:
         STATE["running"] = False
+
+
+async def run_filter_scan(f: dict) -> dict:
+    """Скан одного сохранённого фильтра по его площадкам."""
+    cfg = settings.load_settings()
+    enabled = normalize_sources(cfg.get("sources_enabled"))
+    srcs = [s for s in normalize_sources(f.get("sources")) if s in enabled] or enabled
+    res = await asyncio.wait_for(
+        asyncio.to_thread(scan_marketplaces, filter_to_params(f), srcs, "normal", None),
+        timeout=SCAN_TIMEOUT_SEC,
+    )
+    stored, new_cnt, c_cnt, fw_cnt, fat_cnt, by_src = await asyncio.to_thread(store_items_for_filter, res["items"], f)
+    res["stored"] = stored
+    res["newly_added"] = new_cnt
+    res["clothing_stored"] = c_cnt
+    res["footwear_stored"] = fw_cnt
+    res["fat_count"] = fat_cnt
+    res["junk_filtered"] = res["junk_filtered"] + max(0, len(res["items"]) - stored)
+    res["by_source"] = _merge_by_source(res.get("by_source") or {}, by_src)
+    return res
 
 
 async def scan_all_filters() -> dict:
@@ -221,7 +284,9 @@ async def scan_all_filters() -> dict:
             "newly_added": 0,
             "clothing_count": 0,
             "footwear_count": 0,
+            "fat_count": 0,
             "blocked": False,
+            "by_source": {},
             "warnings": ["Нет включённых фильтров. Создайте фильтр или используйте ручной скан."],
         }
 
@@ -229,39 +294,44 @@ async def scan_all_filters() -> dict:
     STATE["started_ts"] = time.time()
     _set_progress(0, len(enabled), "Запуск сохранённых фильтров…")
     try:
-        total_raw = 0
-        total_junk = 0
-        total_stored = 0
-        total_new = 0
-        total_c = 0
-        total_fw = 0
+        total_raw = total_junk = total_stored = total_new = total_c = total_fw = total_fat = 0
         all_warnings: list[str] = []
-        blocked_any = False
-        engine = "chrome_tls"
+        blocked_all = True
+        engines: list[str] = []
+        by_source: dict[str, dict] = {}
 
         for idx, f in enumerate(enabled):
+            STATE["started_ts"] = time.time()  # каждый фильтр — свой лимит времени
             _set_progress(idx + 1, len(enabled), f"Фильтр {idx + 1}/{len(enabled)}: «{f['name']}»")
-            items, warns, meta = await asyncio.wait_for(
-                asyncio.to_thread(search_avito, f),
-                timeout=150.0,
-            )
-            engine = meta.get("engine", engine)
-            total_raw += meta.get("raw_found", 0)
-            st, new_cnt, c_cnt, fw_cnt = await asyncio.to_thread(store_items_for_filter, items, f)
-            total_junk += meta.get("junk_filtered", 0) + max(0, len(items) - st)
-            total_stored += st
-            total_new += new_cnt
-            total_c += c_cnt
-            total_fw += fw_cnt
-            for w in warns:
+            try:
+                res = await run_filter_scan(f)
+            except asyncio.TimeoutError:
+                reset_all_engines(clear_cookies=False)
+                all_warnings.append(f"Фильтр «{f['name']}»: превышено время ожидания")
+                continue
+            engines.append(res.get("engine", ""))
+            total_raw += res.get("raw_found", 0)
+            total_junk += res.get("junk_filtered", 0)
+            total_stored += res["stored"]
+            total_new += res["newly_added"]
+            total_c += res["clothing_stored"]
+            total_fw += res["footwear_stored"]
+            total_fat += res["fat_count"]
+            if not res.get("blocked"):
+                blocked_all = False
+            for src, st in (res.get("by_source") or {}).items():
+                agg = by_source.setdefault(src, {"label": st.get("label", src), "raw_found": 0, "junk_filtered": 0, "found": 0, "stored": 0, "engine": "", "blocked": False})
+                for k in ("raw_found", "junk_filtered", "found", "stored"):
+                    agg[k] += int(st.get(k) or 0)
+                agg["engine"] = st.get("engine") or agg["engine"]
+                agg["blocked"] = agg["blocked"] or bool(st.get("blocked"))
+            for w in res.get("warnings") or []:
                 if w not in all_warnings:
                     all_warnings.append(w)
-            if meta.get("blocked"):
-                blocked_any = True
-                break
             if idx + 1 < len(enabled):
                 await asyncio.sleep(1.3)
 
+        engine = engines[-1] if engines else "—"
         STATE.update({
             "progress_pct": 100,
             "progress_label": "Готово",
@@ -272,9 +342,12 @@ async def scan_all_filters() -> dict:
             "last_junk": total_junk,
             "last_clothing": total_c,
             "last_footwear": total_fw,
+            "last_fat": total_fat,
             "last_engine": engine,
-            "last_blocked": blocked_any,
+            "last_mode": "filters",
+            "last_blocked": blocked_all,
             "last_warnings": all_warnings,
+            "last_by_source": by_source,
         })
 
         await asyncio.to_thread(
@@ -288,7 +361,9 @@ async def scan_all_filters() -> dict:
                 "stored": total_stored,
                 "clothing_count": total_c,
                 "footwear_count": total_fw,
-                "blocked": blocked_any,
+                "fat_count": total_fat,
+                "sources": ",".join(by_source.keys()),
+                "blocked": blocked_all,
                 "warning_text": "; ".join(all_warnings),
             },
         )
@@ -302,8 +377,10 @@ async def scan_all_filters() -> dict:
             "newly_added": total_new,
             "clothing_count": total_c,
             "footwear_count": total_fw,
+            "fat_count": total_fat,
             "engine": engine,
-            "blocked": blocked_any,
+            "blocked": blocked_all,
+            "by_source": by_source,
             "warnings": all_warnings,
             "scanned_at": STATE["last_scan_at"],
         }

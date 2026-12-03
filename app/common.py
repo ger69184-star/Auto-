@@ -1,0 +1,294 @@
+"""
+Общие утилиты для всех площадок (Avito / Юла / Мешок):
+  * надёжный парсер цен (Unicode-пробелы, копейки «3500.00 р.», $ / €);
+  * единое обогащение карточек (категория, бренд, размер, нюансы, состояние) и фильтр мусора;
+  * схлопывание клонов одного продавца (магазины, выкладывающие 10 одинаковых лотов);
+  * разбор JSON-LD Product (schema.org), который отдают и Юла, и Мешок.
+"""
+from __future__ import annotations
+
+import json
+import re
+from typing import Optional
+
+from bs4 import BeautifulSoup
+
+from app.matcher import (
+    OTHER_ACCESSORY_KEYWORDS,
+    assess_condition,
+    classify_item_type,
+    detect_brand,
+    detect_nuances,
+    detect_seller_type,
+    extract_size,
+    infer_brand_from_query,
+    is_junk_listing,
+    kw_in,
+    normalize_title_for_clone,
+)
+
+# Все виды пробелов, которыми площадки разделяют разряды: обычный, NBSP, thin, narrow NBSP, medium math (\u205f) и т.д.
+_UNICODE_SPACES_RE = re.compile(r"[\s\u00a0\u1680\u2000-\u200b\u202f\u205f\u3000]+")
+_KOPECKS_TAIL_RE = re.compile(r"(?<=\d)[.,]\d{1,2}(?!\d)")
+_CURRENCY_RE = re.compile(r"(₽|руб\.?|р\.|rub|\$|usd|€|eur)", re.IGNORECASE)
+
+USD_RUB = 92.0
+EUR_RUB = 100.0
+
+
+def make_soup(html: str) -> BeautifulSoup:
+    try:
+        return BeautifulSoup(html or "", "lxml")
+    except Exception:
+        return BeautifulSoup(html or "", "html.parser")
+
+
+def clean_text(node) -> str:
+    return re.sub(r"\s+", " ", node.get_text(" ", strip=True)).strip() if node else ""
+
+
+def price_from_text(text, max_digits: int = 7) -> Optional[int]:
+    """
+    Достаёт цену в рублях из строк любых площадок:
+      «35 000 ₽», «35\u205f000\u00a0₽», «3500.00 р.», «1 299,50 руб.», «$120», «95 €», «15000».
+    Копейки отбрасываются (а не приклеиваются к рублям: 3500.00 != 350000).
+    """
+    if text is None:
+        return None
+    if isinstance(text, (int, float)):
+        val = int(round(float(text)))
+        return val if val > 0 else None
+    raw = str(text).strip()
+    if not raw:
+        return None
+
+    rate = 1.0
+    low = raw.lower()
+    if "$" in low or "usd" in low:
+        rate = USD_RUB
+    elif "€" in low or "eur" in low:
+        rate = EUR_RUB
+
+    compact = _UNICODE_SPACES_RE.sub("", raw)
+    # «12,5 тыс», «15к», «15k» -> тысячи рублей
+    mk = re.fullmatch(r"(\d{1,4}(?:[.,]\d{1,2})?)(?:тыс\.?|т\.р\.?|k|к)(?:₽|руб\.?|р\.?)?", compact, re.IGNORECASE)
+    if mk:
+        val = int(round(float(mk.group(1).replace(",", ".")) * 1000 * rate))
+        return val if val > 0 else None
+    # Первое число, за которым следует валюта
+    m = re.search(r"(\d[\d.,]{0,14})(?=(?:₽|руб|р\.|rub|\$|usd|€|eur))", compact, re.IGNORECASE)
+    if not m:
+        # Валюта перед числом ($120 / €95)
+        m = re.search(r"(?:\$|€|usd|eur)(\d[\d.,]{0,14})", compact, re.IGNORECASE)
+    if not m:
+        m = re.fullmatch(r"(\d[\d.,]{0,14})", compact)
+    if not m:
+        digits = re.sub(r"\D", "", compact)
+        if digits and len(digits) <= max_digits:
+            return int(digits)
+        return None
+
+    num = m.group(1).rstrip(".,")
+    num = _KOPECKS_TAIL_RE.sub("", num)  # срезаем копейки: «3500.00» -> «3500», «1299,5» -> «1299»
+    digits = re.sub(r"\D", "", num)
+    if not digits or len(digits) > max_digits:
+        return None
+    val = int(round(int(digits) * rate))
+    return val if val > 0 else None
+
+
+def all_prices_in_text(text: str) -> list[int]:
+    """Все цены в тексте карточки по порядку (нужно для «новая цена / старая цена»)."""
+    out: list[int] = []
+    for m in re.finditer(r"\d[\d\s\u00a0\u2009\u202f\u205f.,]{0,14}\s*(?:₽|руб\.?|р\.)", text or ""):
+        p = price_from_text(m.group(0))
+        if p:
+            out.append(p)
+    return out
+
+
+def jsonld_products(soup: BeautifulSoup) -> list[dict]:
+    """Возвращает все объекты schema.org Product из <script type="application/ld+json">."""
+    found: list[dict] = []
+
+    def _walk(obj):
+        if isinstance(obj, dict):
+            t = obj.get("@type")
+            types = t if isinstance(t, list) else [t]
+            if "Product" in types:
+                found.append(obj)
+            for v in obj.values():
+                if isinstance(v, (dict, list)):
+                    _walk(v)
+        elif isinstance(obj, list):
+            for v in obj:
+                _walk(v)
+
+    for sc in soup.select('script[type="application/ld+json"]'):
+        raw = sc.string or sc.get_text() or ""
+        try:
+            _walk(json.loads(raw))
+        except Exception:
+            continue
+    return found
+
+
+def jsonld_offer_price(prod: dict) -> Optional[int]:
+    offers = prod.get("offers")
+    if isinstance(offers, list):
+        offers = offers[0] if offers else None
+    if isinstance(offers, dict):
+        p = offers.get("price") or offers.get("lowPrice")
+        cur = str(offers.get("priceCurrency") or "RUB").upper()
+        val = price_from_text(str(p)) if p is not None else None
+        if val and cur == "USD":
+            val = int(val * USD_RUB)
+        elif val and cur == "EUR":
+            val = int(val * EUR_RUB)
+        return val
+    return None
+
+
+def jsonld_images(prod: dict) -> list[str]:
+    img = prod.get("image")
+    if isinstance(img, str):
+        return [img]
+    if isinstance(img, list):
+        out = []
+        for x in img:
+            if isinstance(x, str):
+                out.append(x)
+            elif isinstance(x, dict) and x.get("url"):
+                out.append(str(x["url"]))
+        return out
+    if isinstance(img, dict) and img.get("url"):
+        return [str(img["url"])]
+    return []
+
+
+def enrich_item(item: dict, query: str = "") -> dict:
+    """Единое обогащение карточки любой площадки: категория, бренд, размер, нюансы, состояние, тип продавца."""
+    title = item.get("title", "") or ""
+    desc = item.get("description", "") or ""
+    params = item.get("params", "") or ""
+    full_txt = f"{title} {desc} {params}"
+
+    cat = item.get("category_hint") or classify_item_type(title, desc, params)
+    if cat not in ("clothing", "footwear"):
+        cat = classify_item_type(title, desc, params)
+    brand = detect_brand(full_txt) or infer_brand_from_query(full_txt, query)
+    # Ищем конкретный бренд, а в заголовке нет слова «куртка» (например «Raf Simons Archive SS04») —
+    # не выбрасываем вещь как 'other'!
+    if cat == "other" and brand:
+        if not kw_in(title, OTHER_ACCESSORY_KEYWORDS):
+            sz_hint = extract_size(title, desc, params)
+            if re.match(r"^(?:3[6-9]|4[0-5])(?:\.5)?$", sz_hint):
+                cat = "footwear"
+            else:
+                cat = "clothing"
+
+    nuances = detect_nuances(title, desc)
+    cond = assess_condition(title, desc, params, nuances=nuances)
+
+    item["category"] = cat
+    item["brand"] = brand
+    item["size"] = item.get("size") or extract_size(title, desc, params)
+    item["nuances"] = nuances
+    item["condition_grade"] = cond["grade"]
+    item["condition_score"] = cond["score_10"]
+    if not item.get("seller_type"):
+        item["seller_type"] = detect_seller_type(f"{title} {desc}", item.get("seller") or "")
+    item.pop("category_hint", None)
+    return item
+
+
+def enrich_and_filter(
+    cards_in: list[dict],
+    query: str = "",
+    exclude_keywords: str = "",
+    item_type: str = "both",
+    strict_junk: bool = True,
+    blocked_sellers: list[str] | None = None,
+) -> tuple[list[dict], int]:
+    """Обогащает карточки и отсекает мусор/реплики/аксессуары/не тот тип. Возвращает (чистые, отсеяно)."""
+    allow_kids = "детск" in (query or "").lower()
+    item_type = (item_type or "both").lower()
+    clean_out: list[dict] = []
+    junk_cnt = 0
+    for item in cards_in:
+        enrich_item(item, query)
+        junk, _reason = is_junk_listing(
+            item,
+            extra_exclude=exclude_keywords,
+            allow_kids=allow_kids,
+            strict_clothing_footwear=strict_junk,
+            blocked_sellers=blocked_sellers,
+        )
+        if junk:
+            junk_cnt += 1
+            continue
+        cat = item.get("category")
+        if item_type == "clothing" and cat != "clothing":
+            junk_cnt += 1
+            continue
+        if item_type == "footwear" and cat != "footwear":
+            junk_cnt += 1
+            continue
+        if item_type == "both" and cat not in ("clothing", "footwear"):
+            junk_cnt += 1
+            continue
+        clean_out.append(item)
+    return clean_out, junk_cnt
+
+
+def dedup_by_id(cards: list[dict]) -> list[dict]:
+    out: list[dict] = []
+    seen: set[str] = set()
+    for c in cards:
+        key = f"{c.get('source', '')}:{c.get('external_id') or c.get('url') or ''}"
+        if key.endswith(":") or key in seen:
+            continue
+        seen.add(key)
+        out.append(c)
+    return out
+
+
+def collapse_clones(items: list[dict]) -> tuple[list[dict], int]:
+    """
+    Схлопывает клоны: один продавец выложил несколько одинаковых лотов (типичный магазин/реплики).
+    Оставляет самый дешёвый, помечает clone_count. Возвращает (список, сколько схлопнуто).
+    """
+    groups: dict[tuple, list[dict]] = {}
+    order: list[tuple] = []
+    for it in items:
+        seller = (it.get("seller") or "").strip().lower()
+        norm_t = normalize_title_for_clone(it.get("title") or "")
+        if not seller or not norm_t:
+            key = ("__uniq__", it.get("source"), it.get("external_id") or it.get("url"))
+        else:
+            key = (it.get("source"), seller, norm_t)
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(it)
+
+    out: list[dict] = []
+    collapsed = 0
+    # Сколько разных лотов одного бренда у продавца в этом скане (признак магазина)
+    seller_brand_counts: dict[tuple, int] = {}
+    for it in items:
+        s = (it.get("seller") or "").strip().lower()
+        if s and it.get("brand"):
+            k = (it.get("source"), s, it.get("brand"))
+            seller_brand_counts[k] = seller_brand_counts.get(k, 0) + 1
+
+    for key in order:
+        grp = groups[key]
+        best = min(grp, key=lambda x: (x.get("price") or 10**9))
+        best["clone_count"] = len(grp)
+        collapsed += len(grp) - 1
+        s = (best.get("seller") or "").strip().lower()
+        if s and best.get("brand"):
+            best["seller_brand_lots"] = seller_brand_counts.get((best.get("source"), s, best.get("brand")), 1)
+        out.append(best)
+    return out, collapsed

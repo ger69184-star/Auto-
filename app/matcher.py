@@ -1,20 +1,49 @@
 """
-Интеллектуальный фильтр мусора, авто-оценка состояния (4..10/10),
-классификатор (👕 Одежда / 👟 Обувь), точный расчёт чистой маржи
-и прогноз срока продажи лотов на Avito.
+Интеллектуальный фильтр мусора и подделок, авто-оценка состояния (4..10/10),
+классификатор (👕 Одежда / 👟 Обувь), точный расчёт чистой маржи с учётом линейки,
+материала и площадки покупки (Avito / Юла / Мешок), прогноз срока продажи
+и рейтинг «🔥 Весь жир» — самые жирные сделки со всех площадок.
+
+v3.0 — исправления:
+  * все стоп-слова и спам-фразы ищутся по ГРАНИЦАМ СЛОВ: «паль» больше не убивает «пальто»,
+    «полупальто», «купальник», «спальник»; «очки» не ловит «курточки»; «услуга» не ловит «услугами»;
+  * «8.5/10» и «9.5/10» больше не распознаются как «5/10» (с нюансами);
+  * «пятнистый» камуфляж не считается «пятном», «катышков нет» — не нюанс;
+  * подвалы продавцов (шкала винила, правила магазина, условия доставки) вырезаются перед оценкой;
+  * «размер 48-50» больше не считается магазинным размерным рядом;
+  * «MM6 Maison Margiela» / «Rick Owens DRKSHDW» / «RRL Ralph Lauren» — диффузные линии определяются верно.
 """
+from __future__ import annotations
+
 import re
+from functools import lru_cache
 
 from app.config import (
     BRAND_ALIASES,
     BRAND_EST_RESALE,
     FAST_LIQUIDITY_BRANDS,
+    HIGH_FAKE_RISK_BRANDS,
+    LINE_RULES,
+    MATERIAL_RULES,
     NICHE_ARCHIVE_BRANDS,
+    SOURCES,
     TIER1_BRANDS,
 )
 
+_B = r"(?<![a-zа-я0-9])"   # левая граница слова (латиница + кириллица + цифры)
+_E = r"(?![a-zа-я0-9])"    # правая граница слова
+
+
+def _norm(text: str) -> str:
+    return re.sub(r"\s+", " ", (text or "").lower().replace("ё", "е")).strip()
+
+
+# ---------------------------------------------------------------------------
+# Безопасные отрицания: «не реплика», «копия чека», «садится 1:1» и т.п.
+# ---------------------------------------------------------------------------
 SAFE_NEGATIONS = (
     "не реплика",
+    "не реплики",
     "не копия",
     "не паль",
     "не подделка",
@@ -23,6 +52,12 @@ SAFE_NEGATIONS = (
     "никаких реплик",
     "копия не интересует",
     "копии не предлагать",
+    "копий нет",
+    "копия чека",
+    "копию чека",
+    "копии чека",
+    "копия бирки",
+    "копия документов",
     "обмен не интересует",
     "обмен не предлагать",
     "обмена нет",
@@ -30,152 +65,274 @@ SAFE_NEGATIONS = (
     "не на обмен",
 )
 
-SAFE_CONDITION_NEGATIONS = (
-    "без нюансов",
-    "нюансов нет",
-    "без дефектов",
-    "дефектов нет",
-    "без пятен",
-    "пятен нет",
-    "без дыр",
-    "дыр нет",
-    "без потертостей",
-    "без потёртостей",
-    "без зацепок",
-    "без катышек",
-    "без катышков",
-    "без следов носки",
-    "следов носки нет",
-    "не выцвел",
-    "не растянут",
+_SAFE_PHRASE_RES = (
+    # «размер 1:1», «садится 1 в 1», «соответствует 1к1», «1:1 по размеру»
+    re.compile(
+        r"(?:размер\w*|маломер\w*|большемер\w*|соответств\w*|садит\w*|сидит|сел[аио]?|в\s+размер|по\s+размеру|идет|идут)"
+        r"\s*[-:—]?\s*(?:1\s*[:к]\s*1|1\s+в\s+1|один\s+в\s+один)"
+    ),
+    re.compile(r"(?:1\s*[:к]\s*1|1\s+в\s+1)\s+(?:по\s+размеру|в\s+размер|размер\w*|по\s+сетке)"),
+    # «коробка не оригинальная», «не оригинальные шнурки» — вещь при этом оригинал
+    re.compile(r"(?:коробк\w*|упаковк\w*|шнурк\w*|стельк\w*|пыльник\w*|пакет\w*|бирк\w*)\s+(?:\S+\s+)?не\s*оригинал\w*"),
+    re.compile(r"не\s*оригинал\w*\s+(?:коробк\w*|упаковк\w*|шнурк\w*|стельк\w*|пыльник\w*|пакет\w*)"),
+    # «реплики не предлагать», «копии не интересуют», «никаких подделок», «без фейков»
+    re.compile(
+        r"(?:реплик\w*|копи[яиюей]\w*|подделк\w*|подделок|фейк\w*|паль|палев\w*)\s+"
+        r"(?:не\s+предлага\w*|не\s+интересу\w*|не\s+прода\w*|не\s+торгу\w*|не\s+держ\w*|нет|исключены|не\s+бывает)"
+    ),
+    re.compile(r"(?:не|никаких|без|ни\s+каких)\s+(?:реплик\w*|копий|копии|подделок|подделк\w*|фейк\w*|паленых|паленок|паль)(?![a-zа-я])"),
+    # Maison Margiela Replica — оригинальная модельная линия, а не подделка
+    re.compile(r"(?:maison\s+margiela|margiela|маржела|марджела|mm6?)\s+replica|replica\s+(?:gat|german\s+army|sneakers?|low|high)|реплика\s+гат"),
 )
 
-NUANCE_PATTERNS = (
-    ("нюанс", "нюанс"),
-    ("дефект", "дефект"),
-    ("пятн", "пятно"),
-    ("дырк", "дырка"),
-    ("дырочк", "микро-дырочка"),
-    ("прожег", "прожёг"),
-    ("прожог", "прожёг"),
-    ("порыв", "надрыв"),
-    ("надрыв", "надрыв"),
-    ("потертост", "потёртости"),
-    ("зацепк", "зацепка"),
-    ("катышк", "катышки"),
-    ("выцвел", "выцвел цвет"),
-    ("стерта подошв", "стёрта подошва"),
-    ("треснула подошв", "трещина подошвы"),
-    ("задники протерт", "протёрты задники"),
-    ("без патча", "без патча"),
-    ("патч утерян", "без патча"),
-    ("молния заедает", "проблема с молнией"),
-    ("сломана молния", "сломана молния"),
-    ("требует стирки", "требует стирки"),
-    ("требует химчистки", "нужна химчистка"),
-    ("нужна химчистка", "нужна химчистка"),
+
+def _strip_safe_negations(text: str) -> str:
+    cleaned = text
+    for phrase in SAFE_NEGATIONS:
+        cleaned = cleaned.replace(phrase.replace("ё", "е"), " ")
+    for rx in _SAFE_PHRASE_RES:
+        cleaned = rx.sub(" ", cleaned)
+    return cleaned
+
+
+# ---------------------------------------------------------------------------
+# Подвалы продавцов (шкала оценки винила, правила, доставка) — вырезаем до оценки состояния
+# ---------------------------------------------------------------------------
+BOILERPLATE_MARKERS = (
+    "шкала оценки",
+    "оценка состояния винила",
+    "оценка состояния пластинок",
+    "градация состояния",
+    "система оценки",
+    "правила продавца",
+    "правила магазина",
+    "прежде, чем нажать",
+    "прежде чем нажать",
+    "перед покупкой ознакомьтесь",
+    "перед покупкой прочитайте",
+    "условия продажи",
+    "условия доставки",
+    "условия оплаты",
+    "об оплате и доставке",
+    "оплата и доставка:",
+    "доставка и оплата:",
+    "уважаемые покупатели",
+    "уважаемый покупатель",
+    "внимание покупателям",
+    "о продавце",
+    "мои другие лоты",
+    "другие мои лоты",
+    "смотрите другие мои",
+    "другие мои объявления",
+    "посмотрите другие объявления",
+    "возврат не принимается",
+    "возврат не производится",
+    "лоты отправляются",
+    "объединяю лоты",
+    "объединение лотов",
 )
+
+
+def strip_boilerplate(description: str) -> str:
+    """Отрезает типовой «подвал» продавца, чтобы его слова «дефекты/потёртости» не портили оценку вещи."""
+    if not description:
+        return ""
+    low = description.lower().replace("ё", "е")
+    cut = len(description)
+    for m in BOILERPLATE_MARKERS:
+        idx = low.find(m)
+        if idx != -1:
+            cut = min(cut, idx)
+    return description[:cut]
+
+
+# ---------------------------------------------------------------------------
+# Нюансы состояния
+# ---------------------------------------------------------------------------
+NUANCE_PATTERNS = (
+    (r"нюанс", "нюанс"),
+    (r"дефект", "дефект"),
+    (r"пятн(?!ист)", "пятно"),
+    (r"пятнышк", "пятно"),
+    (r"дырк", "дырка"),
+    (r"дырочк", "микро-дырочка"),
+    (r"прожег", "прожёг"),
+    (r"прожог", "прожёг"),
+    (r"порыв", "надрыв"),
+    (r"надрыв", "надрыв"),
+    (r"потертост", "потёртости"),
+    (r"зацепк", "зацепка"),
+    (r"затяжк", "зацепка"),
+    (r"катышк", "катышки"),
+    (r"катышек", "катышки"),
+    (r"выцвел", "выцвел цвет"),
+    (r"выгорел", "выцвел цвет"),
+    (r"стерта подошв", "стёрта подошва"),
+    (r"стерлась подошв", "стёрта подошва"),
+    (r"треснула подошв", "трещина подошвы"),
+    (r"трещин\w* (?:на )?подошв", "трещина подошвы"),
+    (r"отклеил", "отклеилась подошва"),
+    (r"задники протерт", "протёрты задники"),
+    (r"протерт\w* задник", "протёрты задники"),
+    (r"без патча", "без патча"),
+    (r"патч утерян", "без патча"),
+    (r"молния заедает", "проблема с молнией"),
+    (r"заедает молни", "проблема с молнией"),
+    (r"сломана молния", "сломана молния"),
+    (r"сломан\w* замок", "сломана молния"),
+    (r"требует стирки", "требует стирки"),
+    (r"требует химчистки", "нужна химчистка"),
+    (r"нужна химчистка", "нужна химчистка"),
+)
+_NUANCE_RES = tuple((re.compile(_B + p), label) for p, label in NUANCE_PATTERNS)
 
 SEVERE_NUANCES = {
     "дырка", "микро-дырочка", "прожёг", "надрыв", "пятно",
-    "без патча", "сломана молния", "стёрта подошва",
+    "без патча", "сломана молния", "стёрта подошва", "отклеилась подошва",
     "трещина подошвы", "протёрты задники", "нужна химчистка",
 }
 
-REPLICA_AND_SPAM_PHRASES = (
-    "реплика",
-    "копия",
-    "люкс копия",
-    "люкс качество",
-    "качество люкс",
-    "топ качество",
-    "фабричное качество",
-    "премиум качество",
-    "качество 1:1",
-    "1:1",
-    "1 в 1",
-    "1к1",
-    "ааа+",
-    "aaa+",
-    "паль",
-    "палево",
-    "дубликат",
-    "не оригинал",
-    "неоригинал",
-    "фейк",
-    "в стиле ",
-    "под заказ",
-    "на заказ из",
-    "привезу под заказ",
-    "выкуп с poizon",
-    "выкуп пойзон",
-    "заказ с пойзон",
-    "доставка с poizon",
-    "услуги байера",
-    "оптом",
-    "мелкий опт",
-    "дропшиппинг",
-    "прямой поставщик",
-    "все размеры в наличии",
-    "размерный ряд",
-    "много размеров",
-    "наличие размеров уточняйте",
-    "уточняйте размеры",
+_COND_TERMS = (
+    r"нюанс\w*|дефект\w*|пятен|пятна|пятнышек|дыр|дырок|дырочек|потертост\w*|зацепок|затяжек|"
+    r"катышек|катышков|следов\s+носки|изъян\w*|повреждени\w*|прожогов|заломов"
+)
+_NEGATED_COND_RE = re.compile(
+    r"(?:без|нет|отсутству\w+|никаких|ни\s+одного|ни\s+единого)\s+(?:каких[-\s]*либо\s+|видимых\s+|явных\s+|единого\s+|существенных\s+)?"
+    r"(?:" + _COND_TERMS + r")"
+    r"(?:\s*(?:,|и|или|/)\s*(?:" + _COND_TERMS + r"))*"
+)
+_POST_NEGATED_COND_RE = re.compile(r"(?:" + _COND_TERMS + r")\s+(?:нет|отсутству\w+|не\s+имеется|не\s+обнаружено)")
+
+SAFE_CONDITION_NEGATIONS = (
+    "не выцвел",
+    "не выцвела",
+    "не выгорел",
+    "не растянут",
+    "без нюансов",
+    "без дефектов",
 )
 
-SERVICE_AND_TRASH_PHRASES = (
-    "продано",
-    "услуга",
-    "прокат",
-    "в аренду",
-    "сдам в аренду",
-    "ремонт обуви",
-    "ремонт одежды",
-    "химчистка",
-    "ателье",
-    "индивидуальный пошив",
-    "на запчасти",
-    "на тряпки",
-    "под восстановление",
-    "отдам даром",
-    "только обмен",
-    "коробка от ",
-    "пустая коробка",
-    "пакет цум",
-    "пакет длт",
-    "бумажный пакет",
-    "патч отдельно",
-    "только патч",
-    "пуговицы для",
-    "навесная бирка",
-    "парфюм",
-    "туалетная вода",
-    "духи ",
-    "чехол для iphone",
-    "чехол на айфон",
+
+def detect_nuances(title: str, description: str = "") -> list[str]:
+    """Находит упоминания дефектов/нюансов, игнорируя «без пятен и нюансов», «катышков нет» и подвалы продавца."""
+    txt = _norm(f"{title} {strip_boilerplate(description)}")
+    txt = _NEGATED_COND_RE.sub(" ", txt)
+    txt = _POST_NEGATED_COND_RE.sub(" ", txt)
+    for safe in SAFE_CONDITION_NEGATIONS:
+        txt = txt.replace(safe, " ")
+    found: list[str] = []
+    for rx, label in _NUANCE_RES:
+        if label not in found and rx.search(txt):
+            found.append(label)
+    return found
+
+
+# ---------------------------------------------------------------------------
+# Реплики, спам, услуги, мусор — всё по границам слов
+# ---------------------------------------------------------------------------
+REPLICA_PATTERNS = (
+    (r"реплик\w*", "реплика"),
+    (r"копи[яию]" + _E, "копия"),
+    (r"(?:люкс|lux|luxe|premium|премиум|vip|топ|топовое|фабричн\w*)\s+качеств\w*", "люкс-качество"),
+    (r"качеств\w*\s+(?:люкс|lux|premium|премиум|vip|ааа|aaa|оригинала|как\s+у\s+оригинала)", "люкс-качество"),
+    (r"оригинальн\w+\s+качеств\w*", "«оригинальное качество»"),
+    (r"original\s+quality|mirror\s+quality|high\s+copy|best\s+copy|top\s+copy|(?<![a-z])replica(?![a-z])|(?<![a-z])fake(?![a-z])", "replica"),
+    (r"зеркальн\w+\s+(?:копи\w*|качеств\w*|реплик\w*)", "зеркальная копия"),
+    (r"не\s+отличить\s+от\s+оригинал\w*|не\s+отличишь\s+от\s+оригинал\w*|один\s+в\s+один\s+с\s+оригинал\w*", "«не отличить от оригинала»"),
+    (r"1\s*[:к]\s*1" + _E, "1:1"),
+    (r"1\s+в\s+1" + _E, "1 в 1"),
+    (r"(?:ааа|aaa)\+*(?:\s+качеств\w*)?" + _E, "AAA"),
+    (r"паль" + _E, "паль"),
+    (r"палев\w*", "паль"),
+    (r"пален(?:ые|ая|ый|ое|ку|ка|ки)" + _E, "паль"),
+    (r"дубликат\w*", "дубликат"),
+    (r"не\s*оригинал\w*", "не оригинал"),
+    (r"неоригинал\w*", "не оригинал"),
+    (r"фейк\w*", "фейк"),
+    (r"под\s+заказ" + _E, "под заказ"),
+    (r"на\s+заказ\s+из", "под заказ"),
+    (r"(?:выкуп|заказ|доставка|привезу|везу)\w*\s+(?:с|из|со)\s+(?:poizon|пойзон|пойзона|китая|china|taobao|таобао|1688|aliexpress|алиэкспресс)", "выкуп с Poizon/Китая"),
+    (r"(?:выкуп|заказ)\s+(?:poizon|пойзон)", "выкуп с Poizon/Китая"),
+    (r"услуги\s+байера|байер\s+из", "услуги байера"),
+    (r"оптом" + _E, "оптом"),
+    (r"мелкий\s+опт|крупный\s+опт|оптовые\s+цены|оптовик\w*", "оптом"),
+    (r"дропшип\w*", "дропшиппинг"),
+    (r"прямой\s+поставщик|от\s+производителя", "поставщик"),
+    (r"все\s+размеры\s+в\s+наличии|в\s+наличии\s+все\s+размеры|есть\s+все\s+размеры|все\s+размеры\s+есть", "размерный ряд"),
+    (r"размерный\s+ряд|много\s+размеров|наличие\s+размеров\s+уточняйте|уточняйте\s+(?:наличие\s+)?размер\w*|размеры\s+в\s+ассортименте|в\s+наличии\s+размеры", "размерный ряд"),
+    (r"другие\s+цвета\s+(?:в\s+наличии|уточняйте)|любые\s+цвета\s+и\s+размеры", "магазинный ассортимент"),
 )
+_REPLICA_RES = tuple((re.compile(_B + p), label) for p, label in REPLICA_PATTERNS)
+# Совместимость со старым API (UI/тесты читали список фраз)
+REPLICA_AND_SPAM_PHRASES = tuple(label for _, label in REPLICA_PATTERNS)
+
+_STYLE_OF_RE = re.compile(_B + r"в\s+стиле\s+([a-zа-я0-9'&.\-]+(?:\s+[a-zа-я0-9'&.\-]+){0,2})")
+
+SERVICE_AND_TRASH_PATTERNS = (
+    (r"прокат" + _E, "прокат"),
+    (r"в\s+аренду|сдам\s+в\s+аренду|сдаю\s+в\s+аренду", "аренда"),
+    (r"(?:оказываю|предлагаю|предоставляю)\s+услуг\w*|услуг[аи]\s+по\s+", "услуга"),
+    (r"ремонт\s+(?:обуви|одежды|курток|молний)" + _E, "ремонт"),
+    (r"услуги\s+химчистки|химчистка\s+(?:обуви|одежды|кроссовок)\s+(?:от|за|под\s+ключ)|принимаем\s+в\s+химчистку", "химчистка (услуга)"),
+    (r"услуги\s+ателье|ателье\s+по\s+(?:ремонту|пошиву)|индивидуальный\s+пошив|пошив\s+на\s+заказ", "ателье (услуга)"),
+    (r"на\s+запчасти|на\s+тряпки|под\s+восстановление|на\s+ветошь", "на запчасти"),
+    (r"отдам\s+даром|отдам\s+бесплатно", "даром"),
+    (r"только\s+обмен|обмен\s+на\s+", "обмен"),
+    (r"коробка\s+от\s+|пустая\s+коробка|коробка\s+без\s+(?:обуви|кроссовок)", "коробка"),
+    (r"пакет\s+(?:цум|длт|tsum|dlt)|бумажный\s+пакет|фирменный\s+пакет", "пакет"),
+    (r"патч\s+отдельно|только\s+патч|патч\s+без\s+(?:вещи|куртки)", "патч"),
+    (r"пуговицы\s+для|навесная\s+бирка|бирка\s+отдельно|набор\s+бирок", "фурнитура"),
+    (r"парфюм\w*|туалетная\s+вода|духи" + _E + r"|eau\s+de\s+(?:parfum|toilette)", "парфюм"),
+    (r"чехол\s+(?:для|на)\s+(?:iphone|айфон|телефон|airpods)", "чехол"),
+)
+_SERVICE_RES = tuple((re.compile(_B + p), label) for p, label in SERVICE_AND_TRASH_PATTERNS)
 
 TITLE_JUNK_RE = re.compile(
-    r"^\s*(коробк[аи]|пакет\b|пыльник|бирк[аи]|патч\b|пуговиц|шнурк|стельк|вешалк|плечик|чек\b|куплю\b|ищу\b|обменяю\b)",
+    r"^\s*(коробк[аи]|пакет\b|пыльник|бирк[аи]|патч\b|пуговиц|шнурк|стельк|вешалк|плечик|чек\b|"
+    r"куплю\b|ищу\b|обменяю\b|продано\b|продана\b|продан\b|скупка\b|выкуплю\b|приму\b)",
     re.IGNORECASE,
 )
 
-SIZE_RUN_RE = re.compile(
-    r"(размер[ыа]?\s*[:\-]?\s*\d{2}\s*[-–—/]\s*\d{2})|"
-    r"(размер[ыа]?\s*[:\-]?\s*(?:s\s*,\s*m\s*,\s*l|\d{2}\s*,\s*\d{2}\s*,\s*\d{2}))",
-    re.IGNORECASE,
+_SIZE_RANGE_RE = re.compile(r"(размер[ыа]?|размеры)\s*[:\-]?\s*(\d{2})(?:[.,]5)?\s*[-–—/]\s*(\d{2})(?:[.,]5)?")
+_SIZE_LIST_RE = re.compile(
+    r"размер(?:ы|ов)?\s*[:\-]?\s*(?:(?:xxs|xs|s|m|l|xl|xxl|2xl|3xl|\d{2}(?:[.,]5)?)\s*[,;/]\s*){3,}"
+    r"(?:xxs|xs|s|m|l|xl|xxl|2xl|3xl|\d{2}(?:[.,]5)?)"
 )
+# Совместимость со старым кодом
+SIZE_RUN_RE = _SIZE_LIST_RE
 
-KIDS_PHRASES = (
-    "детские", "детская", "детский", "детское",
-    "на мальчика", "на девочку", "для мальчика", "для девочки", "для малыша",
-    "ясельный", "дошкольн", "школьная форма",
-    "рост 92", "рост 98", "рост 104", "рост 110", "рост 116",
-    "рост 122", "рост 128", "рост 134", "рост 140", "рост 146",
+
+def is_size_run(text: str) -> bool:
+    """Магазинный размерный ряд («размеры 40-45», «размеры: S, M, L, XL»), но НЕ «размер 48-50» одной вещи."""
+    t = _norm(text)
+    if _SIZE_LIST_RE.search(t):
+        return True
+    for m in _SIZE_RANGE_RE.finditer(t):
+        plural = m.group(1).startswith("размеры")
+        a, b = int(m.group(2)), int(m.group(3))
+        diff = b - a
+        if diff <= 0:
+            continue
+        if (plural and diff >= 3) or diff >= 5:
+            return True
+    return False
+
+
+KIDS_PATTERNS = (
+    r"детск(?:ие|ая|ий|ое|их|ую)" + _E,
+    r"на\s+(?:мальчика|девочку|малыша)",
+    r"для\s+(?:мальчика|девочки|малыша|ребенка|детей)",
+    r"ясельн\w*",
+    r"дошкольн\w*",
+    r"школьн\w+\s+форм\w*",
+    r"рост\s+(?:8[0-9]|9[0-9]|1[0-4][0-9]|15[0-2])" + _E,
+    r"на\s+(?:[1-9]|1[0-2])\s*(?:-|–)?\s*(?:[1-9]|1[0-3])?\s*(?:лет|года|год)" + _E,
 )
+_KIDS_RES = tuple(re.compile(_B + p) for p in KIDS_PATTERNS)
+KIDS_PHRASES = ("детские", "детская", "детский", "детское")
 
 FOOTWEAR_KEYWORDS = (
-    "кроссовк", "кеды", "кед ", "ботинк", "полуботинк", "туфл", "лофер",
+    "кроссовк", "кросовк", "кроссы", "кросы", "кеды", "кед ", "ботинк", "полуботинк", "туфл", "лофер",
     "мокасин", "слипон", "сапог", "полусапог", "сандал", "шлепанц", "шлёпанц",
     "сланц", "тапочк", "угги", "сникер", "бутс", "сороконожк", "футзалк",
     "берц", "челси", "дерби", "оксфорд", "топсайдер", "эспадриль", "мюли",
@@ -190,15 +347,15 @@ FOOTWEAR_KEYWORDS = (
     "adidas samba", "adidas gazelle", "adidas spezial", "adidas campus",
     "old skool", "chuck 70", "ozweego", "detroit runner", "response trail",
     "cylone", "anteei", "cylon", "geobasket", "ramones", "turbodrk", "drkstar",
-    "tabi", "replica gat", "triple s", "track", "3xl", "10xl", "speed trainer",
-    "defender", "bouncer", "mostro", "speedcat", "cloudmonster",
+    "tabi", "replica gat", "triple s", "balenciaga track", "track sneaker", "track.2", "balenciaga 3xl", "10xl", "speed trainer", "ботиночк", "туфельк", "сникерс",
+    "balenciaga defender", "bouncer", "mostro", "speedcat", "cloudmonster",
 )
 
 CLOTHING_KEYWORDS = (
-    "куртк", "пуховик", "ветровк", "парка", "парку", "пальто", "полупальто",
+    "куртк", "курточк", "пуховик", "пухович", "ветровк", "парка", "парку", "пальто", "полупальто",
     "плащ", "тренч", "бомбер", "анорак", "жилет", "безрукавк", "овершот",
     "штормовк", "мембран", "дубленк", "дублёнк", "шуба", "полушубок", "косух",
-    "худи", "зип-худи", "зипк", "толстовк", "свитшот", "кофт", "пайта",
+    "худи", "зип-худи", "кофточк", "маечк", "футболочк", "свитерок", "зипк", "толстовк", "свитшот", "кофт", "пайта",
     "свитер", "джемпер", "пуловер", "кардиган", "водолазк", "лонгслив",
     "флиск", "флисов", "футболк", "тишк", "поло ", "майк", "рубашк", "сорочк",
     "джинс", "брюк", "штан", "джоггер", "карго", "чинос", "слакс", "шорт",
@@ -206,7 +363,7 @@ CLOTHING_KEYWORDS = (
     "блейзер", "жакет", "плать", "сарафан", "юбк", "комбинезон",
     "hoodie", "sweatshirt", "jacket", "puffer", "parka", "overshirt", "smock",
     "fleece", "cardigan", "sweater", "knit", "jeans", "trousers", "pants",
-    "cargo", "shorts", "t-shirt", "tee ", "polo ", "shirt", "coat", "vest",
+    "cargo", "shorts", "t-shirt", "tee ", "polo ", "shirt", "coat", "vest", "sweatpants", "overcoat", "raincoat", "trench", "tracksuit", "track jacket", "track top",
     "blazer", "anorak", "windbreaker", "bomber", "nuptse", "detroit jacket",
     "ghost piece", "archive",
 )
@@ -222,22 +379,45 @@ OTHER_ACCESSORY_KEYWORDS = (
 )
 
 AUTH_POSITIVE_WORDS = (
-    "оригинал", "ориг ", "100% оригинал", "строго оригинал", "любые проверки",
-    "легит", "legit", "certilogo", "clg", "чек ", "с биркой", "новые с биркой",
+    "оригинал", "ориг", "100% оригинал", "строго оригинал", "любые проверки",
+    "легит", "legit", "certilogo", "clg", "чек", "с биркой", "новые с биркой",
     "артикул", "родной патч", "куплен в цум", "куплен за границей", "аутентик",
+)
+STRONG_AUTH_WORDS = (
+    "certilogo", "сертилого", "legit check", "legitcheck", "легит чек", "проверка на легит",
+    "чек из магазина", "есть чек", "с чеком", "чек имеется", "куплен в цум", "куплена в цум",
+    "куплен в длт", "куплен в бутике", "куплен в официальном", "официальный магазин бренда",
+    "nfc", "qr-код на бирке", "qr код на бирке", "кассовый чек", "электронный чек",
 )
 
 BARGAIN_WORDS = (
     "срочно", "разгружаю гардероб", "разбор гардероба", "не подошел размер",
     "не подошёл размер", "подарили", "лежит без дела", "цена снижена",
     "отдаю дешево", "отдаю дёшево", "разумный торг", "быстрым торг", "переезд",
+    "уступлю", "торг уместен",
 )
 
-_NEGATED_COND_RE = re.compile(
-    r"\bбез\s+(?:каких[-\s]*либо\s+|видимых\s+)?"
-    r"(?:нюансов|дефектов|пятен|дыр|дырок|потертостей|зацепок|катышек|катышков|следов\s+носки)"
-    r"(?:\s*(?:,|и|или|/)\s*(?:нюансов|дефектов|пятен|дыр|дырок|потертостей|зацепок|катышек|катышков|следов\s+носки))*",
-    re.IGNORECASE,
+SOFT_FAKE_MARKERS = (
+    "lux", "люкс", "premium", "премиум", "vip", "турция", "турецк", "производство турция",
+    "китай качество", "хорошее качество", "отличное качество", "качество отличное",
+    "новые без коробки", "без бирок новые", "в наличии", "доставка по всей россии",
+)
+
+PRIVATE_WARDROBE_MARKERS = (
+    "личного гардероба", "личные вещи", "своего гардероба", "носил сам", "носила сама",
+    "не подошел", "не подошла", "не подошли", "разбор гардероба", "разгружаю гардероб",
+    "свой размер", "мне мал", "мне велик", "стал мал", "стала мала", "подарили",
+    "покупал себе", "покупала себе", "брал себе", "носил аккуратно",
+)
+SHOP_TEXT_MARKERS = (
+    "наш магазин", "нашем магазине", "интернет-магазин", "интернет магазин", "магазин одежды",
+    "шоурум", "showroom", "бутик", "в наличии все", "оптов", "аутлет", "outlet",
+    "поступление", "новая коллекция в наличии", "работаем с", "гарантия качества",
+    "подписывайтесь", "наш профиль", "наш ассортимент", "заходите в профиль",
+)
+SHOP_NAME_MARKERS = (
+    "shop", "store", "магазин", "бутик", "outlet", "аутлет", "showroom", "шоурум",
+    "ооо", "ип ", "brand", "бренд", "stock", "сток", "оптом", "market", "маркет",
 )
 
 # Справочник грейдов состояния
@@ -279,298 +459,91 @@ CONDITION_GRADES = {
     },
 }
 
+
+# ---------------------------------------------------------------------------
+# Поиск ключевых слов по границам слов (кешированные регулярки)
+# ---------------------------------------------------------------------------
+def _kw_regex_src(kw: str) -> str:
+    raw = kw.lower().replace("ё", "е")
+    full_word = raw.endswith(" ")
+    k = raw.strip()
+    if not k:
+        return ""
+    # Короткие латинские слова (track, coat, vest, tee, polo, tabi) — только целым словом
+    if re.fullmatch(r"[a-z0-9\-' ]+", k) and len(k) <= 5:
+        full_word = True
+    src = _B + re.escape(k).replace(r"\ ", r"\s+")
+    if full_word:
+        src += _E
+    return src
+
+
+@lru_cache(maxsize=64)
+def _compile_kw_tuple(kws: tuple) -> re.Pattern | None:
+    parts = [p for p in (_kw_regex_src(k) for k in kws) if p]
+    if not parts:
+        return None
+    return re.compile("|".join(f"(?:{p})" for p in parts))
+
+
+def kw_in(text: str, keywords) -> bool:
+    """True, если хоть одно ключевое слово/основа встречается в тексте (с учётом границ слов)."""
+    rx = _compile_kw_tuple(tuple(keywords))
+    return bool(rx and rx.search(_norm(text)))
+
+
+def kw_find(text: str, keywords) -> str:
+    rx = _compile_kw_tuple(tuple(keywords))
+    if not rx:
+        return ""
+    m = rx.search(_norm(text))
+    return m.group(0).strip() if m else ""
+
+
+def exclude_hit(text_norm: str, kw: str) -> bool:
+    """
+    Стоп-слово пользователя. Короткие (≤ 4 букв) — только целым словом («паль» ≠ «пальто»,
+    «люкс» ≠ «люксембург»), длинные — как основа слова («реплик» ловит «реплика/реплики»).
+    """
+    k = kw.strip().lower().replace("ё", "е")
+    if not k:
+        return False
+    src = _B + re.escape(k).replace(r"\ ", r"\s+")
+    if len(k) <= 4:
+        src += _E
+    return bool(re.search(src, text_norm))
+
+
 # Предкомпилированный список алиасов брендов по убыванию длины (для скорости и точности)
 _SORTED_BRAND_PATTERNS = [
     (
-        re.compile(r"(?<![a-zа-я0-9])" + re.escape(alias.strip().lower().replace("ё", "е")) + r"(?![a-zа-я0-9])"),
+        re.compile(_B + re.escape(alias.strip().lower().replace("ё", "е")) + _E),
         canonical,
     )
     for alias, canonical in sorted(BRAND_ALIASES.items(), key=lambda kv: -len(kv[0]))
     if alias.strip()
 ]
 
-
-def _norm(text: str) -> str:
-    return re.sub(r"\s+", " ", (text or "").lower().replace("ё", "е")).strip()
-
-
-def _strip_safe_negations(text: str) -> str:
-    cleaned = text
-    for phrase in SAFE_NEGATIONS:
-        cleaned = cleaned.replace(phrase.replace("ё", "е"), " ")
-    return cleaned
-
-
-def detect_nuances(title: str, description: str = "") -> list[str]:
-    """Находит упоминания дефектов/нюансов состояния, игнорируя фразы «без пятен и нюансов»."""
-    txt = _norm(f"{title} {description}")
-    txt = _NEGATED_COND_RE.sub(" ", txt)
-    for safe in SAFE_CONDITION_NEGATIONS:
-        txt = txt.replace(safe.replace("ё", "е"), " ")
-    found: list[str] = []
-    for needle, label in NUANCE_PATTERNS:
-        if needle.replace("ё", "е") in txt and label not in found:
-            found.append(label)
-    return found
-
-
-def assess_condition(
-    title: str,
-    description: str = "",
-    params: str = "",
-    nuances: list[str] | None = None,
-) -> dict:
-    """
-    Автоматически определяет состояние вещи по параметрам Avito, тексту объявления и найденным нюансам.
-    Возвращает словарь с грейдом, оценкой из 10, коэффициентом рыночной цены и резервом на уход/ремонт.
-    """
-    if nuances is None:
-        nuances = detect_nuances(title, description)
-
-    t_all = _norm(f"{title} {params} {description}")
-    p_norm = _norm(params)
-
-    has_severe = any(n in SEVERE_NUANCES for n in nuances)
-    nuance_cnt = len(nuances)
-
-    # Расчёт примерного резерва на подготовку вещи к перепродаже (стирка / химчистка / ателье)
-    extra_prep = 0
-    if any(n in ("сломана молния", "проблема с молнией", "дырка", "без патча", "надрыв", "прожёг") for n in nuances):
-        extra_prep = 1200
-    elif any(n in ("нужна химчистка", "пятно") for n in nuances):
-        extra_prep = 900
-    elif nuance_cnt > 0:
-        extra_prep = 300
-
-    # 1) Если есть серьёзные дефекты или >= 2 нюансов — всегда 'fair'
-    if has_severe or nuance_cnt >= 2 or "удовлетворительн" in p_norm or any(
-        w in t_all for w in ("состояние 5/10", "5/10", "6/10", "под химчистку", "требует ремонта")
-    ):
-        info = dict(CONDITION_GRADES["fair"])
-        info["grade"] = "fair"
-        info["prep_cost"] = max(info["prep_cost"], extra_prep)
-        return info
-
-    # 2) Если есть 1 мелкий косметический нюанс (катышки, потёртости, зацепка) — максимум 'good'
-    if nuance_cnt == 1:
-        info = dict(CONDITION_GRADES["good"])
-        info["grade"] = "good"
-        info["prep_cost"] = max(info["prep_cost"], extra_prep)
-        return info
-
-    # 3) Без нюансов: проверяем «Новое с биркой» (10/10)
-    new_markers = (
-        "новое с биркой", "новый с биркой", "новая с биркой", "новые с биркой",
-        "новые с бирками", "новая с бирками", "с магазинными бирками",
-        "nwt", "deadstock", "ds ", "абсолютно нов", "не носил", "не надевал",
-        "ни разу не надевал", "новые в коробке",
-    )
-    if "новое с биркой" in p_norm or any(m in t_all for m in new_markers):
-        info = dict(CONDITION_GRADES["new_tag"])
-        info["grade"] = "new_tag"
-        return info
-
-    # 4) «Как новое / Идеал» (9/10)
-    like_new_markers = (
-        "состояние нового", "состояние новой", "как новая", "как новый", "как новые",
-        "в идеале", "в идеальном состоянии", "идеальное состояние", "состояние идеал",
-        "10/10", "9.5/10", "9,5/10", "9/10", "1 выход", "один выход",
-        "пару выходов", "пару раз надел", "надевал пару раз", "без следов носки",
-    )
-    if any(m in t_all for m in like_new_markers):
-        info = dict(CONDITION_GRADES["like_new"])
-        info["grade"] = "like_new"
-        return info
-
-    # 5) «Отличное» (8/10)
-    exc_markers = (
-        "отличное", "в отличном состоянии", "отличном состоянии",
-        "8.5/10", "8,5/10", "8/10", "бережная носка", "новое",
-    )
-    if "отличное" in p_norm or any(m in t_all for m in exc_markers):
-        info = dict(CONDITION_GRADES["excellent"])
-        info["grade"] = "excellent"
-        return info
-
-    # 6) По умолчанию для обычных б/у объявлений без дефектов — «Хорошее б/у» (6.5/10)
-    info = dict(CONDITION_GRADES["good"])
-    info["grade"] = "good"
-    info["prep_cost"] = 0
-    return info
-
-
-def _item_subtype_multiplier(title: str, category: str) -> float:
-    """Корректирует базовый чек бренда под конкретный вид вещи (пуховик != футболка!)."""
-    t = " " + _norm(title) + " "
-    if any(w in t for w in ("пуховик", "парка", "парку", "пальто", "дубленк", "шуба", "косух", "puffer", "parka", "gore-tex", "мембран")):
-        return 1.35
-    if any(w in t for w in ("куртк", "ветровк", "бомбер", "анорак", "плащ", "тренч", "пиджак", "блейзер", "овершот", "жилет", "jacket", "bomber", "overshirt", "coat", "vest")):
-        return 1.15
-    if category == "footwear" or any(w in t for w in ("ботинк", "кроссовк", "кеды", "туфл", "лофер", "сапог", "челси", "дерби", "ozweego", "ramones", "geobasket", "tabi", "triple s")):
-        if any(w in t for w in ("сланц", "шлепанц", "тапочк", "сандал")):
-            return 0.55
-        return 1.00
-    if any(w in t for w in ("худи", "зип-худи", "зипк", "толстовк", "свитшот", "свитер", "джемпер", "кардиган", "флиск", "джинс", "карго", "брюк", "спортивный костюм", "костюм", "hoodie", "sweater", "knit", "jeans", "cargo", "pants", "trousers")):
-        return 0.88
-    if any(w in t for w in ("рубашк", "сорочк", "лонгслив", "поло ", "водолазк", "олимпийк", "shirt", "polo ")):
-        return 0.66
-    if any(w in t for w in ("футболк", "тишк", "майк", "шорт", "t-shirt", "tee ", "shorts")):
-        return 0.50
-    return 0.90
-
-
-def _is_golden_size(size_str: str, category: str) -> int:
-    """Возвращает: +1 ходовой размер, -1 крайний неликвидный размер, 0 неизвестно/средний."""
-    if not size_str:
-        return 0
-    s = size_str.upper().strip()
-    if category == "footwear":
-        m = re.search(r"(\d{2}(?:[.,]5)?)", s)
-        if m:
-            val = float(m.group(1).replace(",", "."))
-            if 41.0 <= val <= 44.0 or 37.0 <= val <= 39.0:
-                return 1
-            if val <= 35.5 or val >= 46.0:
-                return -1
-        return 0
-
-    if any(tok in s for tok in ("(M)", "(L)", "(XL)")) or s in ("M", "L", "XL", "48", "50", "52"):
-        return 1
-    if any(tok in s for tok in ("(XXS)", "(XS)", "(3XL)")) or s in ("XXS", "XS", "3XL", "40", "56", "58"):
-        return -1
-    return 0
-
-
-def evaluate_resale_economics(
-    brand: str,
-    title: str,
-    category: str,
-    size: str,
-    buy_price: int | None,
-    condition: dict,
-    has_delivery: bool = False,
-    user_target_price: int | None = None,
-    user_prep_cost: int | None = None,
-    commission_pct: float = 7.0,
-) -> dict:
-    """
-    Точный расчёт рыночной цены с учётом типа вещи и состояния,
-    чистой маржи на руки (после комиссии и расходов на подготовку)
-    и прогноза времени продажи на Avito (в днях).
-    """
-    base_brand_price = BRAND_EST_RESALE.get(brand or "")
-    subtype_mult = _item_subtype_multiplier(title, category)
-    cond_mult = float(condition.get("mult", 1.0))
-
-    market_est: int | None = None
-    if base_brand_price:
-        raw_est = base_brand_price * subtype_mult * cond_mult
-        market_est = max(1000, int(round(raw_est / 100.0) * 100))
-
-    target = user_target_price if (user_target_price and user_target_price > 0) else market_est
-    is_auto_target = not (user_target_price and user_target_price > 0) and (target is not None)
-
-    prep_cost = int(user_prep_cost) if user_prep_cost is not None else int(condition.get("prep_cost", 0))
-
-    commission_rub = 0
-    net_payout = None
-    est_profit = None
-    est_roi = None
-
-    if target and target > 0:
-        commission_rub = round(target * (commission_pct / 100.0))
-        net_payout = target - commission_rub
-        if buy_price and buy_price > 0:
-            total_invested = buy_price + prep_cost
-            est_profit = net_payout - total_invested
-            est_roi = round((est_profit / total_invested) * 100) if total_invested > 0 else 0
-
-    # --- Прогноз времени продажи (в днях) ---
-    if brand in FAST_LIQUIDITY_BRANDS:
-        d_min, d_max = 3.0, 7.0
-        liq_tier = "fast"
-        liq_reason = "высокий спрос"
-    elif brand in NICHE_ARCHIVE_BRANDS:
-        d_min, d_max = 11.0, 24.0
-        liq_tier = "niche"
-        liq_reason = "архив / ценители"
-    elif brand:
-        d_min, d_max = 6.0, 14.0
-        liq_tier = "medium"
-        liq_reason = "стабильный спрос"
-    else:
-        d_min, d_max = 10.0, 22.0
-        liq_tier = "low"
-        liq_reason = "без топ-бренда"
-
-    # Поправка на размер
-    sz_rank = _is_golden_size(size, category)
-    if sz_rank > 0:
-        d_min *= 0.85
-        d_max *= 0.85
-    elif sz_rank < 0:
-        d_min *= 1.35
-        d_max *= 1.40
-
-    # Поправка на состояние
-    grade = condition.get("grade", "good")
-    if grade in ("new_tag", "like_new"):
-        d_min *= 0.88
-        d_max *= 0.88
-    elif grade == "fair":
-        d_min *= 1.45
-        d_max *= 1.50
-
-    # Поправка на агрессивность цены продажи относительно рынка
-    check_price = target or buy_price or 0
-    if market_est and target:
-        price_ratio = target / market_est
-        if price_ratio <= 0.85:
-            d_min *= 0.65
-            d_max *= 0.70
-            liq_reason = "ниже рынка · быстрый выкуп"
-        elif price_ratio >= 1.20:
-            d_min *= 1.55
-            d_max *= 1.65
-            liq_reason = "выше рынка · долгая продажа"
-
-    # Высокий чек (> 25 000 ₽) продаётся дольше
-    if check_price >= 28000:
-        d_min *= 1.30
-        d_max *= 1.35
-    elif 0 < check_price <= 6500:
-        d_min *= 0.90
-        d_max *= 0.90
-
-    # Доставка по РФ ускоряет продажу
-    if has_delivery:
-        d_min *= 0.92
-        d_max *= 0.92
-
-    sell_min = max(1, int(round(d_min)))
-    sell_max = max(sell_min + 2, int(round(d_max)))
-    prefix = "⚡ " if sell_max <= 7 else "⏱ "
-    sell_label = f"{prefix}~{sell_min}–{sell_max} дн."
-
-    return {
-        "market_est": market_est,
-        "calc_target": target,
-        "estimated_target": is_auto_target,
-        "prep_cost": prep_cost,
-        "commission_rub": commission_rub,
-        "net_payout": net_payout,
-        "est_profit": est_profit,
-        "est_roi": est_roi,
-        "sell_days_min": sell_min,
-        "sell_days_max": sell_max,
-        "sell_time_label": sell_label,
-        "liquidity_tier": liq_tier,
-        "liquidity_note": liq_reason,
-    }
+# Диффузные/отдельные линии имеют приоритет над «родительским» брендом в том же заголовке
+_PRIORITY_BRAND_RULES = (
+    (re.compile(_B + r"(?:mm6|мм6)" + _E), "MM6 Maison Margiela"),
+    (re.compile(_B + r"(?:drkshdw|dark\s*shadow|дркшдв|дарк\s*шэдоу)" + _E), "Rick Owens DRKSHDW"),
+    (re.compile(_B + r"(?:rrl|double\s+rl)" + _E), "RRL"),
+    (re.compile(_B + r"junya\s+watanabe" + _E), "Junya Watanabe"),
+    (re.compile(_B + r"homme\s+pliss[eé]" + _E), "Homme Plisse Issey Miyake"),
+    (re.compile(_B + r"(?:y-3|y3\s+yohji|adidas\s+y-3)" + _E), "Y-3"),
+    (re.compile(_B + r"nike\s+acg" + _E), "Nike ACG"),
+    (re.compile(_B + r"carhartt\s+wip" + _E), "Carhartt WIP"),
+    (re.compile(_B + r"fear\s+of\s+god\s+essentials" + _E), "Fear of God Essentials"),
+)
 
 
 def detect_brand(text: str) -> str:
     t = " " + _norm(text) + " "
+    for pat, canonical in _PRIORITY_BRAND_RULES:
+        if canonical in BRAND_EST_RESALE or canonical in set(BRAND_ALIASES.values()):
+            if pat.search(t):
+                return canonical
     for pat, canonical in _SORTED_BRAND_PATTERNS:
         if pat.search(t):
             return canonical
@@ -608,18 +581,15 @@ def infer_brand_from_query(text: str, raw_query: str = "") -> str:
 
 
 def classify_item_type(title: str, description: str = "", params: str = "") -> str:
-    t_title = " " + _norm(title) + " "
+    t_title = _norm(title)
     t_full = " " + _norm(f"{title} {params} {description}") + " "
 
-    for kw in FOOTWEAR_KEYWORDS:
-        if kw.replace("ё", "е") in t_title:
-            return "footwear"
-    for kw in CLOTHING_KEYWORDS:
-        if kw.replace("ё", "е") in t_title:
-            return "clothing"
-    for kw in OTHER_ACCESSORY_KEYWORDS:
-        if kw.replace("ё", "е") in t_title:
-            return "other"
+    if kw_in(t_title, FOOTWEAR_KEYWORDS):
+        return "footwear"
+    if kw_in(t_title, CLOTHING_KEYWORDS):
+        return "clothing"
+    if kw_in(t_title, OTHER_ACCESSORY_KEYWORDS):
+        return "other"
 
     p_norm = _norm(params)
     if re.search(r"\b(xxs|xs|s|m|l|xl|xxl|2xl|3xl|44\s*\(xs\)|46\s*\(s\)|48\s*\(m\)|50\s*\(l\)|52\s*\(xl\)|54\s*\(xxl\))\b", p_norm):
@@ -628,15 +598,12 @@ def classify_item_type(title: str, description: str = "", params: str = "") -> s
         if any(w in t_full for w in ("стельк", "подошв", "пару", "пара ", "us ", "uk ", "cm", "см", "коробк")):
             return "footwear"
 
-    for kw in FOOTWEAR_KEYWORDS:
-        if kw.replace("ё", "е") in t_full:
-            return "footwear"
-    for kw in CLOTHING_KEYWORDS:
-        if kw.replace("ё", "е") in t_full:
-            return "clothing"
-    for kw in OTHER_ACCESSORY_KEYWORDS:
-        if kw.replace("ё", "е") in t_full:
-            return "other"
+    if kw_in(t_full, FOOTWEAR_KEYWORDS):
+        return "footwear"
+    if kw_in(t_full, CLOTHING_KEYWORDS):
+        return "clothing"
+    if kw_in(t_full, OTHER_ACCESSORY_KEYWORDS):
+        return "other"
 
     # Дополнительная эвристика по размеру в заголовке для архивных лотов вида «Raf Simons SS04 48» / «Raf Simons 42 EUR»
     if re.search(r"\b(3[6-9]|4[0-5])(?:[.,]5)?\s*(?:eu|eur|us\s*\d)\b", t_full):
@@ -678,6 +645,605 @@ def extract_size(title: str, description: str = "", params: str = "") -> str:
     return ""
 
 
+# ---------------------------------------------------------------------------
+# Авто-оценка состояния
+# ---------------------------------------------------------------------------
+_SCORE10_RE = re.compile(r"(?<![\d.,])(10|[1-9](?:[.,]5)?)\s*/\s*10(?![\d])")
+_NEW_MARKERS_RE = re.compile(
+    _B + r"(?:нов(?:ое|ый|ая|ые)\s+с\s+(?:бирк\w*|этикетк\w*|ярлык\w*)|с\s+магазинными\s+бирками|бирки\s+на\s+месте|"
+    r"nwt|bnwt|deadstock|ds|абсолютно\s+нов\w*|ни\s+разу\s+не\s+(?:надевал\w*|носил\w*)|"
+    r"не\s+носил\w*|не\s+надевал\w*|новые\s+в\s+коробке|новая\s+в\s+упаковке|новый\s+в\s+упаковке|с\s+бирками)" + _E
+)
+_LIKE_NEW_MARKERS = (
+    "состояние нового", "состояние новой", "как новая", "как новый", "как новые", "как новое",
+    "в идеале", "в идеальном состоянии", "идеальное состояние", "состояние идеал",
+    "1 выход", "один выход", "пару выходов", "пару раз надел", "надевал пару раз",
+    "надела пару раз", "без следов носки", "следов носки нет", "одевал пару раз",
+)
+_EXC_MARKERS = (
+    "отличное", "в отличном состоянии", "отличном состоянии", "бережная носка", "аккуратная носка",
+    "новое", "новый", "новая", "новые",
+)
+
+
+def assess_condition(
+    title: str,
+    description: str = "",
+    params: str = "",
+    nuances: list[str] | None = None,
+) -> dict:
+    """
+    Автоматически определяет состояние вещи по параметрам площадки, тексту объявления и найденным нюансам.
+    Возвращает словарь с грейдом, оценкой из 10, коэффициентом рыночной цены и резервом на уход/ремонт.
+    """
+    description = strip_boilerplate(description)
+    if nuances is None:
+        nuances = detect_nuances(title, description)
+
+    t_all = _norm(f"{title} {params} {description}")
+    t_all = re.sub(r"(?:не|далеко\s+не|уже\s+не)\s+нов\w*", " ", t_all)
+    p_norm = _norm(params)
+
+    has_severe = any(n in SEVERE_NUANCES for n in nuances)
+    nuance_cnt = len(nuances)
+
+    num_score: float | None = None
+    m = _SCORE10_RE.search(t_all)
+    if m:
+        try:
+            num_score = float(m.group(1).replace(",", "."))
+        except ValueError:
+            num_score = None
+
+    # Расчёт примерного резерва на подготовку вещи к перепродаже (стирка / химчистка / ателье)
+    extra_prep = 0
+    if any(n in ("сломана молния", "проблема с молнией", "дырка", "без патча", "надрыв", "прожёг", "отклеилась подошва") for n in nuances):
+        extra_prep = 1200
+    elif any(n in ("нужна химчистка", "пятно") for n in nuances):
+        extra_prep = 900
+    elif nuance_cnt > 0:
+        extra_prep = 300
+
+    def _grade(g: str, prep: int | None = None) -> dict:
+        info = dict(CONDITION_GRADES[g])
+        info["grade"] = g
+        if prep is not None:
+            info["prep_cost"] = prep
+        return info
+
+    # 1) Серьёзные дефекты, >= 2 нюансов или явная оценка ≤ 6/10 — всегда 'fair'
+    if (
+        has_severe
+        or nuance_cnt >= 2
+        or "удовлетворительн" in p_norm
+        or (num_score is not None and num_score <= 6.0)
+        or any(w in t_all for w in ("под химчистку", "требует ремонта", "под ремонт"))
+    ):
+        return _grade("fair", max(CONDITION_GRADES["fair"]["prep_cost"], extra_prep))
+
+    # 2) 1 мелкий косметический нюанс (катышки, потёртости, зацепка) — максимум 'good'
+    if nuance_cnt == 1:
+        return _grade("good", max(CONDITION_GRADES["good"]["prep_cost"], extra_prep))
+
+    # 3) «Новое с биркой» (10/10)
+    if "новое с биркой" in p_norm or _NEW_MARKERS_RE.search(t_all):
+        return _grade("new_tag")
+
+    # 4) «Как новое / Идеал» (9/10)
+    if (num_score is not None and num_score >= 9.0) or any(mk in t_all for mk in _LIKE_NEW_MARKERS):
+        return _grade("like_new")
+
+    # 5) «Отличное» (8/10)
+    if (num_score is not None and num_score >= 8.0) or "отличное" in p_norm or kw_in(t_all, _EXC_MARKERS):
+        return _grade("excellent")
+
+    # 6) По умолчанию для обычных б/у объявлений без дефектов — «Хорошее б/у» (6.5/10)
+    return _grade("good", 0)
+
+
+# ---------------------------------------------------------------------------
+# Экономика: тип вещи, линейка, материал, площадка покупки, аукцион
+# ---------------------------------------------------------------------------
+def _item_subtype_multiplier(title: str, category: str) -> float:
+    """Корректирует базовый чек бренда под конкретный вид вещи (пуховик != футболка!)."""
+    t = " " + _norm(title) + " "
+    if kw_in(t, ("пуховик", "пухович", "парка", "парку", "пальто", "полупальто", "дубленк", "шуба", "косух", "puffer", "parka", "gore-tex", "мембран", "overcoat")):
+        return 1.35
+    if kw_in(t, ("куртк", "курточк", "ветровк", "бомбер", "анорак", "плащ", "тренч", "пиджак", "блейзер", "овершот", "жилет", "jacket", "bomber", "overshirt", "coat ", "vest ")):
+        return 1.15
+    if category == "footwear" or kw_in(t, ("ботинк", "кроссовк", "кеды", "туфл", "лофер", "сапог", "челси", "дерби", "ozweego", "ramones", "geobasket", "tabi", "triple s")):
+        if kw_in(t, ("сланц", "шлепанц", "тапочк", "сандал", "слайд", "slides")):
+            return 0.55
+        return 1.00
+    if kw_in(t, ("худи", "зип-худи", "зипк", "толстовк", "свитшот", "свитер", "джемпер", "кардиган", "флиск", "джинс", "карго", "брюк", "спортивный костюм", "костюм", "hoodie", "sweater", "knit ", "jeans", "cargo", "pants", "trousers")):
+        return 0.88
+    if kw_in(t, ("рубашк", "сорочк", "лонгслив", "поло ", "водолазк", "олимпийк", "shirt ", "polo ")):
+        return 0.66
+    if kw_in(t, ("футболк", "тишк", "майк", "шорт", "t-shirt", "tee ", "shorts")):
+        return 0.50
+    return 0.90
+
+
+@lru_cache(maxsize=1)
+def _compiled_line_rules():
+    return tuple((re.compile(rx), brands, mult, label) for rx, brands, mult, label in LINE_RULES)
+
+
+@lru_cache(maxsize=1)
+def _compiled_material_rules():
+    return tuple((re.compile(rx), mult, label) for rx, mult, label in MATERIAL_RULES)
+
+
+def value_adjustments(brand: str, title: str, description: str = "", category: str = "") -> tuple[float, list[str]]:
+    """
+    Множитель рыночной цены за линейку (Shadow Project, LVC, Made in USA, CDG Play, Armani Exchange…)
+    и материал (кашемир, кожа, овчина, Gore-Tex…). Возвращает (множитель, метки).
+    """
+    t_title = " " + _norm(title) + " "
+    t_full = " " + _norm(f"{title} {strip_boilerplate(description)}") + " "
+    mult = 1.0
+    tags: list[str] = []
+
+    # Линейка: только по заголовку (в описании продавцы перечисляют что угодно), первое совпадение
+    for rx, brands, m, label in _compiled_line_rules():
+        if brands and brand not in brands:
+            continue
+        if rx.search(t_title):
+            mult *= m
+            tags.append(label)
+            break
+
+    # Материал: по заголовку + описанию (состав часто только в описании). Одна лучшая/худшая метка.
+    best_up: tuple[float, str] | None = None
+    worst_down: tuple[float, str] | None = None
+    for rx, m, label in _compiled_material_rules():
+        src = t_title if label.startswith("лён") else t_full
+        if rx.search(src):
+            if m >= 1.0 and (best_up is None or m > best_up[0]):
+                best_up = (m, label)
+            elif m < 1.0 and (worst_down is None or m < worst_down[0]):
+                worst_down = (m, label)
+    if worst_down:
+        mult *= worst_down[0]
+        tags.append(worst_down[1])
+    elif best_up:
+        m_up = best_up[0]
+        # Кожа/замша для обуви — норма, не надбавка
+        if category == "footwear" and best_up[1].startswith("натуральная кожа"):
+            m_up = 1.0
+        if m_up > 1.0:
+            mult *= m_up
+            tags.append(best_up[1])
+
+    mult = max(0.35, min(3.2, mult))
+    return round(mult, 3), tags
+
+
+def _is_golden_size(size_str: str, category: str) -> int:
+    """Возвращает: +1 ходовой размер, -1 крайний неликвидный размер, 0 неизвестно/средний."""
+    if not size_str:
+        return 0
+    s = size_str.upper().strip()
+    if category == "footwear":
+        m = re.search(r"(\d{2}(?:[.,]5)?)", s)
+        if m:
+            val = float(m.group(1).replace(",", "."))
+            if 41.0 <= val <= 44.0 or 37.0 <= val <= 39.0:
+                return 1
+            if val <= 35.5 or val >= 46.0:
+                return -1
+        return 0
+
+    if any(tok in s for tok in ("(M)", "(L)", "(XL)")) or s in ("M", "L", "XL", "48", "50", "52"):
+        return 1
+    if any(tok in s for tok in ("(XXS)", "(XS)", "(3XL)")) or s in ("XXS", "XS", "3XL", "40", "56", "58"):
+        return -1
+    return 0
+
+
+def source_ship_cost(source: str, cfg: dict | None = None) -> int:
+    src = (source or "avito").lower()
+    if cfg:
+        key = f"ship_cost_{src}"
+        if key in cfg and cfg[key] is not None:
+            try:
+                return max(0, int(cfg[key]))
+            except (TypeError, ValueError):
+                pass
+    return int((SOURCES.get(src) or {}).get("ship_cost", 0))
+
+
+def evaluate_resale_economics(
+    brand: str,
+    title: str,
+    category: str,
+    size: str,
+    buy_price: int | None,
+    condition: dict,
+    has_delivery: bool = False,
+    user_target_price: int | None = None,
+    user_prep_cost: int | None = None,
+    commission_pct: float = 7.0,
+    description: str = "",
+    source: str = "avito",
+    deal_type: str = "fixed",
+    bids: int = 0,
+    ship_cost: int | None = None,
+) -> dict:
+    """
+    Точный расчёт рыночной цены с учётом типа вещи, линейки, материала и состояния,
+    чистой маржи на руки (после комиссии, пересылки с площадки покупки и расходов на подготовку),
+    ожидаемого выкупа на аукционе и прогноза времени продажи на Avito (в днях).
+    """
+    base_brand_price = BRAND_EST_RESALE.get(brand or "")
+    subtype_mult = _item_subtype_multiplier(title, category)
+    cond_mult = float(condition.get("mult", 1.0))
+    value_mult, value_tags = value_adjustments(brand or "", title, description, category)
+
+    market_est: int | None = None
+    if base_brand_price:
+        raw_est = base_brand_price * subtype_mult * cond_mult * value_mult
+        market_est = max(1000, int(round(raw_est / 100.0) * 100))
+
+    target = user_target_price if (user_target_price and user_target_price > 0) else market_est
+    is_auto_target = not (user_target_price and user_target_price > 0) and (target is not None)
+
+    prep_cost = int(user_prep_cost) if user_prep_cost is not None else int(condition.get("prep_cost", 0))
+    ship = int(ship_cost) if ship_cost is not None else source_ship_cost(source)
+
+    # Аукцион: текущая ставка — не финальная цена. Оцениваем реалистичный выкуп.
+    is_auction = (deal_type or "fixed") == "auction"
+    expected_buy = buy_price
+    auction_note = ""
+    if is_auction and buy_price and buy_price > 0:
+        if market_est:
+            floor = int(market_est * (0.62 if bids >= 5 else 0.5 if bids >= 1 else 0.42))
+            expected_buy = max(buy_price, floor)
+        else:
+            expected_buy = int(buy_price * (1.6 if bids >= 3 else 1.3))
+        expected_buy = int(round(expected_buy / 50.0) * 50) or buy_price
+        auction_note = f"аукцион: ставка {buy_price} ₽ → ожидаемый выкуп ~{expected_buy} ₽"
+
+    commission_rub = 0
+    net_payout = None
+    est_profit = None
+    est_roi = None
+    total_invested = None
+
+    if target and target > 0:
+        commission_rub = round(target * (commission_pct / 100.0))
+        net_payout = target - commission_rub
+        if expected_buy and expected_buy > 0:
+            total_invested = expected_buy + prep_cost + ship
+            est_profit = net_payout - total_invested
+            est_roi = round((est_profit / total_invested) * 100) if total_invested > 0 else 0
+
+    # --- Прогноз времени продажи (в днях) ---
+    if brand in FAST_LIQUIDITY_BRANDS:
+        d_min, d_max = 3.0, 7.0
+        liq_tier = "fast"
+        liq_reason = "высокий спрос"
+    elif brand in NICHE_ARCHIVE_BRANDS:
+        d_min, d_max = 11.0, 24.0
+        liq_tier = "niche"
+        liq_reason = "архив / ценители"
+    elif brand:
+        d_min, d_max = 6.0, 14.0
+        liq_tier = "medium"
+        liq_reason = "стабильный спрос"
+    else:
+        d_min, d_max = 10.0, 22.0
+        liq_tier = "low"
+        liq_reason = "без топ-бренда"
+
+    # Грайл-линейки продаются быстрее, диффузные — дольше
+    if value_mult >= 1.4:
+        d_min *= 0.85
+        d_max *= 0.85
+    elif value_mult <= 0.6:
+        d_min *= 1.2
+        d_max *= 1.25
+
+    sz_rank = _is_golden_size(size, category)
+    if sz_rank > 0:
+        d_min *= 0.85
+        d_max *= 0.85
+    elif sz_rank < 0:
+        d_min *= 1.35
+        d_max *= 1.40
+
+    grade = condition.get("grade", "good")
+    if grade in ("new_tag", "like_new"):
+        d_min *= 0.88
+        d_max *= 0.88
+    elif grade == "fair":
+        d_min *= 1.45
+        d_max *= 1.50
+
+    check_price = target or buy_price or 0
+    if market_est and target:
+        price_ratio = target / market_est
+        if price_ratio <= 0.85:
+            d_min *= 0.65
+            d_max *= 0.70
+            liq_reason = "ниже рынка · быстрый выкуп"
+        elif price_ratio >= 1.20:
+            d_min *= 1.55
+            d_max *= 1.65
+            liq_reason = "выше рынка · долгая продажа"
+
+    if check_price >= 28000:
+        d_min *= 1.30
+        d_max *= 1.35
+    elif 0 < check_price <= 6500:
+        d_min *= 0.90
+        d_max *= 0.90
+
+    if has_delivery:
+        d_min *= 0.92
+        d_max *= 0.92
+
+    sell_min = max(1, int(round(d_min)))
+    sell_max = max(sell_min + 2, int(round(d_max)))
+    prefix = "⚡ " if sell_max <= 7 else "⏱ "
+    sell_label = f"{prefix}~{sell_min}–{sell_max} дн."
+
+    return {
+        "market_est": market_est,
+        "calc_target": target,
+        "estimated_target": is_auto_target,
+        "prep_cost": prep_cost,
+        "ship_cost": ship,
+        "commission_rub": commission_rub,
+        "net_payout": net_payout,
+        "expected_buy": expected_buy,
+        "total_invested": total_invested,
+        "is_auction": is_auction,
+        "auction_note": auction_note,
+        "value_mult": value_mult,
+        "value_tags": value_tags,
+        "est_profit": est_profit,
+        "est_roi": est_roi,
+        "sell_days_min": sell_min,
+        "sell_days_max": sell_max,
+        "sell_time_label": sell_label,
+        "liquidity_tier": liq_tier,
+        "liquidity_note": liq_reason,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Продавец, клоны, риск подделки
+# ---------------------------------------------------------------------------
+def detect_seller_type(text: str, seller: str = "") -> str:
+    """'shop' — магазин/перекуп с ассортиментом, 'private' — личный гардероб, '' — неизвестно."""
+    t = _norm(text)
+    s = " " + _norm(seller) + " "
+    if any(m in s for m in SHOP_NAME_MARKERS) or any(m in t for m in SHOP_TEXT_MARKERS):
+        return "shop"
+    if any(m in t for m in PRIVATE_WARDROBE_MARKERS):
+        return "private"
+    return ""
+
+
+def normalize_title_for_clone(title: str) -> str:
+    t = _norm(title)
+    t = re.sub(r"(?:размер|size|р-р|eur|eu|us|uk)\s*[:\-]?\s*\S+", " ", t)
+    t = re.sub(r"\b(?:xxs|xs|s|m|l|xl|xxl|2xl|3xl|4xl)\b", " ", t)
+    t = re.sub(r"\d+(?:[.,]\d+)?", " ", t)
+    t = re.sub(r"[^a-zа-я ]+", " ", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    return t[:70]
+
+
+def _parse_rating(raw) -> float | None:
+    if raw is None:
+        return None
+    m = re.search(r"(\d(?:[.,]\d)?)", str(raw))
+    if not m:
+        return None
+    try:
+        v = float(m.group(1).replace(",", "."))
+    except ValueError:
+        return None
+    return v if 0 < v <= 5 else None
+
+
+def assess_authenticity(listing: dict, econ: dict | None = None, brand: str = "", cond_grade: str = "") -> dict:
+    """
+    Оценка риска подделки 0..100: цена «слишком хороша» для бренда, магазинные маркеры, клоны,
+    размерные ряды vs доказательства оригинала (чек, Certilogo, личный гардероб, рейтинг продавца).
+    """
+    title = listing.get("title") or ""
+    desc = strip_boilerplate(listing.get("description") or "")
+    text = _strip_safe_negations(_norm(f"{title} {desc}"))
+    price = listing.get("price") or 0
+    risk = 0
+    flags: list[str] = []
+    econ = econ or {}
+    market_est = econ.get("market_est")
+    brand = brand or listing.get("brand") or ""
+    high_fake = brand in HIGH_FAKE_RISK_BRANDS
+
+    if high_fake:
+        risk += 8
+    if market_est and price:
+        ratio = price / market_est
+        if high_fake and ratio < 0.18:
+            risk += 45
+            flags.append(f"цена в {int(1 / max(ratio, 0.01))}× ниже рынка")
+        elif high_fake and ratio < 0.28:
+            risk += 25
+            flags.append("подозрительно дёшево для оригинала")
+        elif ratio < 0.15:
+            risk += 18
+            flags.append("цена сильно ниже рынка")
+        if high_fake and cond_grade in ("new_tag", "like_new") and ratio < 0.33:
+            risk += 12
+            flags.append("«новая» вещь за бесценок")
+
+    soft = [m for m in SOFT_FAKE_MARKERS if re.search(_B + re.escape(m), text)]
+    if soft:
+        risk += min(24, 8 * len(soft))
+        flags.append(f"маркеры перекупа ({soft[0]})")
+
+    if is_size_run(f"{title} {desc}"):
+        risk += 30
+        flags.append("размерный ряд в наличии (продавец пали)")
+    if re.search(r"качеств\w*\s+(?:люкс|lux|премиум|premium|ааа|aaa|топ)", text):
+        risk += 12
+        flags.append("«качество люкс/премиум»")
+
+    seller_type = listing.get("seller_type") or detect_seller_type(f"{title} {desc}", listing.get("seller") or "")
+    if seller_type == "shop":
+        risk += 15
+        flags.append("магазин / перекуп")
+    clones = int(listing.get("clone_count") or 1)
+    if clones >= 2:
+        risk += min(30, 12 * (clones - 1))
+        flags.append(f"{clones} одинаковых лота у продавца")
+    lots = int(listing.get("seller_brand_lots") or 1)
+    if lots >= 4:
+        risk += 18
+        flags.append(f"{lots} лотов {brand} у одного продавца")
+
+    strong = [w for w in STRONG_AUTH_WORDS if w in text]
+    if strong:
+        risk -= 18
+    if seller_type == "private":
+        risk -= 10
+    rating = _parse_rating(listing.get("seller_rating"))
+    if rating is not None and rating >= 4.8:
+        risk -= 5
+    elif rating is not None and rating < 4.0:
+        risk += 8
+        flags.append(f"низкий рейтинг продавца ({rating})")
+
+    risk = max(0, min(100, risk))
+    level = "high" if risk >= 55 else ("medium" if risk >= 28 else "low")
+    return {"risk": risk, "level": level, "flags": flags, "seller_type": seller_type, "strong_proof": bool(strong)}
+
+
+def compute_fat(listing: dict, econ: dict, cond: dict, auth: dict, cfg: dict | None = None) -> dict:
+    """
+    «🔥 Весь жир»: сделка попадает в топ, если даёт крупную чистую маржу и ROI, бренд известен,
+    состояние без серьёзных нюансов, риск подделки низкий/средний, а вещь продаётся не дольше ~3 недель.
+    """
+    cfg = cfg or {}
+    min_profit = int(cfg.get("fat_min_profit") or 4000)
+    min_roi = int(cfg.get("fat_min_roi") or 40)
+    profit = econ.get("est_profit")
+    roi = econ.get("est_roi")
+    brand = listing.get("brand") or ""
+    reasons: list[str] = []
+
+    if profit is None or roi is None or not brand:
+        return {"is_fat": False, "fat_score": 0, "fat_reasons": []}
+
+    liq_bonus = {"fast": 15, "medium": 9, "niche": 5}.get(econ.get("liquidity_tier") or "", 0)
+    cond_bonus = {"new_tag": 10, "like_new": 8, "excellent": 5, "good": 1, "fair": -12}.get(cond.get("grade") or "", 0)
+    auth_bonus = {"low": 6, "medium": -6, "high": -40}.get(auth.get("level") or "low", 0)
+    src_bonus = int((SOURCES.get(listing.get("source") or "") or {}).get("arb_bonus", 0))
+    drop_bonus = 5 if listing.get("price_drop") else 0
+
+    score = 0.0
+    score += min(45.0, max(-20.0, profit / max(min_profit, 1) * 22.0))
+    score += min(25.0, max(-10.0, roi / 4.0))
+    score += liq_bonus + cond_bonus + auth_bonus + src_bonus + drop_bonus
+    if econ.get("value_mult", 1.0) >= 1.4:
+        score += 6
+    fat_score = int(max(0, min(100, round(score))))
+
+    is_fat = (
+        profit >= min_profit
+        and roi >= min_roi
+        and cond.get("grade") != "fair"
+        and auth.get("level") != "high"
+        # Для часто подделываемых брендов «жир» только при низком риске или явных доказательствах оригинала
+        and not (
+            (listing.get("brand") or "") in HIGH_FAKE_RISK_BRANDS
+            and auth.get("level") == "medium"
+            and not auth.get("strong_proof")
+        )
+        and (econ.get("sell_days_max") or 99) <= 24
+        and (listing.get("price") or 0) >= 500
+    )
+    if is_fat:
+        reasons.append(f"+{profit} ₽ чистыми · ROI {roi}%")
+        if econ.get("value_tags"):
+            reasons.append(", ".join(econ["value_tags"][:2]))
+        if src_bonus:
+            reasons.append(f"арбитраж {SOURCES[listing['source']]['label']} → Avito")
+        if econ.get("is_auction"):
+            reasons.append("аукцион — ставьте до ожидаемого выкупа")
+    # Инвариант: жирная сделка <=> fat_score >= 50 (удобно фильтровать в SQL)
+    fat_score = max(50, fat_score) if is_fat else min(fat_score, 49)
+    return {"is_fat": bool(is_fat), "fat_score": fat_score, "fat_reasons": reasons}
+
+
+def full_assessment(
+    listing: dict,
+    commission_pct: float = 7.0,
+    cfg: dict | None = None,
+    condition: dict | None = None,
+) -> dict:
+    """Полный анализ лота: состояние, экономика, риск подделки и «жирность» (для БД, API и скоринга)."""
+    title = listing.get("title") or ""
+    desc = listing.get("description") or ""
+    params = listing.get("params") or ""
+    nuances = listing.get("nuances") if isinstance(listing.get("nuances"), list) else None
+    cond = condition or assess_condition(title, desc, params, nuances=nuances)
+    cat = listing.get("category") or classify_item_type(title, desc, params)
+    brand = listing.get("brand") or detect_brand(f"{title} {desc}")
+    src = listing.get("source") or "avito"
+    econ = evaluate_resale_economics(
+        brand=brand,
+        title=title,
+        category=cat,
+        size=listing.get("size") or extract_size(title, desc, params),
+        buy_price=listing.get("price"),
+        condition=cond,
+        has_delivery=bool(listing.get("has_delivery")),
+        user_target_price=listing.get("target_price"),
+        user_prep_cost=listing.get("prep_cost"),
+        commission_pct=commission_pct,
+        description=desc,
+        source=src,
+        deal_type=listing.get("deal_type") or "fixed",
+        bids=int(listing.get("bids") or 0),
+        ship_cost=source_ship_cost(src, cfg),
+    )
+    auth = assess_authenticity(listing, econ, brand=brand, cond_grade=cond.get("grade", ""))
+    fat = compute_fat({**listing, "brand": brand, "source": src}, econ, cond, auth, cfg)
+    return {
+        "condition": cond,
+        "econ": econ,
+        "auth": auth,
+        "fat": fat,
+        "brand": brand,
+        "category": cat,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Фильтр мусора
+# ---------------------------------------------------------------------------
+def replica_hit(text_norm: str) -> str:
+    """Возвращает метку найденного маркера реплики/спама (или '')."""
+    cleaned = _strip_safe_negations(text_norm)
+    for rx, label in _REPLICA_RES:
+        if rx.search(cleaned):
+            return label
+    m = _STYLE_OF_RE.search(cleaned)
+    if m:
+        words = m.group(1).split()
+        for n in range(1, len(words) + 1):
+            cand = " ".join(words[:n])
+            if detect_brand(cand) and not (n > 1 and detect_brand(" ".join(words[1:n]))):
+                return f"«в стиле {cand}»"
+    return ""
+
+
 def is_junk_listing(
     listing: dict,
     extra_exclude: str = "",
@@ -686,7 +1252,7 @@ def is_junk_listing(
     blocked_sellers: list[str] | None = None,
 ) -> tuple[bool, str]:
     title = (listing.get("title") or "").strip()
-    desc = (listing.get("description") or "").strip()
+    desc = strip_boilerplate((listing.get("description") or "").strip())
     params = (listing.get("params") or "").strip()
     seller = (listing.get("seller") or "").strip().lower()
     price = listing.get("price")
@@ -696,12 +1262,15 @@ def is_junk_listing(
 
     if blocked_sellers and seller:
         for bs in blocked_sellers:
-            if bs.strip().lower() and bs.strip().lower() in seller:
+            b = bs.strip().lower()
+            if b and (b == seller or (len(b) >= 4 and b in seller)):
                 return True, f"продавец в ЧС ({bs})"
 
     if price is None or price < 300:
-        return True, "фейковая/договорная цена (< 300 ₽)"
-    if price > 600_000:
+        # Аукционы «от 1 рубля» на Мешке — не мусор, если это не фейковая цена фиксированного лота
+        if not (listing.get("deal_type") == "auction" and price and price >= 1):
+            return True, "фейковая/договорная цена (< 300 ₽)"
+    if price and price > 600_000:
         return True, "аномальная цена"
 
     title_norm = _norm(title)
@@ -710,40 +1279,61 @@ def is_junk_listing(
 
     cleaned_text = _strip_safe_negations(_norm(f"{title} {desc}"))
 
-    for phrase in REPLICA_AND_SPAM_PHRASES:
-        p = phrase.replace("ё", "е")
-        if p in cleaned_text:
-            return True, f"реплика/спам ({phrase.strip()})"
+    rep = replica_hit(cleaned_text)
+    if rep:
+        return True, f"реплика/спам ({rep})"
 
-    if SIZE_RUN_RE.search(cleaned_text):
+    if is_size_run(cleaned_text):
         return True, "магазинный размерный ряд"
 
-    for phrase in SERVICE_AND_TRASH_PHRASES:
-        p = phrase.replace("ё", "е")
-        if p in cleaned_text:
-            return True, f"мусор/услуга ({phrase.strip()})"
+    for rx, label in _SERVICE_RES:
+        if rx.search(cleaned_text):
+            return True, f"мусор/услуга ({label})"
 
     if not allow_kids:
-        for kp in KIDS_PHRASES:
-            if kp.replace("ё", "е") in cleaned_text:
+        for rx in _KIDS_RES:
+            if rx.search(cleaned_text):
                 return True, "детская вещь"
 
     if extra_exclude:
-        for kw in (k.strip().lower().replace("ё", "е") for k in extra_exclude.split(",") if k.strip()):
-            if kw and kw in cleaned_text:
-                return True, f"стоп-слово ({kw})"
+        for kw in (k.strip() for k in extra_exclude.split(",") if k.strip()):
+            if exclude_hit(cleaned_text, kw):
+                return True, f"стоп-слово ({kw.lower()})"
 
     cat = listing.get("category") or classify_item_type(title, desc, params)
     if strict_clothing_footwear and cat == "other":
-        t_words = " " + title_norm + " "
-        if any(ak.replace("ё", "е") in t_words for ak in OTHER_ACCESSORY_KEYWORDS):
+        if kw_in(title_norm, OTHER_ACCESSORY_KEYWORDS):
             return True, "аксессуар (не одежда/обувь)"
 
     return False, ""
 
 
-def score_against_filter(listing: dict, f: dict | None = None) -> tuple[int, list[str], bool]:
+# ---------------------------------------------------------------------------
+# Скоринг относительно фильтра
+# ---------------------------------------------------------------------------
+def _load_cfg() -> dict:
+    try:
+        from app import settings  # локальный импорт, чтобы не было циклов
+        return settings.load_settings()
+    except Exception:
+        return {}
+
+
+def score_against_filter(
+    listing: dict,
+    f: dict | None = None,
+    commission_pct: float | None = None,
+    cfg: dict | None = None,
+) -> tuple[int, list[str], bool]:
+    """
+    Скоринг лота 0..100 + причины + прошёл ли фильтр.
+    Побочно записывает в listing: fake_risk, fat_score, seller_type (для сохранения в БД).
+    """
     f = f or {}
+    if cfg is None:
+        cfg = _load_cfg()
+    if commission_pct is None:
+        commission_pct = float(cfg.get("commission_pct", 7.0) or 7.0)
     reasons: list[str] = []
     score = 18
 
@@ -753,14 +1343,21 @@ def score_against_filter(listing: dict, f: dict | None = None) -> tuple[int, lis
     price = listing.get("price") or 0
     text = _norm(f"{title} {desc} {params}")
     cleaned_text = _strip_safe_negations(text)
+    src = (listing.get("source") or "avito").lower()
 
-    exc = [k.strip().lower().replace("ё", "е") for k in (f.get("exclude_keywords") or "").split(",") if k.strip()]
-    for k in exc:
-        if k in cleaned_text:
-            return 0, [f"Стоп-слово: {k}"], False
+    # Фильтр по площадкам (если у фильтра указан список)
+    f_sources = f.get("sources")
+    if f_sources:
+        allowed = [s.strip().lower() for s in str(f_sources).split(",") if s.strip()]
+        if allowed and "all" not in allowed and src in SOURCES and src not in allowed:
+            return 0, [f"Площадка {src} отключена в фильтре"], False
+
+    for k in (k.strip() for k in (f.get("exclude_keywords") or "").split(",") if k.strip()):
+        if exclude_hit(cleaned_text, k):
+            return 0, [f"Стоп-слово: {k.lower()}"], False
 
     if f.get("only_delivery") and not listing.get("has_delivery"):
-        return 0, ["Без Avito Доставки"], False
+        return 0, ["Без доставки"], False
 
     cat = listing.get("category") or classify_item_type(title, desc, params)
     wanted_type = (f.get("item_type") or "both").lower()
@@ -771,7 +1368,8 @@ def score_against_filter(listing: dict, f: dict | None = None) -> tuple[int, lis
 
     minp = f.get("min_price")
     maxp = f.get("max_price")
-    if minp and price < minp:
+    is_auction = (listing.get("deal_type") or "fixed") == "auction"
+    if minp and price < minp and not is_auction:
         return 0, [f"Цена ниже {minp} ₽"], False
     if maxp and price > maxp:
         return 0, [f"Цена выше {maxp} ₽"], False
@@ -812,18 +1410,16 @@ def score_against_filter(listing: dict, f: dict | None = None) -> tuple[int, lis
             score += 9
             reasons.append(f"Ключ: {k}")
 
-    # Авто-оценка состояния и учёт реальной маржи с поправкой на состояние и вид вещи!
-    nuances = listing.get("nuances") if listing.get("nuances") is not None else detect_nuances(title, desc)
-    cond_info = assess_condition(title, desc, params, nuances=nuances)
-    econ = evaluate_resale_economics(
-        brand=detected_brand or "",
-        title=title,
-        category=cat,
-        size=listing.get("size") or extract_size(title, desc, params),
-        buy_price=price,
-        condition=cond_info,
-        has_delivery=bool(listing.get("has_delivery")),
+    # Полный анализ: состояние, линейка/материал, экономика с площадкой покупки, риск подделки, «жир»
+    analysis = full_assessment(
+        {**listing, "brand": detected_brand or "", "category": cat},
+        commission_pct=commission_pct,
+        cfg=cfg,
     )
+    cond_info = analysis["condition"]
+    econ = analysis["econ"]
+    auth = analysis["auth"]
+    fat = analysis["fat"]
 
     if cond_info["grade"] in ("new_tag", "like_new"):
         score += 10
@@ -833,6 +1429,11 @@ def score_against_filter(listing: dict, f: dict | None = None) -> tuple[int, lis
     elif cond_info["grade"] == "fair":
         score -= 8
         reasons.append("Есть нюансы состояния")
+
+    if econ.get("value_tags"):
+        reasons.append("Линейка/материал: " + ", ".join(econ["value_tags"][:2]))
+        if econ.get("value_mult", 1.0) >= 1.4:
+            score += 6
 
     est_profit = econ.get("est_profit")
     est_roi = econ.get("est_roi")
@@ -851,15 +1452,40 @@ def score_against_filter(listing: dict, f: dict | None = None) -> tuple[int, lis
             score += 12
             reasons.append(f"Хороший запас по цене (≤ {maxp} ₽)")
 
-    auth_hits = [w.strip() for w in AUTH_POSITIVE_WORDS if w.replace("ё", "е") in text]
-    if auth_hits:
-        score += 10
-        reasons.append(f"Маркер оригинала ({auth_hits[0]})")
+    if is_auction:
+        reasons.append(f"Аукцион · ставок: {int(listing.get('bids') or 0)}")
+
+    # Риск подделки
+    if auth["level"] == "high":
+        score -= 25
+        reasons.append("⚠️ Высокий риск подделки: " + ", ".join(auth["flags"][:2]))
+    elif auth["level"] == "medium":
+        score -= 8
+        reasons.append("Проверьте оригинальность: " + ", ".join(auth["flags"][:2]))
+    elif auth.get("strong_proof"):
+        score += 12
+        reasons.append("Доказательства оригинала (чек / Certilogo)")
+    else:
+        auth_hits = [w for w in AUTH_POSITIVE_WORDS if re.search(_B + re.escape(w) + _E, text)]
+        if auth_hits:
+            score += 6
+            reasons.append(f"Маркер оригинала ({auth_hits[0]})")
+
+    if auth.get("seller_type") == "private":
+        score += 5
+        reasons.append("Личный гардероб")
+    elif auth.get("seller_type") == "shop":
+        score -= 6
 
     bargain_hits = [w.strip() for w in BARGAIN_WORDS if w.replace("ё", "е") in text]
     if bargain_hits:
         score += 8
         reasons.append(f"Срочная продажа ({bargain_hits[0]})")
+
+    arb = int((SOURCES.get(src) or {}).get("arb_bonus", 0))
+    if arb and detected_brand:
+        score += arb
+        reasons.append(f"Арбитраж: {SOURCES[src]['label']} → Avito")
 
     item_size = listing.get("size") or extract_size(title, desc, params)
     wanted_size = (f.get("size") or "").strip().lower().replace(",", " ")
@@ -868,7 +1494,7 @@ def score_against_filter(listing: dict, f: dict | None = None) -> tuple[int, lis
         size_haystack = _norm(f"{item_size} {params}") if item_size else _norm(f"{title} {params}")
 
         def _has_exact_size(ws: str) -> bool:
-            pat = r"(?<![a-zа-я0-9])" + re.escape(ws.replace(",", ".")) + r"(?![a-zа-я0-9])"
+            pat = _B + re.escape(ws.replace(",", ".")) + _E
             return bool(re.search(pat, size_haystack.replace(",", ".")))
 
         if any(_has_exact_size(ws) for ws in wanted_parts):
@@ -890,6 +1516,13 @@ def score_against_filter(listing: dict, f: dict | None = None) -> tuple[int, lis
     if listing.get("has_delivery"):
         score += 4
 
+    if fat["is_fat"]:
+        reasons.insert(0, f"🔥 Весь жир: {fat['fat_reasons'][0] if fat['fat_reasons'] else 'топ-сделка'}")
+
+    listing["fake_risk"] = auth["risk"]
+    listing["fat_score"] = fat["fat_score"]
+    listing["seller_type"] = auth.get("seller_type") or listing.get("seller_type") or ""
+
     return max(0, min(100, score)), reasons, True
 
 
@@ -897,15 +1530,16 @@ def best_filter_for_listing(listing: dict, filters: list[dict]):
     best = None
     best_score = -1
     best_reasons: list[str] = []
+    cfg = _load_cfg()
     for f in filters:
         if not f.get("enabled", 1):
             continue
-        s, reasons, passed = score_against_filter(listing, f)
+        s, reasons, passed = score_against_filter(listing, f, cfg=cfg)
         if passed and s > best_score:
             best_score = s
             best = f
             best_reasons = reasons
     if best is None:
-        s, reasons, _ = score_against_filter(listing, None)
+        s, reasons, _ = score_against_filter(listing, None, cfg=cfg)
         return None, s, reasons
     return best, best_score, best_reasons

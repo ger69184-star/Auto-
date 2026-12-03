@@ -1,5 +1,5 @@
 """
-Парсер и двухконтурный сканер Avito (👕 Одежда + 👟 Обувь) v2.5.
+Парсер и двухконтурный сканер Avito (👕 Одежда + 👟 Обувь) v3.0 (общие хелперы — app/common.py, мульти-площадки — app/scanner.py).
 
 Ключевые улучшения стабильности и обхода:
   * Постоянный воркер браузера (_BrowserWorker) в выделенном потоке:
@@ -47,16 +47,13 @@ from app.fetcher import (
     is_genuine_empty_search_html,
     reset_http_session,
 )
+from app.common import collapse_clones, enrich_and_filter, enrich_item, price_from_text
+from app.fetcher import looks_hard_blocked
 from app.matcher import (
     CLOTHING_KEYWORDS,
     FOOTWEAR_KEYWORDS,
-    assess_condition,
-    classify_item_type,
     detect_brand,
-    detect_nuances,
-    extract_size,
-    infer_brand_from_query,
-    is_junk_listing,
+    kw_in,
 )
 
 log = logging.getLogger("avito")
@@ -115,18 +112,8 @@ def _extract_id_from_url(url: str) -> str:
 
 
 def _price_from_text(text: str) -> Optional[int]:
-    if not text:
-        return None
-    m = re.search(r"(\d[\d\s\xa0\u2009\u202f]{0,12})\s*(?:₽|руб\.?|р\.)", text, re.IGNORECASE)
-    if m:
-        digits = re.sub(r"[^\d]", "", m.group(1))
-        return int(digits) if digits else None
-    m2 = re.match(r"^\s*(\d[\d\s\xa0\u2009\u202f]{0,9})(?:\.\d+)?\s*$", text)
-    if m2:
-        digits = re.sub(r"[^\d]", "", m2.group(1))
-        return int(digits) if digits else None
-    digits = re.sub(r"[^\d]", "", text)
-    return int(digits) if digits and len(digits) <= 7 else None
+    """Цена из текста Avito (поддержка \u205f/NBSP-разделителей и копеек «.00»)."""
+    return price_from_text(text)
 
 
 def _clean_text(node) -> str:
@@ -397,8 +384,7 @@ def _build_avito_search_url(
 
 
 def _has_type_keyword(q: str) -> bool:
-    ql = " " + q.lower().replace("ё", "е") + " "
-    return any(k in ql for k in CLOTHING_KEYWORDS) or any(k in ql for k in FOOTWEAR_KEYWORDS)
+    return kw_in(q, CLOTHING_KEYWORDS) or kw_in(q, FOOTWEAR_KEYWORDS)
 
 
 def _plan_queries(
@@ -579,7 +565,10 @@ class _BrowserWorker:
                 except Exception as e:  # noqa: BLE001
                     last_err = e
                     continue
-            raise RuntimeError(f"Не удалось запустить браузер (Chrome/Edge): {last_err}")
+            short = str(last_err).strip().splitlines()[0][:160] if last_err else "нет Chrome/Edge"
+            if "Executable doesn't exist" in str(last_err):
+                short = "Chrome/Edge не найден — установите браузер или выполните «python -m playwright install chromium»"
+            raise RuntimeError(f"Не удалось запустить браузер: {short}")
 
         def _sync_cookies_from_ctx(c) -> int:
             try:
@@ -665,6 +654,11 @@ class _BrowserWorker:
             if cmd == "fetch_urls":
                 urls_with_labels: list[tuple[str, str]] = payload["urls"]
                 on_progress = payload.get("on_progress")
+                site = payload.get("site") or "avito"
+                wait_sel = payload.get("wait_selector") or (
+                    '[data-marker="item"], [class*="iva-item-root"], [data-marker="empty-results"]'
+                )
+                ok_markers = tuple(payload.get("ok_markers") or ())
                 cfg = settings.load_settings()
                 proxies = cfg.get("proxies") or []
                 proxy = proxies[0] if proxies else None
@@ -695,10 +689,7 @@ class _BrowserWorker:
                                 page = ctx.new_page()
                             page.goto(target_url, wait_until="domcontentloaded", timeout=26000)
                             try:
-                                page.wait_for_selector(
-                                    '[data-marker="item"], [class*="iva-item-root"], [data-marker="empty-results"]',
-                                    timeout=6500,
-                                )
+                                page.wait_for_selector(wait_sel, timeout=6500)
                             except Exception:
                                 page.wait_for_timeout(1500)
 
@@ -712,14 +703,21 @@ class _BrowserWorker:
                                 pass
 
                             content = page.content()
-                            if is_blocked_html(content):
+                            blocked_now = (
+                                is_blocked_html(content) if site == "avito"
+                                else looks_hard_blocked(content, ok_markers)
+                            )
+                            if blocked_now:
                                 warnings.append(
                                     "Avito запросил капчу. Нажмите «🔓 Капча / Куки», один раз пройдите проверку в окне браузера — куки сохранятся."
+                                    if site == "avito"
+                                    else f"{site}: сайт показал антибот-проверку в браузере — повторите позже или включите прокси."
                                 )
                                 break
 
                             html_pages.append(content)
-                            _sync_cookies_from_ctx(ctx)
+                            if site == "avito":
+                                _sync_cookies_from_ctx(ctx)
                             if i + 1 < total:
                                 time.sleep(random.uniform(1.0, 2.0))
                         except Exception as e:  # noqa: BLE001
@@ -745,6 +743,9 @@ def _fetch_urls_via_browser(
     urls_with_labels: list[tuple[str, str]],
     headless: bool = True,
     on_progress: Callable[[int, int, str], None] | None = None,
+    site: str = "avito",
+    wait_selector: str | None = None,
+    ok_markers: tuple[str, ...] = (),
 ) -> tuple[list[str], str, list[str]]:
     try:
         import playwright  # noqa: F401
@@ -754,11 +755,32 @@ def _fetch_urls_via_browser(
     try:
         return _BROWSER_WORKER.submit(
             "fetch_urls",
-            {"urls": urls_with_labels, "headless": headless, "on_progress": on_progress},
+            {
+                "urls": urls_with_labels,
+                "headless": headless,
+                "on_progress": on_progress,
+                "site": site,
+                "wait_selector": wait_selector,
+                "ok_markers": ok_markers,
+            },
             timeout=140.0,
         )
     except Exception as e:  # noqa: BLE001
         return [], "browser", [str(e)]
+
+
+def fetch_urls_via_browser(
+    urls_with_labels: list[tuple[str, str]],
+    site: str,
+    wait_selector: str | None = None,
+    ok_markers: tuple[str, ...] = (),
+    on_progress: Callable[[int, int, str], None] | None = None,
+) -> tuple[list[str], str, list[str]]:
+    """Общий браузерный фолбэк для Юлы и Мешка (тот же прогретый воркер, без синхронизации кук Avito)."""
+    return _fetch_urls_via_browser(
+        urls_with_labels, headless=True, on_progress=on_progress,
+        site=site, wait_selector=wait_selector, ok_markers=ok_markers,
+    )
 
 
 def unlock_avito_interactive(timeout_sec: int = 120) -> dict:
@@ -776,6 +798,10 @@ def unlock_avito_interactive(timeout_sec: int = 120) -> dict:
 def reset_all_engines(clear_cookies: bool = False) -> dict:
     """Полный сброс живой TLS-сессии и перезапуск контекста браузера."""
     reset_http_session(clear_disk=clear_cookies)
+    try:
+        fetcher.reset_market_sessions()
+    except Exception:
+        pass
     if _BROWSER_WORKER._started:
         try:
             _BROWSER_WORKER.submit("reset", {"clear_profile_cookies": clear_cookies}, timeout=15.0)
@@ -899,7 +925,6 @@ def scan_avito_pipeline(
         if not raw_cards and not html_pages and b_warns:
             blocked = True
 
-    allow_kids = "детск" in (query or "").lower()
     deduped: list[dict] = []
     seen_ids: set[str] = set()
     for c in raw_cards:
@@ -910,61 +935,14 @@ def scan_avito_pipeline(
         deduped.append(c)
 
     def _enrich_and_filter(cards_in: list[dict]) -> tuple[list[dict], int]:
-        clean_out: list[dict] = []
-        junk_cnt = 0
-        for item in cards_in:
-            title = item.get("title", "")
-            desc = item.get("description", "")
-            params = item.get("params", "")
-            full_txt = f"{title} {desc} {params}"
-
-            cat = classify_item_type(title, desc, params)
-            brand = detect_brand(full_txt) or infer_brand_from_query(full_txt, query)
-            # Если пользователь искал конкретный бренд (например, RAF Simons), а в заголовке нет слова «куртка»
-            # (например «Raf Simons Archive SS04»), не выбрасываем вещь как 'other'!
-            if cat == "other" and brand:
-                t_low = " " + title.lower().replace("ё", "е") + " "
-                from app.matcher import OTHER_ACCESSORY_KEYWORDS
-                if not any(ak.replace("ё", "е") in t_low for ak in OTHER_ACCESSORY_KEYWORDS):
-                    sz_hint = extract_size(title, desc, params)
-                    if re.match(r"^(?:3[6-9]|4[0-5])(?:\.5)?$", sz_hint):
-                        cat = "footwear"
-                    else:
-                        cat = "clothing"
-
-            nuances = detect_nuances(title, desc)
-            cond = assess_condition(title, desc, params, nuances=nuances)
-
-            item["category"] = cat
-            item["brand"] = brand
-            item["size"] = extract_size(title, desc, params)
-            item["nuances"] = nuances
-            item["condition_grade"] = cond["grade"]
-            item["condition_score"] = cond["score_10"]
-
-            junk, _reason = is_junk_listing(
-                item,
-                extra_exclude=exclude_keywords,
-                allow_kids=allow_kids,
-                strict_clothing_footwear=strict_junk,
-                blocked_sellers=blocked_sellers,
-            )
-            if junk:
-                junk_cnt += 1
-                continue
-
-            if item_type == "clothing" and item["category"] != "clothing":
-                junk_cnt += 1
-                continue
-            if item_type == "footwear" and item["category"] != "footwear":
-                junk_cnt += 1
-                continue
-            if item_type == "both" and item["category"] not in ("clothing", "footwear"):
-                junk_cnt += 1
-                continue
-
-            clean_out.append(item)
-        return clean_out, junk_cnt
+        return enrich_and_filter(
+            cards_in,
+            query=query,
+            exclude_keywords=exclude_keywords,
+            item_type=item_type,
+            strict_junk=strict_junk,
+            blocked_sellers=blocked_sellers,
+        )
 
     clean_items, junk_filtered = _enrich_and_filter(deduped)
 
@@ -1008,11 +986,16 @@ def scan_avito_pipeline(
             clean_items.extend(extra_clean)
             junk_filtered += extra_junk
 
+    clean_items, clones_collapsed = collapse_clones(clean_items)
+    junk_filtered += clones_collapsed
+
     clothing_count = sum(1 for x in clean_items if x.get("category") == "clothing")
     footwear_count = sum(1 for x in clean_items if x.get("category") == "footwear")
 
     return {
         "items": clean_items,
+        "source": "avito",
+        "clones_collapsed": clones_collapsed,
         "raw_found": len(deduped),
         "junk_filtered": junk_filtered,
         "clothing_count": clothing_count,
@@ -1121,25 +1104,12 @@ def fetch_avito_item(url: str) -> Optional[dict]:
     seller_rating = _clean_text(soup.select_one('[data-marker="seller-rating/score"]'))
     has_delivery = bool(soup.select_one('[data-marker*="delivery"]'))
 
-    cat = classify_item_type(title, description, params)
-    brand = detect_brand(f"{title} {description} {params}")
-    if cat == "other" and brand:
-        cat = "clothing"
-    nuances = detect_nuances(title, description)
-    cond = assess_condition(title, description, params, nuances=nuances)
-
-    return {
+    item = {
         "source": "avito",
         "external_id": _extract_id_from_url(url) or url,
         "title": title,
         "description": description,
         "params": params,
-        "category": cat,
-        "size": extract_size(title, description, params),
-        "brand": brand,
-        "nuances": nuances,
-        "condition_grade": cond["grade"],
-        "condition_score": cond["score_10"],
         "price": price,
         "url": url.split("?")[0],
         "image_url": image_url,
@@ -1151,6 +1121,7 @@ def fetch_avito_item(url: str) -> Optional[dict]:
         "posted_at": "",
         "image_hash": "",
     }
+    return enrich_item(item)
 
 
 def is_avito_url(url: str) -> bool:

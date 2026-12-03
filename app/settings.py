@@ -5,7 +5,7 @@
 import json
 import os
 
-from app.config import DATA_DIR, DEFAULT_REGION, MAX_PAGES, normalize_region
+from app.config import ALL_SOURCES, DATA_DIR, DEFAULT_REGION, MAX_PAGES, SOURCES, normalize_region, normalize_sources
 
 SETTINGS_PATH = DATA_DIR / "settings.json"
 
@@ -34,20 +34,65 @@ def defaults() -> dict:
         "expand_cyrillic_brands": False,
         "commission_pct": 7.0,
         "blocked_sellers": [],
+        # v3.0: площадки и «Весь жир»
+        "sources_enabled": list(ALL_SOURCES),
+        "ship_cost_avito": SOURCES["avito"]["ship_cost"],
+        "ship_cost_youla": SOURCES["youla"]["ship_cost"],
+        "ship_cost_meshok": SOURCES["meshok"]["ship_cost"],
+        "fat_min_profit": 4000,
+        "fat_min_roi": 40,
+        "hide_high_fake": False,
     }
+
+
+def _to_int(v, default: int) -> int:
+    try:
+        return int(float(v))
+    except (TypeError, ValueError):
+        return default
+
+
+def _to_float(v, default: float) -> float:
+    try:
+        return float(str(v).replace(",", "."))
+    except (TypeError, ValueError):
+        return default
+
+
+def _to_bool(v) -> bool:
+    if isinstance(v, str):
+        return v.strip().lower() in ("1", "true", "yes", "on", "да")
+    return bool(v)
 
 
 def _normalize(s: dict) -> dict:
     s["region"] = normalize_region(s.get("region"))
-    s["max_pages"] = max(1, min(10, int(s.get("max_pages", 2))))
-    s["max_retries"] = max(1, min(5, int(s.get("max_retries", 2))))
-    s["delay_min"] = max(0.5, float(s.get("delay_min", 1.4)))
-    s["delay_max"] = max(s["delay_min"], float(s.get("delay_max", 3.2)))
-    s["scan_interval_min"] = max(2, int(s.get("scan_interval_min", 15)))
-    s["auto_scan"] = bool(s.get("auto_scan", False))
-    s["strict_junk_filter"] = bool(s.get("strict_junk_filter", True))
-    s["expand_cyrillic_brands"] = bool(s.get("expand_cyrillic_brands", False))
-    s["commission_pct"] = max(0.0, min(50.0, float(s.get("commission_pct", 7.0))))
+    s["max_pages"] = max(1, min(10, _to_int(s.get("max_pages"), 2)))
+    s["max_retries"] = max(1, min(5, _to_int(s.get("max_retries"), 2)))
+    s["delay_min"] = max(0.5, _to_float(s.get("delay_min"), 1.4))
+    s["delay_max"] = max(s["delay_min"], _to_float(s.get("delay_max"), 3.2))
+    s["scan_interval_min"] = max(2, _to_int(s.get("scan_interval_min"), 15))
+    s["auto_scan"] = _to_bool(s.get("auto_scan", False))
+    s["strict_junk_filter"] = _to_bool(s.get("strict_junk_filter", True))
+    s["expand_cyrillic_brands"] = _to_bool(s.get("expand_cyrillic_brands", False))
+    s["commission_pct"] = max(0.0, min(50.0, _to_float(s.get("commission_pct"), 7.0)))
+
+    s["sources_enabled"] = normalize_sources(s.get("sources_enabled"))
+    for src in ALL_SOURCES:
+        key = f"ship_cost_{src}"
+        try:
+            s[key] = max(0, min(5000, int(float(s.get(key, SOURCES[src]["ship_cost"]) or 0))))
+        except (TypeError, ValueError):
+            s[key] = SOURCES[src]["ship_cost"]
+    try:
+        s["fat_min_profit"] = max(500, min(200000, int(float(s.get("fat_min_profit", 4000) or 4000))))
+    except (TypeError, ValueError):
+        s["fat_min_profit"] = 4000
+    try:
+        s["fat_min_roi"] = max(5, min(500, int(float(s.get("fat_min_roi", 40) or 40))))
+    except (TypeError, ValueError):
+        s["fat_min_roi"] = 40
+    s["hide_high_fake"] = _to_bool(s.get("hide_high_fake", False))
 
     mode = str(s.get("engine_mode") or "auto").lower()
     if mode not in ("auto", "browser", "http"):
@@ -86,7 +131,8 @@ def save_settings(data: dict) -> dict:
         "region", "max_pages", "delay_min", "delay_max", "max_retries",
         "engine_mode", "proxies", "auto_scan", "scan_interval_min",
         "strict_junk_filter", "expand_cyrillic_brands", "commission_pct",
-        "blocked_sellers",
+        "blocked_sellers", "sources_enabled", "ship_cost_avito", "ship_cost_youla", "ship_cost_meshok",
+        "fat_min_profit", "fat_min_roi", "hide_high_fake",
     )
     for k in allowed_keys:
         if k in data:

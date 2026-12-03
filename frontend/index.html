@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Auto-Avito 2.5 — Комбайн ресейлера одежды и обуви</title>
+  <title>Auto-Avito 3.0 — Avito · Юла · Мешок · комбайн ресейлера</title>
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
@@ -14,8 +14,8 @@
         <div class="brand-left">
           <div class="logo-mark">A</div>
           <div class="logo-texts">
-            <div class="logo-title">Auto-Avito <span class="ver-tag">2.5</span></div>
-            <div class="logo-sub">одежда и обувь · ресейл</div>
+            <div class="logo-title">Auto-Avito <span class="ver-tag">3.0</span></div>
+            <div class="logo-sub">Avito · Юла · Мешок</div>
           </div>
         </div>
         <button type="button" id="theme-toggle" class="icon-btn" title="Переключить тему (Тёмная / Светлая)">🌙</button>
@@ -25,6 +25,10 @@
         <button class="nav-btn active" data-tab="feed">
           <span>🔎 Скан и лента</span>
           <span id="badge-total" class="nav-badge">0</span>
+        </button>
+        <button class="nav-btn nav-fat" data-tab="fat">
+          <span>🔥 Весь жир</span>
+          <span id="badge-fat" class="nav-badge fat">0</span>
         </button>
         <button class="nav-btn" data-tab="review">
           <span>✅ Проверка</span>
@@ -57,7 +61,9 @@
       <div class="sidebar-footer">
         <div id="side-status" class="side-status">Готов к сканированию</div>
         <a class="ext-link" href="https://www.avito.ru/all/odezhda_obuv_aksessuary" target="_blank" rel="noopener">
-          Открыть Avito ↗
+          Avito ↗</a>
+        <a class="ext-link" href="https://youla.ru/" target="_blank" rel="noopener">Юла ↗</a>
+        <a class="ext-link" href="https://meshok.net/listing?good=1613" target="_blank" rel="noopener">Мешок ↗
         </a>
       </div>
     </aside>
@@ -71,8 +77,8 @@
           <div class="panel scan-panel">
             <div class="panel-header">
               <div>
-                <h2 class="panel-title">⚡ Ручной скан Avito</h2>
-                <p class="panel-sub">Авто-оценка состояния (4–10/10), точный расчёт чистой маржи с учётом состояния и прогноз срока продажи</p>
+                <h2 class="panel-title">⚡ Скан площадок: Avito · Юла · Мешок</h2>
+                <p class="panel-sub">Параллельный скан, авто-оценка состояния и риска пали, цена с учётом линейки/материала, чистая маржа с пересылкой и прогноз продажи</p>
               </div>
               <div class="header-actions">
                 <button type="button" id="run-all-filters" class="btn" title="Прогнать все включённые фильтры">
@@ -96,6 +102,14 @@
               <button type="button" class="chip" data-preset="gorp">🏔️ Outdoor (Arc'teryx, TNF, Salomon)</button>
               <button type="button" class="chip" data-preset="casual">🧥 Casual (Ralph Lauren, Barbour)</button>
               <button type="button" class="chip" data-preset="lux">💎 Люкс (Prada, Balenciaga, Loro Piana)</button>
+            </div>
+
+            <div class="source-bar" id="source-pills">
+              <span class="preset-label">Площадки:</span>
+              <label class="src-pill src-avito"><input type="checkbox" data-src="avito" checked /><span>🟢 Avito</span></label>
+              <label class="src-pill src-youla"><input type="checkbox" data-src="youla" checked /><span>🟣 Юла</span></label>
+              <label class="src-pill src-meshok"><input type="checkbox" data-src="meshok" checked /><span>🟠 Мешок</span></label>
+              <span class="muted" id="source-hint">Каждая площадка сканируется в своём потоке — падение одной не тормозит остальные</span>
             </div>
 
             <form id="manual-scan-form" class="scan-form">
@@ -175,7 +189,7 @@
               <div class="scan-options-row">
                 <label class="inline-check" title="Передавать фильтр Avito Доставки прямо в запрос">
                   <input type="checkbox" id="m-delivery" />
-                  <span>📦 Только с Avito Доставкой</span>
+                  <span>📦 Только с доставкой</span>
                 </label>
                 <label class="inline-check" title="Дополнительно искать русское написание бренда (напр. «Раф Симонс», «Стоун Айленд», «Ральф Лорен»)">
                   <input type="checkbox" id="m-cyrillic" />
@@ -185,19 +199,22 @@
 
               <div class="scan-submit-row">
                 <button type="submit" id="manual-scan-btn" class="btn primary lg">
-                  🔍 Запустить ручной скан Avito
+                  🔍 Сканировать площадки
+                </button>
+                <button type="button" id="fat-scan-btn" class="btn fat lg" title="Прочесать все выбранные площадки и оставить только сделки с максимальной чистой маржой и ROI. Пустой запрос = топ ликвидных брендов.">
+                  🔥 Весь ЖИР
                 </button>
                 <button type="button" id="save-as-filter-btn" class="btn">
                   💾 Сохранить в фильтры
                 </button>
-                <span id="scan-live-hint" class="muted">Постоянный прогретый контур: Chrome TLS + авто-добор браузером</span>
+                <span id="scan-live-hint" class="muted">Chrome TLS + авто-добор браузером на каждой площадке</span>
               </div>
             </form>
 
             <!-- Живой прогресс-бар во время скана -->
             <div id="scan-progress-wrap" class="progress-wrap hidden">
               <div class="progress-top">
-                <span id="scan-progress-label">Сканируем Avito…</span>
+                <span id="scan-progress-label">Сканируем площадки…</span>
                 <span id="scan-progress-pct">0%</span>
               </div>
               <div class="progress-track">
@@ -216,7 +233,16 @@
                 <button type="button" class="seg-btn" data-cat="clothing">👕 Одежда</button>
                 <button type="button" class="seg-btn" data-cat="footwear">👟 Обувь</button>
               </div>
-              <button type="button" id="toggle-delivery-feed" class="chip-toggle" title="Показать лоты с Avito Доставкой">📦 Доставка</button>
+              <div class="seg-group" id="src-tabs">
+                <button type="button" class="seg-btn active" data-src="">Все площадки</button>
+                <button type="button" class="seg-btn" data-src="avito">🟢 Avito</button>
+                <button type="button" class="seg-btn" data-src="youla">🟣 Юла</button>
+                <button type="button" class="seg-btn" data-src="meshok">🟠 Мешок</button>
+              </div>
+              <button type="button" id="toggle-fat-feed" class="chip-toggle fat" title="Только «🔥 Весь жир» — крупная маржа, высокий ROI, низкий риск пали">🔥 Жир</button>
+              <button type="button" id="toggle-auction-feed" class="chip-toggle" title="Только аукционы (Мешок)">🔨 Аукционы</button>
+              <button type="button" id="toggle-nofake-feed" class="chip-toggle" title="Скрыть лоты с высоким риском подделки">🛡️ Без пали</button>
+              <button type="button" id="toggle-delivery-feed" class="chip-toggle" title="Показать лоты с доставкой">📦 Доставка</button>
               <button type="button" id="toggle-drop-feed" class="chip-toggle" title="Показать лоты, где продавец снизил цену">📉 Скидка</button>
             </div>
 
@@ -243,7 +269,9 @@
               </select>
               <select id="sort" title="Сортировка ленты">
                 <option value="score">По выгоде ↓</option>
+                <option value="fat">🔥 По «жирности»</option>
                 <option value="profit">По чистой марже 💰</option>
+                <option value="roi">По ROI %</option>
                 <option value="fast_sell">По скорости продажи ⚡</option>
                 <option value="new">Сначала новые</option>
                 <option value="price_asc">Дешевле ↑</option>
@@ -256,6 +284,27 @@
 
           <div id="feed-summary" class="feed-summary hidden"></div>
           <div id="feed" class="cards-grid"></div>
+        </section>
+
+        <!-- ВКЛАДКА: 🔥 ВЕСЬ ЖИР -->
+        <section id="tab-fat" class="tab">
+          <div class="page-head">
+            <div>
+              <h1>🔥 Весь жир — лучшие сделки со всех площадок</h1>
+              <p class="muted" id="fat-criteria">Чистая маржа и ROI выше порогов, известный бренд, без серьёзных нюансов, низкий/средний риск пали, продажа ≤ 3 недель</p>
+            </div>
+            <div class="header-actions">
+              <div class="seg-group" id="fat-src-tabs">
+                <button type="button" class="seg-btn active" data-src="">Все</button>
+                <button type="button" class="seg-btn" data-src="avito">🟢 Avito</button>
+                <button type="button" class="seg-btn" data-src="youla">🟣 Юла</button>
+                <button type="button" class="seg-btn" data-src="meshok">🟠 Мешок</button>
+              </div>
+              <button type="button" id="fat-scan-btn-2" class="btn fat">🔥 Прочесать все площадки</button>
+            </div>
+          </div>
+          <div id="fat-summary" class="feed-summary fat-summary hidden"></div>
+          <div id="fat-grid" class="cards-grid"></div>
         </section>
 
         <!-- ВКЛАДКА 2: БЫСТРАЯ ПРОВЕРКА ПОДЛИННОСТИ -->
@@ -367,14 +416,14 @@
           <div class="page-head">
             <div>
               <h1>Импорт объявлений</h1>
-              <p class="muted">Вставьте прямые ссылки на карточки Avito (по одной на строку), JSON или CSV</p>
+              <p class="muted">Вставьте прямые ссылки на карточки Avito, Юлы или Мешка (по одной на строку), JSON или CSV</p>
             </div>
           </div>
 
           <div class="panel narrow-panel form-stack">
             <div class="field">
-              <label for="import-text">Ссылки на товары Avito / JSON / CSV</label>
-              <textarea id="import-text" rows="9" placeholder="https://www.avito.ru/moskva/odezhda_obuv_aksessuary/...&#10;https://www.avito.ru/sankt-peterburg/odezhda_obuv_aksessuary/..."></textarea>
+              <label for="import-text">Ссылки на товары Avito / Юлы / Мешка, JSON или CSV</label>
+              <textarea id="import-text" rows="9" placeholder="https://www.avito.ru/moskva/odezhda_obuv_aksessuary/...&#10;https://youla.ru/moskva/muzhskaya-odezhda/...&#10;https://meshok.net/item/301234567"></textarea>
             </div>
             <div class="header-actions">
               <button type="button" id="import-btn" class="btn primary">⬇️ Загрузить, подтянуть фото и оценить</button>
@@ -413,6 +462,30 @@
 
           <div class="settings-layout">
             <div class="panel form-stack">
+              <h3 class="section-title">Площадки и «🔥 Весь жир»</h3>
+              <div class="src-settings">
+                <label class="check-card"><input type="checkbox" id="set-src-avito" /><div><div class="check-title">🟢 Avito</div><div class="muted">Пересылка к вам, ₽: <input id="set-ship-avito" class="mini-input" type="number" min="0" step="50" /></div></div></label>
+                <label class="check-card"><input type="checkbox" id="set-src-youla" /><div><div class="check-title">🟣 Юла</div><div class="muted">Пересылка к вам, ₽: <input id="set-ship-youla" class="mini-input" type="number" min="0" step="50" /></div></div></label>
+                <label class="check-card"><input type="checkbox" id="set-src-meshok" /><div><div class="check-title">🟠 Мешок</div><div class="muted">Пересылка к вам, ₽: <input id="set-ship-meshok" class="mini-input" type="number" min="0" step="50" /></div></div></label>
+              </div>
+              <div class="form-grid-2">
+                <div class="field">
+                  <label for="set-fat-profit">«Жир»: мин. чистая маржа, ₽</label>
+                  <input id="set-fat-profit" type="number" min="500" step="500" />
+                </div>
+                <div class="field">
+                  <label for="set-fat-roi">«Жир»: мин. ROI, %</label>
+                  <input id="set-fat-roi" type="number" min="5" max="500" step="5" />
+                </div>
+              </div>
+              <label class="check-card">
+                <input type="checkbox" id="set-hide-fake" />
+                <div>
+                  <div class="check-title">Скрывать лоты с высоким риском подделки по умолчанию</div>
+                  <div class="muted">Цена «слишком хороша», размерные ряды, магазинные маркеры без доказательств оригинала</div>
+                </div>
+              </label>
+
               <h3 class="section-title">Параметры парсинга и экономики</h3>
               <div class="form-grid-2">
                 <div class="field">
@@ -448,7 +521,7 @@
               </div>
 
               <div class="field">
-                <label for="set-engine">Движок подключения к Avito</label>
+                <label for="set-engine">Движок подключения к площадкам</label>
                 <select id="set-engine">
                   <option value="auto">Авто: постоянная Chrome TLS + добор прогретым браузером Chrome/Edge (рекомендуется)</option>
                   <option value="browser">Всегда через реальный браузер Chrome / Edge (максимальный обход защиты)</option>
@@ -592,9 +665,17 @@
             </select>
           </div>
         </div>
+        <div class="field">
+          <label>Площадки фильтра</label>
+          <div class="source-bar compact">
+            <label class="src-pill src-avito"><input type="checkbox" id="f-src-avito" checked /><span>🟢 Avito</span></label>
+            <label class="src-pill src-youla"><input type="checkbox" id="f-src-youla" checked /><span>🟣 Юла</span></label>
+            <label class="src-pill src-meshok"><input type="checkbox" id="f-src-meshok" checked /><span>🟠 Мешок</span></label>
+          </div>
+        </div>
         <label class="inline-check">
           <input type="checkbox" id="f-delivery" />
-          <span>📦 Искать только с Avito Доставкой</span>
+          <span>📦 Искать только с доставкой</span>
         </label>
         <div class="modal-actions">
           <button type="button" class="btn" data-close-modal="filter-modal">Отмена</button>

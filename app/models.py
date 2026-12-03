@@ -5,7 +5,7 @@ from pydantic import BaseModel, Field
 
 
 class FilterCreate(BaseModel):
-    name: str
+    name: str = Field(min_length=1)
     brands: str = ""
     include_keywords: str = ""
     exclude_keywords: str = ""
@@ -16,6 +16,7 @@ class FilterCreate(BaseModel):
     region: str = "all"
     condition: str = "any"  # any | excellent_plus | new
     only_delivery: bool = False
+    sources: str = "avito,youla,meshok"
     enabled: bool = True
 
 
@@ -31,6 +32,7 @@ class FilterUpdate(BaseModel):
     region: Optional[str] = None
     condition: Optional[str] = None
     only_delivery: Optional[bool] = None
+    sources: Optional[str] = None
     enabled: Optional[bool] = None
 
 
@@ -49,7 +51,7 @@ class ListingUpdate(BaseModel):
 
 
 class ImportRequest(BaseModel):
-    text: str = Field(default="", description="Ссылки Avito, JSON или CSV")
+    text: str = Field(default="", description="Ссылки Avito / Юлы / Мешка, JSON или CSV")
     urls: list[str] = Field(default_factory=list, description="Явный список ссылок")
 
 
@@ -66,6 +68,8 @@ class ScanManual(BaseModel):
     sort_avito: str = "date"  # date | price_asc | default
     only_delivery: bool = False
     expand_cyrillic: Optional[bool] = None
+    sources: list[str] = Field(default_factory=list, description="avito / youla / meshok; пусто = из настроек")
+    mode: str = "normal"  # normal | fat («🔥 Весь жир»)
 
 
 class BlacklistSellerRequest(BaseModel):

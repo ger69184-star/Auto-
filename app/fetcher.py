@@ -1,5 +1,5 @@
 """
-HTTP-клиент для Avito с постоянной TLS-сессией Chrome (curl_cffi),
+HTTP-клиенты: Avito (постоянная TLS-сессия Chrome через curl_cffi) и Юла / Мешок (отдельные сессии),
 сохранением полных атрибутов кук (domain/path без дублирования),
 автоматическим самолечением при протухании антибот-токенов и ротацией прокси.
 """
@@ -418,8 +418,23 @@ class AvitoHttpSession:
         pass
 
 
+def _origin_referer(url: str) -> str:
+    """Referer для картинок: CDN Юлы (cdn*.youla.io) ждёт youla.ru, Мешок — meshok.net, Avito — avito.ru."""
+    try:
+        host = urlparse(url).netloc.lower()
+    except Exception:
+        host = ""
+    if "youla" in host:
+        return "https://youla.ru/"
+    if "meshok" in host:
+        return "https://meshok.net/"
+    if "avito" in host:
+        return AVITO_BASE + "/"
+    return f"https://{host}/" if host else AVITO_BASE + "/"
+
+
 def fetch_binary(url: str, timeout: int = 12) -> SimpleResponse | None:
-    """Быстро скачивает изображение (например, с img.avito.st) для расчёта pHash."""
+    """Быстро скачивает изображение (img.avito.st / cdn*.youla.io / meshok.net/i/...) для расчёта pHash."""
     cfg = settings.load_settings()
     pool = ProxyPool(cfg.get("proxies") or [])
     proxy = pool.next()
@@ -428,7 +443,7 @@ def fetch_binary(url: str, timeout: int = 12) -> SimpleResponse | None:
         "User-Agent": USER_AGENT,
         "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
         "Accept-Language": "ru-RU,ru;q=0.9",
-        "Referer": AVITO_BASE + "/",
+        "Referer": _origin_referer(url),
     }
     try:
         if HAS_CURL_CFFI:
@@ -444,3 +459,131 @@ def fetch_binary(url: str, timeout: int = 12) -> SimpleResponse | None:
         )
     except Exception:
         return None
+
+
+# ---------------------------------------------------------------------------
+# Универсальный HTTP-клиент для Юлы и Мешка (отдельные TLS-сессии на каждый сайт)
+# ---------------------------------------------------------------------------
+_MARKET_SESSIONS: dict[str, object] = {}
+_MARKET_LOCK = threading.Lock()
+
+_SITE_COOKIES = {
+    # Мешок по умолчанию может отдать английскую версию и цены в $ — просим русский язык и рубли
+    "meshok": {"lang": "ru", "cur": "RUB"},
+    "youla": {},
+}
+
+_HARD_BLOCK_MARKERS = (
+    "доступ ограничен",
+    "доступ запрещен",
+    "access denied",
+    "подтвердите, что вы не робот",
+    "проверка браузера",
+    "checking your browser",
+    "ddos-guard",
+    "qrator",
+    "please enable javascript and cookies",
+    "attention required",
+    "too many requests",
+    "слишком много запросов",
+)
+
+
+def looks_hard_blocked(html: str, ok_markers: tuple[str, ...] = ()) -> bool:
+    """
+    Антибот-заглушка Юлы/Мешка. В отличие от is_blocked_html (Avito), НЕ реагирует на слово «captcha»
+    в обычных скриптах страниц (формы входа Мешка/Юлы содержат recaptcha).
+    """
+    if not html:
+        return False
+    low = html[:30000].lower()
+    if ok_markers and any(m in low for m in ok_markers):
+        return False
+    return any(m in low for m in _HARD_BLOCK_MARKERS)
+
+
+def reset_market_sessions() -> None:
+    with _MARKET_LOCK:
+        for sess in _MARKET_SESSIONS.values():
+            try:
+                sess.close()  # type: ignore[attr-defined]
+            except Exception:
+                pass
+        _MARKET_SESSIONS.clear()
+
+
+def _market_session(site: str):
+    with _MARKET_LOCK:
+        sess = _MARKET_SESSIONS.get(site)
+        if sess is None:
+            sess = _create_raw_session([])
+            base_dom = {"meshok": "meshok.net", "youla": "youla.ru"}.get(site, "")
+            for k, v in (_SITE_COOKIES.get(site) or {}).items():
+                try:
+                    sess.cookies.set(k, v, domain=base_dom, path="/")
+                except Exception:
+                    pass
+            _MARKET_SESSIONS[site] = sess
+        return sess
+
+
+def market_get(
+    site: str,
+    url: str,
+    referer: str | None = None,
+    timeout: int = 18,
+    ok_markers: tuple[str, ...] = (),
+    extra_headers: dict | None = None,
+) -> SimpleResponse:
+    """
+    GET для Юлы/Мешка через Chrome-TLS (curl_cffi) с ротацией прокси.
+    Бросает BlockedError при 403/429/503 или антибот-заглушке.
+    """
+    cfg = settings.load_settings()
+    pool = ProxyPool(cfg.get("proxies") or [])
+    retries = max(1, len(pool.available())) if pool else 1
+    last_err: Exception | None = None
+    for _ in range(retries):
+        sess = _market_session(site)
+        proxy = pool.next()
+        proxies = {"http": proxy, "https": proxy} if proxy else None
+        headers = chrome_headers(referer=referer, user_agent=USER_AGENT)
+        if referer:
+            try:
+                same = urlparse(referer).netloc == urlparse(url).netloc
+            except Exception:
+                same = False
+            headers["Sec-Fetch-Site"] = "same-origin" if same else "cross-site"
+        if extra_headers:
+            headers.update(extra_headers)
+        cookie_hdr = "; ".join(f"{k}={v}" for k, v in (_SITE_COOKIES.get(site) or {}).items())
+        if cookie_hdr and not HAS_CURL_CFFI:
+            headers["Cookie"] = cookie_hdr
+        try:
+            resp = sess.get(url, headers=headers, proxies=proxies, timeout=timeout, allow_redirects=True)
+        except Exception as e:  # noqa: BLE001
+            last_err = e
+            if proxy:
+                pool.mark_dead(proxy)
+                continue
+            with _MARKET_LOCK:
+                _MARKET_SESSIONS.pop(site, None)
+            raise BlockedError(f"Ошибка соединения с {urlparse(url).netloc}: {e}", status_code=0) from e
+
+        code = int(resp.status_code)
+        text = resp.text or ""
+        if code in (401, 403, 429, 439, 503) or (code == 200 and looks_hard_blocked(text, ok_markers)):
+            if proxy:
+                pool.mark_dead(proxy)
+                continue
+            with _MARKET_LOCK:
+                _MARKET_SESSIONS.pop(site, None)
+            raise BlockedError(f"{site}: антибот-защита (HTTP {code})", status_code=code)
+        return SimpleResponse(
+            status_code=code,
+            text=text,
+            content=resp.content,
+            url=str(resp.url),
+            headers=dict(resp.headers),
+        )
+    raise BlockedError(f"Все прокси недоступны ({last_err})", status_code=0)

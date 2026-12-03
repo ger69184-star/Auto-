@@ -34,7 +34,21 @@ const PRESETS = {
   lux: { query: "Prada, Balenciaga, Loro Piana, Burberry", type: "both", max: "28000" },
 };
 
+const SOURCE_META = {
+  avito: { label: "Avito", emoji: "🟢" },
+  youla: { label: "Юла", emoji: "🟣" },
+  meshok: { label: "Мешок", emoji: "🟠" },
+  manual: { label: "Вручную", emoji: "✍️" },
+};
+const ALL_SOURCES = ["avito", "youla", "meshok"];
+
 let filtersCache = [];
+let activeSource = "";
+let onlyFatFeed = false;
+let onlyAuctionFeed = false;
+let hideFakesFeed = false;
+let fatSource = "";
+let fatSettings = { fat_min_profit: 4000, fat_min_roi: 40 };
 let listingsById = new Map();
 let activeCategory = "";
 let onlyDeliveryFeed = false;
@@ -146,6 +160,8 @@ function switchTab(tab) {
     loadFeed();
     loadFeedBrands();
     refreshCounters();
+  } else if (tab === "fat") {
+    loadFat();
   } else if (tab === "review") {
     loadReview();
   } else if (tab === "deals") {
@@ -196,17 +212,19 @@ async function refreshCounters() {
       (st.by_status?.bought || 0) +
       (st.by_status?.sold || 0);
     document.getElementById("badge-watch").textContent = dealsCount;
+    document.getElementById("badge-fat").textContent = st.fat_count ?? 0;
 
     const side = document.getElementById("side-status");
     if (sc.running) {
       side.textContent = `⏳ ${sc.progress_label || "Сканирование…"}`;
     } else if (sc.last_scan_at) {
       const eng = sc.last_engine && sc.last_engine.includes("browser") ? "Браузер" : "Chrome TLS";
-      side.textContent = `Скан: +${sc.last_found} годных (${eng})`;
+      const fatTxt = sc.last_fat ? ` · 🔥 ${sc.last_fat}` : "";
+      side.textContent = `Скан: +${sc.last_found} годных${fatTxt} (${eng})`;
     } else {
       side.textContent = sc.has_cookies
         ? "🟢 Куки Avito активны · готов"
-        : "Готов к ручному сканированию";
+        : `Готов: ${(sc.sources_enabled || ALL_SOURCES).map((x) => SOURCE_META[x]?.label || x).join(" · ")}`;
     }
   } catch (_) {}
 }
@@ -251,7 +269,7 @@ function cardHtml(l) {
   let profitBadge = "";
   if (l.est_profit != null) {
     if (l.est_profit > 0) {
-      profitBadge = `<span class="profit-badge" title="Ожид. продажа: ${fmtPrice(l.calc_target)} · Вложения: ${fmtPrice(l.prep_cost || 0)} · На руки после комиссии: ${fmtPrice(l.net_payout)}">💰 +${fmtPrice(l.est_profit)} · ${l.est_roi}%</span>`;
+      profitBadge = `<span class="profit-badge" title="Ожид. продажа: ${fmtPrice(l.calc_target)} · Всего вложено (выкуп + уход + пересылка): ${fmtPrice(l.total_invested || l.prep_cost || 0)} · На руки после комиссии: ${fmtPrice(l.net_payout)}">💰 +${fmtPrice(l.est_profit)} · ${l.est_roi}%</span>`;
     } else {
       profitBadge = `<span class="profit-badge neg" title="Выше расчётного рынка (${fmtPrice(l.calc_target)}) — нужен торг!">⚠️ ${fmtPrice(l.est_profit)}</span>`;
     }
@@ -259,12 +277,25 @@ function cardHtml(l) {
 
   const isFast = (l.sell_days_max || 99) <= 7;
   const sellBadge = l.sell_time_label
-    ? `<span class="sell-time-badge ${isFast ? "fast" : ""}" title="Прогноз экспозиции на Avito (${esc(l.liquidity_note || "")})">${esc(l.sell_time_label)}</span>`
+    ? `<span class="sell-time-badge ${isFast ? "fast" : ""}" title="Прогноз экспозиции при перепродаже (${esc(l.liquidity_note || "")})">${esc(l.sell_time_label)}</span>`
     : "";
 
   const nuances = (l.nuances || []).slice(0, 2)
     .map((n) => `<span class="nuance-badge">⚠️ ${esc(n)}</span>`)
     .join("");
+
+  const src = l.source || "avito";
+  const srcMeta = SOURCE_META[src] || { label: l.source_label || src, emoji: "" };
+  const srcBadge = `<span class="src-badge src-${esc(src)}">${srcMeta.emoji} ${esc(l.source_label || srcMeta.label)}</span>`;
+  const auctionBadge = l.deal_type === "auction"
+    ? `<span class="auction-badge" title="${esc(l.auction_note || "Аукцион: маржа посчитана от ожидаемой цены выкупа")}">🔨 Аукцион${l.bids ? ` · ${l.bids} ст.` : ""}${l.expected_buy && l.expected_buy > (l.price || 0) ? ` · выкуп ~${fmtPrice(l.expected_buy)}` : ""}</span>`
+    : "";
+  const fakeBadge = ["high", "medium"].includes(l.fake_level)
+    ? `<span class="fake-badge ${esc(l.fake_level)}" title="${esc((l.fake_flags || []).join(" · "))}">${l.fake_level === "high" ? "🚩 Риск пали" : "⚠️ Проверить"} ${l.fake_risk}%</span>`
+    : "";
+  const valueTags = (l.value_tags || []).slice(0, 1)
+    .map((t) => `<span class="value-badge" title="Поправка цены за линейку / материал (×${l.value_mult || 1})">💎 ${esc(t)}</span>`).join("");
+  const fatRibbon = l.is_fat ? `<span class="fat-ribbon" title="${esc((l.fat_reasons || []).join(" · "))}">🔥 ЖИР ${l.fat_score}</span>` : "";
 
   const status = l.status || "new";
   const locParts = [l.location, l.posted_at].filter(Boolean).join(" · ");
@@ -272,20 +303,26 @@ function cardHtml(l) {
   const reasons = (l.reasons || []).slice(0, 3).map((r) => `<li>${esc(r)}</li>`).join("");
 
   const titleEl = l.url
-    ? `<a class="title-link" href="${esc(l.url)}" target="_blank" rel="noopener">${esc(l.title || "Объявление Avito")} ↗</a>`
+    ? `<a class="title-link" href="${esc(l.url)}" target="_blank" rel="noopener">${esc(l.title || "Объявление")} ↗</a>`
     : `<div class="title-link">${esc(l.title || "(без названия)")}</div>`;
 
   return `
-  <article class="card" data-id="${l.id}">
+  <article class="card ${l.is_fat ? "is-fat" : ""}" data-id="${l.id}">
     <div class="thumb" data-inspect="${l.id}" title="Наведите для листания фото · Кликните для осмотра и расчёта маржи">
       ${img}
       ${catBadge}
+      ${fatRibbon}
       <span class="score-badge" style="color:${scoreColor(l.score)}">${l.score}</span>
       ${deliv}
       ${dotsHtml}
       ${photoCnt}
     </div>
     <div class="body">
+      <div class="meta-row">
+        ${srcBadge}
+        ${auctionBadge}
+        ${fakeBadge}
+      </div>
       ${titleEl}
       <div class="meta-row">
         <span class="price">${fmtPrice(l.price)}</span>
@@ -299,6 +336,7 @@ function cardHtml(l) {
       <div class="meta-row">
         ${brand}
         ${size}
+        ${valueTags}
         ${nuances}
       </div>
       <div class="meta-row">
@@ -475,9 +513,9 @@ function renderInspectModal(l) {
       </div>
       ${thumbsHtml}
       <div class="header-actions" style="margin-top:12px">
-        <button type="button" class="btn sm primary" id="ins-enrich-btn">🔎 Догрузить все фото и описание с Avito</button>
+        <button type="button" class="btn sm primary" id="ins-enrich-btn">🔎 Догрузить все фото и описание с ${esc(l.source_label || "площадки")}</button>
         <button type="button" class="btn sm" id="ins-find-dups">📷 Искать дубли по этому фото</button>
-        ${l.url ? `<a class="btn sm" href="${esc(l.url)}" target="_blank" rel="noopener">Открыть на Avito ↗</a>` : ""}
+        ${l.url ? `<a class="btn sm" href="${esc(l.url)}" target="_blank" rel="noopener">Открыть: ${esc(l.source_label || "площадка")} ↗</a>` : ""}
       </div>
     </div>
 
@@ -489,6 +527,16 @@ function renderInspectModal(l) {
         ${l.size ? `<span class="size-badge">Размер: ${esc(l.size)}</span>` : ""}
         ${l.has_delivery ? `<span class="tag">📦 Доставка</span>` : ""}
       </div>
+
+      <div class="meta-row">
+        <span class="src-badge src-${esc(l.source || "avito")}">${(SOURCE_META[l.source] || {}).emoji || ""} ${esc(l.source_label || "Avito")}</span>
+        ${l.deal_type === "auction" ? `<span class="auction-badge">🔨 Аукцион${l.bids ? ` · ставок: ${l.bids}` : ""}</span>` : ""}
+        ${l.ship_cost ? `<span class="tag">🚚 Пересылка ~${fmtPrice(l.ship_cost)}</span>` : ""}
+        ${(l.value_tags || []).map((t) => `<span class="value-badge">💎 ${esc(t)}</span>`).join("")}
+      </div>
+      ${l.auction_note ? `<div class="muted">🔨 ${esc(l.auction_note)}</div>` : ""}
+      ${l.is_fat ? `<div class="fat-reasons"><b>🔥 Весь жир · ${l.fat_score}/100</b><br>${(l.fat_reasons || []).map(esc).join(" · ")}</div>` : ""}
+      ${["high", "medium"].includes(l.fake_level) ? `<div class="fat-reasons" style="border-color:rgba(239,68,68,.4);background:rgba(239,68,68,.06)"><b>${l.fake_level === "high" ? "🚩" : "⚠️"} Риск подделки ${l.fake_risk}%</b><br>${(l.fake_flags || []).map(esc).join(" · ") || "Проверьте бирки, швы и фото"}</div>` : ""}
 
       ${l.location ? `<div class="muted">📍 ${esc(l.location)} ${l.posted_at ? "· " + esc(l.posted_at) : ""}</div>` : ""}
 
@@ -533,7 +581,7 @@ function renderInspectModal(l) {
       <div class="field">
         <label>Описание и параметры объявления</label>
         <div style="max-height:130px;overflow-y:auto;background:var(--panel-2);border:1px solid var(--line);border-radius:9px;padding:9px 11px;font-size:12.8px;white-space:pre-wrap">${esc(
-          [l.params, l.description].filter(Boolean).join("\n\n") || "Описание короткое — нажмите «Догрузить все фото и описание с Avito»."
+          [l.params, l.description].filter(Boolean).join("\n\n") || "Описание короткое — нажмите «Догрузить все фото и описание»."
         )}</div>
       </div>
 
@@ -639,7 +687,7 @@ function renderInspectModal(l) {
   document.getElementById("ins-enrich-btn").addEventListener("click", async (ev) => {
     const btn = ev.currentTarget;
     btn.disabled = true;
-    btn.textContent = "⏳ Загружаем карточку Avito…";
+    btn.textContent = `⏳ Загружаем карточку ${l.source_label || ""}…`;
     try {
       const enriched = await api("POST", `/api/listings/${l.id}/enrich`);
       listingsById.set(String(l.id), enriched);
@@ -651,7 +699,7 @@ function renderInspectModal(l) {
     } catch (err) {
       toast(err.message, true);
       btn.disabled = false;
-      btn.textContent = "🔎 Догрузить все фото и описание с Avito";
+      btn.textContent = `🔎 Догрузить все фото и описание с ${l.source_label || "площадки"}`;
     }
   });
 
@@ -687,14 +735,15 @@ function renderInspectModal(l) {
 function updateCalcPreview(l, sellPrice, prepCost) {
   const el = document.getElementById("ins-calc-output");
   if (!el) return;
-  const buyPrice = l.price || 0;
+  const buyPrice = l.expected_buy || l.price || 0;
+  const ship = Number(l.ship_cost || 0);
   if (!buyPrice || !sellPrice) {
     el.innerHTML = `<span class="muted">Введите ожидаемую цену перепродажи для точного расчёта чистой прибыли и срока экспозиции.</span>`;
     return;
   }
   const commRub = Math.round(sellPrice * (commissionPct / 100));
   const net = sellPrice - commRub;
-  const totalIn = buyPrice + prepCost;
+  const totalIn = buyPrice + prepCost + ship;
   const profit = net - totalIn;
   const roi = totalIn > 0 ? Math.round((profit / totalIn) * 100) : 0;
   const color = profit > 0 ? "var(--green)" : "var(--red)";
@@ -703,7 +752,7 @@ function updateCalcPreview(l, sellPrice, prepCost) {
 
   el.innerHTML = `
     <div class="muted">
-      Закуп + уход: <b>${fmtPrice(totalIn)}</b> · Комиссия (${commissionPct}%): <b>−${fmtPrice(commRub)}</b> · На руки: <b>${fmtPrice(net)}</b>
+      ${l.deal_type === "auction" && buyPrice !== l.price ? `Ожид. выкуп на аукционе: <b>${fmtPrice(buyPrice)}</b> · ` : ""}Закуп + уход${ship ? " + пересылка" : ""}: <b>${fmtPrice(totalIn)}</b> · Комиссия (${commissionPct}%): <b>−${fmtPrice(commRub)}</b> · На руки: <b>${fmtPrice(net)}</b>
     </div>
     <div class="calc-kpi-row">
       <span>Чистая маржа: <span style="color:${color}">${sign}${fmtPrice(profit)} (${sign}${roi}% ROI)</span></span>
@@ -765,7 +814,7 @@ document.querySelectorAll("[data-preset]").forEach((chip) => {
     document.getElementById("m-query").value = p.query;
     document.getElementById("m-type").value = p.type;
     document.getElementById("m-max").value = p.max;
-    toast("Подборка подставлена — нажмите «Запустить ручной скан Avito»");
+    toast("Подборка подставлена — нажмите «Сканировать площадки» или «🔥 Весь ЖИР»");
   });
 });
 
@@ -775,7 +824,7 @@ function startProgressPolling() {
   const pctEl = document.getElementById("scan-progress-pct");
   const bar = document.getElementById("scan-progress-bar");
   wrap.classList.remove("hidden");
-  lbl.textContent = "Подключение к Avito…";
+  lbl.textContent = "Подключение к площадкам…";
   pctEl.textContent = "10%";
   bar.style.width = "10%";
 
@@ -799,30 +848,57 @@ function stopProgressPolling() {
   document.getElementById("scan-progress-wrap").classList.add("hidden");
 }
 
+function engineLabel(engRaw) {
+  const e = engRaw || "chrome_tls";
+  if (e === "—" || e === "timeout") return e === "timeout" ? "таймаут" : "—";
+  return e.includes("browser") ? `Браузер (${e.replace("chrome_tls+", "").replace("browser:", "")})` : "Chrome TLS";
+}
+
 function renderScanReport(r) {
   const box = document.getElementById("scan-report");
   box.classList.remove("hidden", "blocked");
   if (r.blocked) box.classList.add("blocked");
 
-  const engRaw = r.engine || "chrome_tls";
-  const engLabel = engRaw.includes("browser")
-    ? `Браузер (${engRaw.replace("chrome_tls+", "").replace("browser:", "")})`
-    : "Chrome TLS";
-
+  const crossTxt = r.cross_posts_collapsed ? `<span class="metric-pill">Кросс-постов схлопнуто: <b>${r.cross_posts_collapsed}</b></span>` : "";
   const metrics = `
     <div class="report-metrics">
-      <span class="metric-pill">С Avito: <b>${r.raw_found ?? 0}</b></span>
+      ${r.mode === "fat" ? `<span class="metric-pill" style="border-color:var(--fat);color:var(--fat)">🔥 Режим «Весь жир»</span>` : ""}
+      ${r.filters_run != null ? `<span class="metric-pill">Фильтров: <b>${r.filters_run}</b></span>` : ""}
+      <span class="metric-pill">Найдено: <b>${r.raw_found ?? 0}</b></span>
       <span class="metric-pill">Отсеяно мусора: <b>${r.junk_filtered ?? 0}</b></span>
       <span class="metric-pill">Годных: <b>${r.stored ?? 0}</b> (новых: <b>+${r.newly_added ?? r.stored ?? 0}</b>)</span>
-      <span class="metric-pill">👕 Одежда: <b>${r.clothing_count ?? 0}</b></span>
-      <span class="metric-pill">👟 Обувь: <b>${r.footwear_count ?? 0}</b></span>
-      <span class="muted">Движок: ${esc(engLabel)}</span>
+      <span class="metric-pill">👕 <b>${r.clothing_count ?? 0}</b> · 👟 <b>${r.footwear_count ?? 0}</b></span>
+      <span class="metric-pill" style="color:var(--fat)">🔥 Жир: <b>${r.fat_count ?? 0}</b></span>
+      ${crossTxt}
+      ${r.elapsed_sec ? `<span class="muted">${r.elapsed_sec} с</span>` : ""}
     </div>
   `;
 
+  const bySrc = r.by_source || {};
+  const srcCards = Object.entries(bySrc).map(([k, v]) => `
+    <div class="src-break-card ${v.blocked ? "blocked" : ""}">
+      <div class="src-name"><span class="src-badge src-${esc(k)}">${(SOURCE_META[k] || {}).emoji || ""} ${esc(v.label || (SOURCE_META[k] || {}).label || k)}</span>
+        <span class="muted">${esc(engineLabel(v.engine))}</span></div>
+      <div>Найдено <b>${v.raw_found ?? 0}</b> · мусор <b>${v.junk_filtered ?? 0}</b> · годных <b>${v.stored ?? v.found ?? 0}</b></div>
+      ${v.clones_collapsed ? `<div class="muted">Клонов схлопнуто: ${v.clones_collapsed}</div>` : ""}
+      ${v.blocked ? `<div style="color:var(--yellow)">⚠️ Капча / блок</div>` : ""}
+    </div>`).join("");
+  const breakdown = srcCards ? `<div class="src-breakdown">${srcCards}</div>` : "";
+
+  const topFat = (r.top_fat || []).length
+    ? `<div class="top-fat-list">${r.top_fat.slice(0, 6).map((x) => `
+        <div class="top-fat-item" data-open-id="${x.id}">
+          <span class="src-badge src-${esc(x.source || "avito")}">${(SOURCE_META[x.source] || {}).emoji || ""}</span>
+          <span class="t">${esc(x.title)}</span>
+          <span>${fmtPrice(x.price)}</span>
+          <span class="p">+${fmtPrice(x.est_profit)} · ${x.est_roi}%</span>
+          <span class="fat-ribbon" style="position:static">🔥 ${x.fat_score}</span>
+        </div>`).join("")}</div>`
+    : "";
+
   let warnHtml = "";
   if (r.warnings && r.warnings.length) {
-    warnHtml = `<div class="muted" style="color:var(--yellow)">⚠️ ${esc(r.warnings.join(" "))}</div>`;
+    warnHtml = `<div class="muted" style="color:var(--yellow);margin-top:6px">⚠️ ${esc(r.warnings.join(" "))}</div>`;
   }
   if (r.blocked) {
     warnHtml += `
@@ -835,9 +911,10 @@ function renderScanReport(r) {
     `;
   }
 
-  box.innerHTML = metrics + warnHtml;
+  box.innerHTML = metrics + breakdown + topFat + warnHtml;
   const unlockBtn = document.getElementById("report-unlock-btn");
   if (unlockBtn) unlockBtn.addEventListener("click", triggerBrowserUnlock);
+  box.querySelectorAll("[data-open-id]").forEach((el) => el.addEventListener("click", () => openInspectModal(el.dataset.openId)));
 }
 
 function resetRestrictiveFeedFiltersIfNeeded() {
@@ -859,10 +936,13 @@ function resetRestrictiveFeedFiltersIfNeeded() {
   return changed;
 }
 
-document.getElementById("manual-scan-form").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  const btn = document.getElementById("manual-scan-btn");
-  const payload = {
+function selectedSources() {
+  const picked = [...document.querySelectorAll('#source-pills input[data-src]')].filter((x) => x.checked).map((x) => x.dataset.src);
+  return picked;
+}
+
+function buildScanPayload(mode) {
+  return {
     query: document.getElementById("m-query").value.trim(),
     item_type: document.getElementById("m-type").value,
     region: document.getElementById("m-region").value,
@@ -874,10 +954,30 @@ document.getElementById("manual-scan-form").addEventListener("submit", async (e)
     pages: Number(document.getElementById("m-pages").value) || 1,
     only_delivery: document.getElementById("m-delivery").checked,
     expand_cyrillic: document.getElementById("m-cyrillic").checked,
+    sources: selectedSources(),
+    mode,
   };
+}
 
-  btn.disabled = true;
-  btn.textContent = "⏳ Идёт сканирование…";
+let scanInFlight = false;
+
+async function runScan(mode) {
+  if (scanInFlight) {
+    toast("Скан уже идёт — дождитесь завершения");
+    return;
+  }
+  const payload = buildScanPayload(mode);
+  if (!payload.sources.length) {
+    toast("Отметьте хотя бы одну площадку: Avito, Юла или Мешок", true);
+    return;
+  }
+  const btns = ["manual-scan-btn", "fat-scan-btn", "fat-scan-btn-2"].map((id) => document.getElementById(id));
+  const oldTexts = btns.map((b) => b.textContent);
+  scanInFlight = true;
+  btns.forEach((b) => { b.disabled = true; });
+  const active = mode === "fat" ? btns[1] : btns[0];
+  active.textContent = mode === "fat" ? "⏳ Ищем жир…" : "⏳ Идёт сканирование…";
+  if (mode === "fat") btns[2].textContent = "⏳ Ищем жир на всех площадках…";
   startProgressPolling();
 
   try {
@@ -887,16 +987,34 @@ document.getElementById("manual-scan-form").addEventListener("submit", async (e)
     } else {
       renderScanReport(r);
       if (r.stored > 0) resetRestrictiveFeedFiltersIfNeeded();
-      toast(`Готово: годных ${r.stored} (👕 ${r.clothing_count}, 👟 ${r.footwear_count})`);
+      if (mode === "fat") {
+        toast(`🔥 Найдено жирных сделок: ${r.fat_count} из ${r.stored} годных`);
+        if (document.getElementById("tab-fat").classList.contains("active")) await loadFat();
+      } else {
+        toast(`Готово: годных ${r.stored} (👕 ${r.clothing_count}, 👟 ${r.footwear_count}, 🔥 ${r.fat_count ?? 0})`);
+      }
       await Promise.all([loadFeed(), loadFeedBrands(), refreshCounters()]);
     }
   } catch (err) {
     toast(err.message, true);
   } finally {
     stopProgressPolling();
-    btn.disabled = false;
-    btn.textContent = "🔍 Запустить ручной скан Avito";
+    scanInFlight = false;
+    btns.forEach((b, i) => { b.disabled = false; b.textContent = oldTexts[i]; });
   }
+}
+
+document.getElementById("manual-scan-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  runScan("normal");
+});
+document.getElementById("fat-scan-btn").addEventListener("click", () => runScan("fat"));
+document.getElementById("fat-scan-btn-2").addEventListener("click", () => runScan("fat"));
+
+document.querySelectorAll('#source-pills input[data-src]').forEach((cb) => {
+  cb.addEventListener("change", () => {
+    localStorage.setItem("auto_avito_sources", JSON.stringify(selectedSources()));
+  });
 });
 
 document.getElementById("reset-session-btn").addEventListener("click", async () => {
@@ -937,6 +1055,7 @@ document.getElementById("save-as-filter-btn").addEventListener("click", async ()
     region: document.getElementById("m-region").value || "all",
     only_delivery: document.getElementById("m-delivery").checked,
     condition: "any",
+    sources: (selectedSources().length ? selectedSources() : ALL_SOURCES).join(","),
     enabled: true,
   };
   try {
@@ -958,7 +1077,7 @@ async function runAllSavedFilters(triggerBtn) {
       toast(r.message || "Сканирование уже идёт");
     } else {
       renderScanReport(r);
-      toast(`Фильтров проверено: ${r.filters_run}, годных: ${r.stored}`);
+      toast(`Фильтров проверено: ${r.filters_run}, годных: ${r.stored}, 🔥 ${r.fat_count ?? 0}`);
       await Promise.all([loadFeed(), loadFeedBrands(), refreshCounters()]);
       if (document.getElementById("tab-filters").classList.contains("active")) loadFilters();
     }
@@ -1002,6 +1121,33 @@ document.querySelectorAll("#cat-tabs .seg-btn").forEach((btn) => {
   });
 });
 
+document.querySelectorAll("#src-tabs .seg-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll("#src-tabs .seg-btn").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    activeSource = btn.dataset.src || "";
+    loadFeed();
+  });
+});
+
+document.getElementById("toggle-fat-feed").addEventListener("click", (e) => {
+  onlyFatFeed = !onlyFatFeed;
+  e.currentTarget.classList.toggle("active", onlyFatFeed);
+  loadFeed();
+});
+
+document.getElementById("toggle-auction-feed").addEventListener("click", (e) => {
+  onlyAuctionFeed = !onlyAuctionFeed;
+  e.currentTarget.classList.toggle("active", onlyAuctionFeed);
+  loadFeed();
+});
+
+document.getElementById("toggle-nofake-feed").addEventListener("click", (e) => {
+  hideFakesFeed = !hideFakesFeed;
+  e.currentTarget.classList.toggle("active", hideFakesFeed);
+  loadFeed();
+});
+
 document.getElementById("toggle-delivery-feed").addEventListener("click", (e) => {
   onlyDeliveryFeed = !onlyDeliveryFeed;
   e.currentTarget.classList.toggle("active", onlyDeliveryFeed);
@@ -1028,10 +1174,14 @@ function renderFeedSummary(items) {
     : 0;
   const fastCnt = items.filter((x) => (x.sell_days_max || 99) <= 7).length;
   const excCnt = items.filter((x) => ["new_tag", "like_new", "excellent"].includes(x.condition_grade)).length;
+  const fatCnt = items.filter((x) => x.is_fat).length;
+  const srcCnt = ALL_SOURCES.map((k) => [k, items.filter((x) => (x.source || "avito") === k).length]).filter(([, n]) => n > 0);
 
   bar.classList.remove("hidden");
   bar.innerHTML = `
     <span>Показано: <b>${items.length}</b> (👕 ${cCnt} · 👟 ${fCnt})</span>
+    ${srcCnt.length > 1 ? `<span>${srcCnt.map(([k, n]) => `${SOURCE_META[k].emoji} ${SOURCE_META[k].label}: <b>${n}</b>`).join(" · ")}</span>` : ""}
+    <span style="color:var(--fat)">🔥 Жир: <b>${fatCnt}</b></span>
     <span>🟢 Состояние ≥8/10: <b>${excCnt}</b></span>
     <span>💰 Плюсовая маржа: <b>${profItems.length} шт.</b> ${avgProf > 0 ? `(ср. <b>+${fmtPrice(avgProf)}</b>)` : ""}</span>
     <span>⚡ Быстрый флип (≤7 дн.): <b>${fastCnt} шт.</b></span>
@@ -1053,6 +1203,10 @@ async function loadFeed() {
   if (onlyDeliveryFeed) params.set("only_delivery", "true");
   if (onlyDropFeed) params.set("only_price_drop", "true");
   if (q) params.set("q", q);
+  if (activeSource) params.set("source", activeSource);
+  if (onlyFatFeed) params.set("fat_only", "true");
+  if (onlyAuctionFeed) params.set("deal_type", "auction");
+  if (hideFakesFeed) params.set("hide_fakes", "true");
 
   const feed = document.getElementById("feed");
   try {
@@ -1063,7 +1217,7 @@ async function loadFeed() {
       feed.innerHTML = `
         <div class="empty">
           По текущим условиям объявлений нет. Выберите подборку выше или введите бренд (например, <b>Raf Simons</b>, <b>Stone Island</b>) и нажмите
-          <b>«🔍 Запустить ручной скан Avito»</b>.
+          <b>«🔍 Сканировать площадки»</b> или <b>«🔥 Весь ЖИР»</b>.
         </div>`;
       return;
     }
@@ -1098,6 +1252,53 @@ document.getElementById("clear-feed").addEventListener("click", async () => {
   } catch (e) {
     toast(e.message, true);
   }
+});
+
+// ---------- 🔥 Весь жир ----------
+async function loadFat() {
+  const grid = document.getElementById("fat-grid");
+  const summary = document.getElementById("fat-summary");
+  const params = new URLSearchParams({ fat_only: "true", sort: "fat", limit: "200" });
+  if (fatSource) params.set("source", fatSource);
+  document.getElementById("fat-criteria").textContent =
+    `Чистая маржа ≥ ${fmtPrice(fatSettings.fat_min_profit)} и ROI ≥ ${fatSettings.fat_min_roi}% · известный бренд · без серьёзных нюансов · низкий/средний риск пали · продажа ≤ 3 недель (пороги — в Настройках)`;
+  try {
+    const items = await api("GET", `/api/listings?${params.toString()}`);
+    rememberListings(items);
+    if (!items.length) {
+      summary.classList.add("hidden");
+      grid.innerHTML = `
+        <div class="empty fat-scan-hero">
+          <div class="big">🔥</div>
+          Жирных сделок пока нет. Нажмите <b>«🔥 Прочесать все площадки»</b> — сканер пройдёт Avito, Юлу и Мешок
+          по самым ликвидным брендам (или по вашему запросу в поле поиска на вкладке «Скан») и оставит только лоты с крупной маржой.
+        </div>`;
+      return;
+    }
+    const totalProfit = items.reduce((acc, x) => acc + (x.est_profit || 0), 0);
+    const avgRoi = Math.round(items.reduce((acc, x) => acc + (x.est_roi || 0), 0) / items.length);
+    const srcCnt = ALL_SOURCES.map((k) => [k, items.filter((x) => (x.source || "avito") === k).length]).filter(([, n]) => n > 0);
+    summary.classList.remove("hidden");
+    summary.innerHTML = `
+      <span>🔥 Жирных лотов: <b>${items.length}</b></span>
+      <span>💰 Суммарная чистая маржа: <b>+${fmtPrice(totalProfit)}</b></span>
+      <span>📈 Средний ROI: <b>${avgRoi}%</b></span>
+      <span>${srcCnt.map(([k, n]) => `${SOURCE_META[k].emoji} ${SOURCE_META[k].label}: <b>${n}</b>`).join(" · ")}</span>
+    `;
+    grid.innerHTML = items.map(cardHtml).join("");
+    bindCardActions(grid);
+  } catch (e) {
+    grid.innerHTML = `<div class="empty">${esc(e.message)}</div>`;
+  }
+}
+
+document.querySelectorAll("#fat-src-tabs .seg-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll("#fat-src-tabs .seg-btn").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    fatSource = btn.dataset.src || "";
+    loadFat();
+  });
 });
 
 // ---------- Проверка и Сделки ----------
@@ -1170,6 +1371,8 @@ function filterCardHtml(f) {
   if (f.condition && f.condition !== "any") tags.push(`<span class="tag">сост: ${f.condition === "new" ? "Новое/Идеал" : "Отл.+"}</span>`);
   if (f.only_delivery) tags.push(`<span class="tag">📦 Доставка</span>`);
   if (f.region) tags.push(`<span class="tag">регион: ${esc(f.region)}</span>`);
+  const fsrc = String(f.sources || ALL_SOURCES.join(",")).split(",").filter(Boolean);
+  tags.unshift(fsrc.map((k) => `<span class="src-badge src-${esc(k)}">${(SOURCE_META[k] || {}).emoji || ""} ${esc((SOURCE_META[k] || {}).label || k)}</span>`).join(" "));
 
   const lastRun = f.last_run_at
     ? `Последний скан: ${esc(f.last_run_at)} · сохранено ${f.last_run_found}`
@@ -1202,7 +1405,8 @@ function bindFilterActions(box) {
       b.textContent = "⏳ Скан…";
       try {
         const r = await api("POST", `/api/filters/${b.dataset.run}/run`);
-        toast(`«${r.filter}»: годных ${r.stored} (👕 ${r.clothing_count}, 👟 ${r.footwear_count})`);
+        toast(`«${r.filter}»: годных ${r.stored} (👕 ${r.clothing_count}, 👟 ${r.footwear_count}, 🔥 ${r.fat_count ?? 0})`);
+        if (r.warnings && r.warnings.length) setTimeout(() => toast(r.warnings.join(" "), true), 2500);
         loadFilters();
         refreshCounters();
       } catch (e) {
@@ -1252,6 +1456,8 @@ function openFilterModal(id) {
   document.getElementById("f-size").value = f ? f.size : "";
   document.getElementById("f-cond").value = f ? f.condition : "any";
   document.getElementById("f-delivery").checked = !!(f && f.only_delivery);
+  const fsrc = String((f && f.sources) || ALL_SOURCES.join(",")).split(",");
+  ALL_SOURCES.forEach((k) => { document.getElementById(`f-src-${k}`).checked = fsrc.includes(k); });
   filterModal.classList.remove("hidden");
 }
 
@@ -1270,6 +1476,7 @@ document.getElementById("filter-form").addEventListener("submit", async (e) => {
     size: document.getElementById("f-size").value.trim(),
     condition: document.getElementById("f-cond").value,
     only_delivery: document.getElementById("f-delivery").checked,
+    sources: ALL_SOURCES.filter((k) => document.getElementById(`f-src-${k}`).checked).join(",") || ALL_SOURCES.join(","),
   };
   try {
     if (id) await api("PUT", `/api/filters/${id}`, payload);
@@ -1447,17 +1654,17 @@ async function loadScanLogs() {
   try {
     const logs = await api("GET", "/api/scan/logs");
     if (!logs.length) {
-      box.innerHTML = `<div class="muted" style="padding:18px 4px">Журнал пока пуст — запустите первый скан Avito.</div>`;
+      box.innerHTML = `<div class="muted" style="padding:18px 4px">Журнал пока пуст — запустите первый скан.</div>`;
       return;
     }
     const rows = logs.map((lg) => `
       <tr>
         <td class="muted">${esc(lg.created_at)}</td>
-        <td><b>${esc(lg.query_label)}</b></td>
+        <td>${lg.mode === "fat" ? "🔥 " : ""}<b>${esc(lg.query_label)}</b>${lg.sources ? `<div class="muted">${String(lg.sources).split(",").map((k) => (SOURCE_META[k] || {}).label || k).join(" · ")}</div>` : ""}</td>
         <td>${esc(lg.engine)}</td>
         <td>${lg.raw_found}</td>
         <td>${lg.junk_filtered}</td>
-        <td><b>${lg.stored}</b> (👕 ${lg.clothing_count} / 👟 ${lg.footwear_count})</td>
+        <td><b>${lg.stored}</b> (👕 ${lg.clothing_count} / 👟 ${lg.footwear_count})${lg.fat_count ? ` · <span style="color:var(--fat)">🔥 ${lg.fat_count}</span>` : ""}</td>
         <td>${lg.blocked ? `<span style="color:var(--yellow)">Капча/Блок</span>` : `<span style="color:var(--green)">OK</span>`}</td>
       </tr>
     `).join("");
@@ -1468,7 +1675,7 @@ async function loadScanLogs() {
             <th>Время (UTC)</th>
             <th>Запрос / Фильтр</th>
             <th>Движок</th>
-            <th>С Avito</th>
+            <th>Найдено</th>
             <th>Отсеяно</th>
             <th>Годных</th>
             <th>Статус</th>
@@ -1505,6 +1712,25 @@ async function loadSettings() {
     document.getElementById("set-autoscan").checked = !!s.auto_scan;
     document.getElementById("set-proxies").value = (s.proxies || []).join("\n");
     document.getElementById("set-blocked-sellers").value = (s.blocked_sellers || []).join("\n");
+    const enabled = s.sources_enabled || ALL_SOURCES;
+    ALL_SOURCES.forEach((k) => {
+      document.getElementById(`set-src-${k}`).checked = enabled.includes(k);
+      document.getElementById(`set-ship-${k}`).value = s[`ship_cost_${k}`] ?? 0;
+      const pill = document.querySelector(`#source-pills input[data-src="${k}"]`);
+      if (pill) {
+        pill.disabled = !enabled.includes(k);
+        pill.closest(".src-pill").title = enabled.includes(k) ? "" : "Площадка отключена в Настройках";
+        if (!enabled.includes(k)) pill.checked = false;
+      }
+    });
+    document.getElementById("set-fat-profit").value = s.fat_min_profit ?? 4000;
+    document.getElementById("set-fat-roi").value = s.fat_min_roi ?? 40;
+    document.getElementById("set-hide-fake").checked = !!s.hide_high_fake;
+    fatSettings = { fat_min_profit: s.fat_min_profit ?? 4000, fat_min_roi: s.fat_min_roi ?? 40 };
+    if (s.hide_high_fake && !hideFakesFeed) {
+      hideFakesFeed = true;
+      document.getElementById("toggle-nofake-feed").classList.add("active");
+    }
   } catch (e) {
     toast(e.message, true);
   }
@@ -1525,12 +1751,24 @@ document.getElementById("save-settings").addEventListener("click", async () => {
     auto_scan: document.getElementById("set-autoscan").checked,
     proxies: document.getElementById("set-proxies").value.split("\n").map((x) => x.trim()).filter(Boolean),
     blocked_sellers: document.getElementById("set-blocked-sellers").value.split("\n").map((x) => x.trim()).filter(Boolean),
+    sources_enabled: ALL_SOURCES.filter((k) => document.getElementById(`set-src-${k}`).checked),
+    ship_cost_avito: Number(document.getElementById("set-ship-avito").value) || 0,
+    ship_cost_youla: Number(document.getElementById("set-ship-youla").value) || 0,
+    ship_cost_meshok: Number(document.getElementById("set-ship-meshok").value) || 0,
+    fat_min_profit: Number(document.getElementById("set-fat-profit").value) || 4000,
+    fat_min_roi: Number(document.getElementById("set-fat-roi").value) || 40,
+    hide_high_fake: document.getElementById("set-hide-fake").checked,
   };
+  if (!payload.sources_enabled.length) {
+    toast("Оставьте включённой хотя бы одну площадку", true);
+    return;
+  }
   try {
     const saved = await api("POST", "/api/settings", payload);
     commissionPct = Number(saved.commission_pct ?? 7.0);
     document.getElementById("m-cyrillic").checked = !!saved.expand_cyrillic_brands;
-    toast("Настройки сохранены");
+    toast("Настройки сохранены — оценки «жира» и маржи пересчитаны");
+    await loadSettings();
     loadFeed();
     refreshCounters();
   } catch (e) {
@@ -1569,6 +1807,9 @@ async function loadStats() {
       .map((b) => `<div class="srow"><span>${esc(b.brand)}</span><b>${b.count}</b></div>`)
       .join("");
 
+    const srcRows = Object.entries(s.by_source || {})
+      .map(([k, v]) => `<div class="srow"><span><span class="src-badge src-${esc(k)}">${(SOURCE_META[k] || {}).emoji || ""} ${esc((SOURCE_META[k] || {}).label || k)}</span></span><b>${v}${(s.fat_by_source || {})[k] ? ` <span style="color:var(--fat)">· 🔥 ${s.fat_by_source[k]}</span>` : ""}</b></div>`)
+      .join("");
     const profitColor = (s.realized_profit || 0) >= 0 ? "var(--green)" : "var(--red)";
     const potColor = (s.potential_bought_profit || 0) >= 0 ? "var(--teal)" : "var(--red)";
 
@@ -1576,10 +1817,15 @@ async function loadStats() {
       <div class="stat-card"><div class="num">${s.total}</div><div class="lbl">Всего лотов в базе</div></div>
       <div class="stat-card"><div class="num" style="color:#60a5fa">👕 ${s.clothing ?? 0}</div><div class="lbl">Одежда</div></div>
       <div class="stat-card"><div class="num" style="color:var(--teal)">👟 ${s.footwear ?? 0}</div><div class="lbl">Обувь</div></div>
+      <div class="stat-card"><div class="num" style="color:var(--fat)">🔥 ${s.fat_count ?? 0}</div><div class="lbl">Жирных сделок (≈ +${fmtPrice(s.fat_profit_sum ?? 0)})</div></div>
       <div class="stat-card"><div class="num">${s.price_drops ?? 0}</div><div class="lbl">Лотов со скидкой 📉</div></div>
       <div class="stat-card"><div class="num">${fmtPrice(s.bought_sum)}</div><div class="lbl">Вложено в закуп</div></div>
       <div class="stat-card"><div class="num" style="color:${potColor}">${fmtPrice(s.potential_bought_profit ?? 0)}</div><div class="lbl">Ожид. прибыль со склада («Куплено»)</div></div>
       <div class="stat-card"><div class="num" style="color:${profitColor}">${fmtPrice(s.realized_profit)}</div><div class="lbl">Чистая прибыль («Продано»)</div></div>
+      <div class="stat-card" style="grid-column:span 2">
+        <div class="lbl">Лоты по площадкам</div>
+        <div class="stat-bar">${srcRows || `<span class="muted">Нет данных</span>`}</div>
+      </div>
       <div class="stat-card" style="grid-column:span 2">
         <div class="lbl">Статусы объявлений</div>
         <div class="stat-bar">${statusRows || `<span class="muted">Нет данных</span>`}</div>
@@ -1595,6 +1841,14 @@ async function loadStats() {
 }
 
 // ---------- Инициализация ----------
+(function restoreSourcePills() {
+  try {
+    const saved = JSON.parse(localStorage.getItem("auto_avito_sources") || "null");
+    if (Array.isArray(saved) && saved.length) {
+      document.querySelectorAll('#source-pills input[data-src]').forEach((cb) => { cb.checked = saved.includes(cb.dataset.src); });
+    }
+  } catch (_) {}
+})();
 initBrandsAutocomplete();
 loadSettings();
 loadFeed();

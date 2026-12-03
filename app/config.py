@@ -1,5 +1,6 @@
 """
-Конфигурация приложения Auto-Avito и справочники брендов, рыночных цен и ликвидности.
+Конфигурация приложения Auto-Avito v3.0 (Avito + Юла + Мешок) и справочники брендов,
+рыночных цен, линеек/материалов, риска подделок и ликвидности.
 """
 import os
 from pathlib import Path
@@ -24,6 +25,49 @@ USER_AGENT = os.getenv(
 )
 
 AVITO_CATEGORY_ALL = "odezhda_obuv_aksessuary"
+
+YOULA_BASE = os.getenv("YOULA_BASE", "https://youla.ru")
+MESHOK_BASE = os.getenv("MESHOK_BASE", "https://meshok.net")
+
+# Площадки-источники. ship_cost — типичная стоимость пересылки купленной вещи вам (₽),
+# arb_bonus — бонус к скорингу за «арбитраж» (на Юле/Мешке меньше перекупов, вещь перепродаётся на Avito).
+SOURCES = {
+    "avito": {"label": "Avito", "emoji": "🟢", "ship_cost": 0, "arb_bonus": 0},
+    "youla": {"label": "Юла", "emoji": "🟣", "ship_cost": 300, "arb_bonus": 4},
+    "meshok": {"label": "Мешок", "emoji": "🟠", "ship_cost": 400, "arb_bonus": 6},
+}
+ALL_SOURCES = tuple(SOURCES.keys())
+
+
+def normalize_sources(raw) -> list[str]:
+    """'avito,youla' / ['meshok'] / 'all' / '' -> упорядоченный список известных площадок."""
+    if raw is None:
+        return list(ALL_SOURCES)
+    if isinstance(raw, str):
+        parts = [p.strip().lower() for p in raw.replace(";", ",").split(",")]
+    else:
+        parts = [str(p).strip().lower() for p in raw]
+    parts = [p for p in parts if p]
+    if not parts or "all" in parts:
+        return list(ALL_SOURCES)
+    aliases = {"юла": "youla", "мешок": "meshok", "авито": "avito", "meshok.net": "meshok", "youla.ru": "youla"}
+    out: list[str] = []
+    for p in parts:
+        p = aliases.get(p, p)
+        if p in SOURCES and p not in out:
+            out.append(p)
+    return out or list(ALL_SOURCES)
+
+
+def source_from_url(url: str) -> str:
+    low = (url or "").lower()
+    if "avito.ru" in low:
+        return "avito"
+    if "youla.ru" in low or "youla.io" in low:
+        return "youla"
+    if "meshok.net" in low or "meshok.ru" in low:
+        return "meshok"
+    return "manual"
 
 # Человекочитаемые названия регионов -> slug Avito
 REGION_ALIASES = {
@@ -798,3 +842,101 @@ DEFAULT_FOOTWEAR_QUERIES = [
 
 def known_brands() -> list[str]:
     return sorted(set(BRAND_ALIASES.values()))
+
+
+# ---------------------------------------------------------------------------
+# v3.0: точная оценка — линейки (дешёвые диффузные vs грайлы) и материалы
+# ---------------------------------------------------------------------------
+# (regex, бренды-владельцы или None для любых, множитель цены, метка)
+# Порядок важен: применяется ПЕРВОЕ совпавшее правило в рамках одной группы бренда.
+LINE_RULES = (
+    # Armani: Exchange / EA7 сильно дешевле, Giorgio Armani — дороже
+    (r"armani\s+exchange|(?<![a-z0-9])a\s*\|\s*x(?![a-z0-9])|(?<![a-z0-9])ea7(?![a-z0-9])|армани\s+эксчейндж", {"Armani"}, 0.5, "диффузная линия A|X / EA7"),
+    (r"emporio\s+armani|эмпорио", {"Armani"}, 0.85, "Emporio Armani"),
+    (r"giorgio\s+armani|armani\s+collezioni|black\s+label", {"Armani"}, 1.7, "Giorgio Armani mainline"),
+    # Ralph Lauren
+    (r"purple\s+label", {"Ralph Lauren"}, 3.0, "Purple Label"),
+    (r"polo\s+bear|bear\s+sweater|медвед", {"Ralph Lauren"}, 1.7, "Polo Bear"),
+    (r"polo\s+sport|rlx|polo\s+country|snow\s+beach|stadium|p-wing|hi\s*tech", {"Ralph Lauren"}, 1.35, "винтаж Polo Sport / RLX"),
+    (r"lauren\s+ralph\s+lauren|(?<![a-z])chaps(?![a-z])|denim\s*&\s*supply", {"Ralph Lauren"}, 0.5, "диффузная линия Lauren / Chaps"),
+    # Comme des Garcons
+    (r"(?:cdg|comme\s+des\s+gar[cç]ons)\s+play|(?<![a-z])play\s+comme|сердечк", {"Comme des Garcons"}, 0.55, "CDG Play (масс-линия)"),
+    (r"homme\s+plus|homme\s+deux|(?<![a-z])cdg\s+homme(?![a-z])", {"Comme des Garcons"}, 1.6, "CDG Homme Plus / Homme"),
+    (r"(?:cdg|comme\s+des\s+gar[cç]ons)\s+shirt", {"Comme des Garcons"}, 0.95, "CDG Shirt"),
+    # Stone Island / CP Company
+    (r"shadow\s+project|шэдоу|шадоу", {"Stone Island"}, 1.9, "Shadow Project (грайл)"),
+    (r"ghost\s+piece|(?<![a-z])ghost(?![a-z])|гоуст|гост\s+пис", {"Stone Island"}, 1.45, "Ghost Piece"),
+    (r"ice\s+jacket|thermo[\s-]*sensitive|reflective|рефлектив|liquid\s+reflective|nylon\s+metal|нейлон\s+метал|(?<![a-z])marina(?![a-z])|membrana\s+3l|raso\s+gommato|hand\s+painted|tela\s+stella", {"Stone Island"}, 1.35, "технологичная ткань / Marina"),
+    (r"junior|kids|детск", {"Stone Island", "CP Company"}, 0.45, "детская линия"),
+    (r"mille\s+miglia|goggle|гоггл|очками\s+на\s+капюшоне|с\s+линзами", {"CP Company"}, 1.3, "Goggle / Mille Miglia"),
+    # Arc'teryx
+    (r"veilance|вейланс", {"Arc'teryx"}, 1.8, "Veilance"),
+    (r"alpha\s*sv|beta\s*sv|alpha\s*ar|macai|therme|(?<![a-z])sv(?![a-z])|(?<![a-z])leaf(?![a-z])", {"Arc'teryx"}, 1.5, "Alpha/Beta SV · LEAF (топ-линейка)"),
+    (r"beta\s*ar|beta\s*lt|beta\s*jacket|gamma\s*mx|zeta", {"Arc'teryx"}, 1.15, "Beta / Gamma"),
+    (r"atom|squamish|incendo|(?<![a-z])bird\s+(?:word|head)\s+(?:tee|t-shirt)", {"Arc'teryx"}, 0.8, "базовая линейка"),
+    # New Balance
+    (r"(?<![0-9])99[0-3](?:v\d)?(?![0-9])|made\s+in\s+(?:usa|uk|england)|сделано\s+в\s+(?:сша|англии)|(?<![0-9])1500(?![0-9])|(?<![0-9])920(?![0-9])|(?<![0-9])670(?![0-9])", {"New Balance"}, 1.45, "Made in USA/UK (990-993/1500)"),
+    (r"(?<![0-9])(?:1906|2002r?|9060|1000|860v2|610)(?![0-9])", {"New Balance"}, 1.15, "хайповая модель (1906/2002R/9060)"),
+    (r"(?<![0-9])(?:574|327|373|500|515|237)(?![0-9])", {"New Balance"}, 0.72, "масс-модель (574/327/373)"),
+    # Levi's
+    (r"(?<![a-z])lvc(?![a-z])|levi'?s\s+vintage\s+clothing|big\s*e(?![a-z])|selvedge|selvage|селвидж|сельвидж|made\s+in\s+usa|сделано\s+в\s+сша", {"Levi's"}, 2.0, "LVC / Selvedge / Made in USA"),
+    (r"silver\s*tab|(?<![0-9])501(?![0-9])|type\s*(?:i|ii|iii|1|2|3)\s+trucker", {"Levi's"}, 1.15, "501 / SilverTab / Trucker"),
+    # Carhartt
+    (r"detroit|детройт", {"Carhartt", "Carhartt WIP"}, 1.55, "Detroit Jacket"),
+    (r"active\s+jacket|chore\s+coat|michigan|double\s+knee|двойн\w*\s+колен|santa\s+fe|og\s+active", {"Carhartt", "Carhartt WIP"}, 1.25, "Chore / Active / Double Knee"),
+    # Raf Simons — архив
+    (r"(?:ss|aw|fw)\s*0[0-9](?![0-9])|(?:ss|aw|fw)\s*9[5-9](?![0-9])|(?<![0-9])200[0-5](?![0-9])|riot|virginia\s+creeper|consumed|peter\s+saville|closer|power\s+corruption|history\s+of\s+my\s+world|kollaps|nebraska|poltergeist", {"Raf Simons"}, 2.3, "архив Raf Simons (грайл)"),
+    (r"fred\s+perry|фред\s+перри|eastpak", {"Raf Simons"}, 0.42, "коллаборация Fred Perry / Eastpak"),
+    (r"ozweego|response\s+trail|detroit\s+runner|cylon|antei|orion|rs\s+runner", {"Raf Simons"}, 0.75, "кроссовки Raf x Adidas"),
+    (r"sterling\s+ruby|(?<![a-z])runway(?![a-z])|подиум", {"Raf Simons"}, 1.5, "Runway / Sterling Ruby"),
+    # Rick Owens
+    (r"lilies|лилис", {"Rick Owens"}, 0.55, "Lilies (женская диффузия)"),
+    (r"mainline|мейнлайн|stooges|bauhaus|(?<![a-z])kiss\s+boot", {"Rick Owens"}, 1.3, "Rick Owens mainline"),
+    # Maison Margiela
+    (r"(?<![a-z])tabi|таби|artisanal|(?<![a-z0-9])line\s*0(?![0-9])|replica\s+gat|(?<![a-z])gat(?![a-z])", {"Maison Margiela"}, 1.25, "Tabi / Artisanal / GAT"),
+    # Nike / Jordan / Adidas — коллаборации
+    (r"travis|трэвис|трэвиса|off[\s-]*white|sacai|fragment|union\s+la|a\s+ma\s+mani[eè]re|stussy|stüssy|supreme|comme\s+des|cactus\s+jack", {"Nike", "Jordan", "Nike ACG"}, 1.7, "коллаборация"),
+    (r"acg|gore[\s-]*tex|mountain\s+fly|tech\s*fleece|техфлис", {"Nike"}, 1.15, "ACG / Gore-Tex / Tech Fleece"),
+    (r"(?<![a-z])sb\s+dunk|dunk\s+low\s+sb|(?<![a-z])sb(?![a-z])", {"Nike"}, 1.25, "Nike SB"),
+    # The North Face / Moncler / Canada Goose
+    (r"summit\s+series|steep\s+tech|himalayan|гималайск|nuptse\s+1996|1996\s+retro|purple\s+label|black\s+series|urban\s+exploration", {"The North Face"}, 1.35, "Summit / Steep Tech / Himalayan / 1996"),
+    (r"grenoble|genius|гренобль|maya\s+70", {"Moncler"}, 1.2, "Grenoble / Genius"),
+    (r"(?<![a-z])kids|youth|детск", {"Moncler", "Canada Goose", "The North Face"}, 0.45, "детская линия"),
+)
+
+# Материалы, повышающие (или понижающие) рыночную цену вещи
+MATERIAL_RULES = (
+    (r"кашемир|cashmere|кашемиров", 1.30, "кашемир"),
+    (r"викунья|vicuna|vicuña", 1.80, "викунья"),
+    (r"(?<![а-я])шелк|(?<![а-я])шёлк|(?<![a-z])silk(?![a-z])", 1.15, "шёлк"),
+    (r"овчин|дублен|дублён|shearling|mouton|мутон", 1.35, "овчина / дублёнка"),
+    (r"натуральн\w*\s+кож|(?<![а-я])кожан(?!ая\s+нашивк)|(?<![a-z])leather(?![a-z])|(?<![а-я])замш|suede", 1.25, "натуральная кожа / замша"),
+    (r"гусин\w*\s+пух|натуральн\w*\s+пух|goose\s+down|(?<![a-z])down\s+[89]0|пух\s*[89]0\s*/|утин\w*\s+пух|duck\s+down", 1.10, "натуральный пух"),
+    (r"gore[\s-]*tex|goretex|гортекс|гор-текс|event\s+membrane|pertex\s+shield|ventile|вентайл", 1.22, "мембрана Gore-Tex / Ventile"),
+    (r"мерино|merino|альпак|alpaca|мохер|mohair|ангора|angora|(?<![а-я])шерст|(?<![a-z])wool(?![a-z])", 1.12, "шерсть / мерино"),
+    (r"(?<![а-я])лен(?:ая|ой|ые|ую)?\s|(?<![a-z])linen(?![a-z])|(?<![а-я])льнян", 1.05, "лён"),
+    (r"искусственн\w*\s+(?:кож|мех|замш)|эко[\s-]*кож|экокож|faux\s+(?:leather|fur)|кожзам|pu\s+leather", 0.75, "искусственная кожа / мех"),
+)
+
+# Бренды, которые массово подделывают — для них подозрительно низкая цена = красный флаг
+HIGH_FAKE_RISK_BRANDS = {
+    "Stone Island", "CP Company", "Moncler", "Canada Goose", "Balenciaga", "Off-White", "Gucci",
+    "Louis Vuitton", "Dior", "Prada", "Chrome Hearts", "Yeezy", "Jordan", "Fear of God Essentials",
+    "Palm Angels", "Amiri", "Supreme", "BAPE", "Burberry", "Arc'teryx", "Golden Goose", "Rick Owens",
+    "Maison Margiela", "Vetements", "Represent", "Trapstar", "Corteiz", "Sp5der", "Gallery Dept.",
+    "Denim Tears", "Kenzo", "Givenchy", "Versace", "Philipp Plein", "Dsquared2", "The North Face",
+    "Saint Laurent", "Bottega Veneta", "Loro Piana", "Brunello Cucinelli", "Hermes", "Celine",
+}
+
+# Запросы режима «🔥 Весь жир»: самые ликвидные и маржинальные бренды/модели на всех площадках
+FAT_DEFAULT_QUERIES = [
+    "Stone Island",
+    "Arc'teryx",
+    "CP Company",
+    "Carhartt Detroit",
+    "Ralph Lauren",
+    "New Balance 991",
+    "Salomon XT-6",
+    "Rick Owens",
+]
+

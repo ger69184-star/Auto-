@@ -1,5 +1,5 @@
 """
-Ручной импорт объявлений Avito по прямым ссылкам, JSON или CSV.
+Ручной импорт объявлений Avito / Юлы / Мешка по прямым ссылкам, JSON или CSV.
 """
 import csv
 import io
@@ -7,7 +7,11 @@ import json
 from typing import Optional
 
 from app import db
-from app.avito import fetch_avito_item, is_avito_url
+from app.avito import fetch_avito_item
+from app.common import price_from_text
+from app.config import source_from_url
+from app.meshok import fetch_meshok_item
+from app.youla import fetch_youla_item
 from app.matcher import (
     best_filter_for_listing,
     classify_item_type,
@@ -18,8 +22,22 @@ from app.matcher import (
 )
 
 
+FETCHERS = {
+    "avito": (fetch_avito_item, "Avito"),
+    "youla": (fetch_youla_item, "Юлы"),
+    "meshok": (fetch_meshok_item, "Мешка"),
+}
+
+
 def _source_from_url(url: str) -> str:
-    return "avito" if is_avito_url(url) else "manual"
+    return source_from_url(url)
+
+
+def fetch_item_any(url: str):
+    """Загружает карточку с любой поддерживаемой площадки по домену ссылки."""
+    src = source_from_url(url)
+    fn = FETCHERS.get(src)
+    return fn[0](url) if fn else None
 
 
 def _finalize(raw: dict, filters: list[dict]) -> dict:
@@ -50,10 +68,16 @@ def import_urls(urls: list[str], filters: list[dict]) -> tuple[int, list[str]]:
         url = url.strip()
         if not url:
             continue
-        if is_avito_url(url):
-            item = fetch_avito_item(url)
+        src = source_from_url(url)
+        if src in FETCHERS:
+            fetch_fn, label = FETCHERS[src]
+            try:
+                item = fetch_fn(url)
+            except Exception as e:  # noqa: BLE001
+                item = None
+                warnings.append(f"Ошибка загрузки {label}: {str(e)[:100]}")
             if not item:
-                warnings.append(f"Не удалось загрузить объявление Avito: {url}")
+                warnings.append(f"Не удалось загрузить объявление {label}: {url}")
                 continue
             junk, reason = is_junk_listing(item, strict_clothing_footwear=False)
             if junk and item.get("price") is None:
@@ -100,7 +124,7 @@ def import_json(text: str, filters: list[dict]) -> tuple[int, list[str]]:
             "title": str(row.get("title", "")),
             "description": str(row.get("description", "")),
             "params": str(row.get("params", "")),
-            "price": int(row["price"]) if row.get("price") not in (None, "") else None,
+            "price": price_from_text(row.get("price")) if row.get("price") not in (None, "") else None,
             "url": str(row.get("url", "")),
             "image_url": img_u,
             "images": imgs or ([img_u] if img_u else []),
@@ -125,19 +149,20 @@ def import_csv(text: str, filters: list[dict]) -> tuple[int, list[str]]:
     reader = csv.DictReader(io.StringIO(text.lstrip("\ufeff")), delimiter=delim)
     inserted = 0
     for row in reader:
-        url = row.get("url") or row.get("Ссылка Avito") or ""
+        url = row.get("url") or row.get("Ссылка") or row.get("Ссылка Avito") or ""
         title = row.get("title") or row.get("Название") or ""
         price_raw = row.get("price") or row.get("Цена (₽)") or ""
-        price_digits = "".join(ch for ch in str(price_raw) if ch.isdigit())
         target_raw = row.get("target_price") or row.get("Ожид. продажа (₽)") or ""
-        target_digits = "".join(ch for ch in str(target_raw) if ch.isdigit())
+        # Исправление v3.0: «3500.00» больше не превращается в 350000 ₽
+        price_val = price_from_text(str(price_raw)) if str(price_raw).strip() else None
+        target_val = price_from_text(str(target_raw)) if str(target_raw).strip() else None
         raw = {
             "source": _source_from_url(url),
             "external_id": str(row.get("id") or row.get("ID") or row.get("external_id") or url),
             "title": title,
             "description": row.get("description") or "",
-            "price": int(price_digits) if price_digits else None,
-            "target_price": int(target_digits) if target_digits else None,
+            "price": price_val,
+            "target_price": target_val,
             "url": url,
             "image_url": row.get("image_url") or "",
             "location": row.get("location") or row.get("Город") or "",

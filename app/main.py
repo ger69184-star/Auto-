@@ -1,9 +1,10 @@
 """
-FastAPI-приложение Auto-Avito v2.5:
-  * двухконтурный устойчивый скан (постоянная TLS-сессия + выделенный воркер браузера);
-  * авто-оценка состояния (4..10/10), точный расчёт чистой маржи с расходами на уход и прогноз срока продажи;
-  * догрузка всех фото/описания с карточки Avito в один клик (/enrich);
-  * поиск дублей по фото лота и параллельное pHash-сравнение;
+FastAPI-приложение Auto-Avito v3.0 — Multi-Marketplace:
+  * параллельный скан Avito + Юла + Мешок (каждая площадка в своём потоке и со своим таймаутом);
+  * режим «🔥 Весь жир» — только лоты с максимальной чистой маржой/ROI на всех площадках;
+  * оценка стоимости с учётом линейки/коллаборации/материала, риск подделки, аукционы Мешка;
+  * авто-оценка состояния, чистая маржа с пересылкой и уходом, прогноз срока продажи;
+  * догрузка карточки (фото/описание) с любой площадки (/enrich), поиск дублей по фото;
   * ЧС спам-продавцов, журнал сканов и мгновенный сброс сессии (/api/scan/reset).
 """
 import asyncio
@@ -18,9 +19,9 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from app import db, fetcher, scheduler, settings, vision
-from app.avito import fetch_avito_item, search_avito, unlock_avito_interactive
-from app.config import AVITO_BASE, BRAND_ALIASES, BRAND_EST_RESALE, known_brands
-from app.importer import import_text
+from app.avito import unlock_avito_interactive
+from app.config import AVITO_BASE, BRAND_ALIASES, BRAND_EST_RESALE, SOURCES, known_brands, normalize_sources, source_from_url
+from app.importer import fetch_item_any, import_text
 from app.matcher import CONDITION_GRADES
 from app.models import (
     BlacklistSellerRequest,
@@ -50,7 +51,7 @@ async def lifespan(app: FastAPI):
         pass
 
 
-app = FastAPI(title="Auto-Avito — комбайн ресейлера одежды и обуви", version="2.5.0", lifespan=lifespan)
+app = FastAPI(title="Auto-Avito — комбайн ресейлера одежды и обуви", version="3.0.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -71,7 +72,7 @@ def _comm() -> float:
 # ---------------------------------------------------------------------------
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "version": "2.5.0"}
+    return {"status": "ok", "version": "3.0.0"}
 
 
 @app.get("/api/brands")
@@ -88,6 +89,16 @@ def feed_brands():
     return {"brands": db.distinct_feed_brands()}
 
 
+@app.get("/api/sources")
+def sources():
+    enabled = normalize_sources(settings.load_settings().get("sources_enabled"))
+    return [
+        {"id": k, "label": v["label"], "emoji": v.get("emoji", ""), "enabled": k in enabled,
+         "ship_cost": v.get("ship_cost", 0)}
+        for k, v in SOURCES.items()
+    ]
+
+
 @app.get("/api/brand-aliases")
 def brand_aliases():
     return {"aliases": BRAND_ALIASES}
@@ -99,15 +110,17 @@ def brand_aliases():
 @app.post("/api/scan/manual")
 async def scan_manual(payload: ScanManual):
     log.info(
-        "Ручной скан: запрос=%r, тип=%s, регион=%s, стр=%s",
-        payload.query or "(топ-бренды)", payload.item_type, payload.region, payload.pages,
+        "Ручной скан [%s]: запрос=%r, тип=%s, регион=%s, стр=%s, площадки=%s",
+        payload.mode, payload.query or "(топ-бренды)", payload.item_type, payload.region, payload.pages,
+        ",".join(payload.sources) or "(из настроек)",
     )
     res = await scheduler.run_manual_scan(payload.model_dump())
     if not res.get("skipped"):
         log.info(
-            "Скан завершён [%s]: сырых=%s, мусор=%s, годных=%s (новых=%s, одежда=%s, обувь=%s)",
+            "Скан завершён [%s]: сырых=%s, мусор=%s, годных=%s (новых=%s, одежда=%s, обувь=%s, 🔥=%s)",
             res.get("engine"), res.get("raw_found"), res.get("junk_filtered"),
             res.get("stored"), res.get("newly_added"), res.get("clothing_count"), res.get("footwear_count"),
+            res.get("fat_count"),
         )
     return res
 
@@ -135,6 +148,7 @@ def scan_status():
         "has_cookies": fetcher.has_saved_cookies(),
         "has_curl_cffi": fetcher.HAS_CURL_CFFI,
         "enabled_filters": len(db.list_filters(only_enabled=True)),
+        "sources_enabled": normalize_sources(s.get("sources_enabled")),
         **scheduler.status(),
     }
 
@@ -191,39 +205,49 @@ async def run_filter(fid: int):
     if not f:
         raise HTTPException(404, "Фильтр не найден")
 
-    log.info("Запуск фильтра «%s»...", f["name"])
-    items, warnings, meta = await asyncio.to_thread(search_avito, f)
-    stored, newly_added, c_cnt, fw_cnt = await asyncio.to_thread(
-        scheduler.store_items_for_filter, items, f
-    )
-    total_junk = meta.get("junk_filtered", 0) + max(0, len(items) - stored)
+    log.info("Запуск фильтра «%s» (%s)...", f["name"], f.get("sources") or "все площадки")
+    try:
+        res = await scheduler.run_filter_scan(f)
+    except asyncio.TimeoutError:
+        res = {
+            "items": [], "raw_found": 0, "junk_filtered": 0, "stored": 0, "newly_added": 0,
+            "clothing_stored": 0, "footwear_stored": 0, "fat_count": 0, "engine": "timeout",
+            "blocked": False, "by_source": {}, "sources": [],
+            "warnings": [f"Фильтр не уложился в {scheduler.SCAN_TIMEOUT_SEC} с — попробуйте меньше страниц/площадок"],
+        }
+    warnings = res.get("warnings") or []
 
     await asyncio.to_thread(
         db.add_scan_log,
         {
             "mode": "filter",
             "query_label": f["name"],
-            "engine": meta.get("engine", ""),
-            "raw_found": meta.get("raw_found", 0),
-            "junk_filtered": total_junk,
-            "stored": stored,
-            "clothing_count": c_cnt,
-            "footwear_count": fw_cnt,
-            "blocked": meta.get("blocked", False),
+            "engine": res.get("engine", ""),
+            "raw_found": res.get("raw_found", 0),
+            "junk_filtered": res.get("junk_filtered", 0),
+            "stored": res.get("stored", 0),
+            "clothing_count": res.get("clothing_stored", 0),
+            "footwear_count": res.get("footwear_stored", 0),
+            "fat_count": res.get("fat_count", 0),
+            "sources": ",".join(res.get("sources") or []),
+            "blocked": res.get("blocked", False),
             "warning_text": "; ".join(warnings),
         },
     )
 
     return {
         "filter": f["name"],
-        "raw_found": meta.get("raw_found", 0),
-        "junk_filtered": total_junk,
-        "stored": stored,
-        "newly_added": newly_added,
-        "clothing_count": c_cnt,
-        "footwear_count": fw_cnt,
-        "engine": meta.get("engine", ""),
-        "blocked": meta.get("blocked", False),
+        "raw_found": res.get("raw_found", 0),
+        "junk_filtered": res.get("junk_filtered", 0),
+        "stored": res.get("stored", 0),
+        "newly_added": res.get("newly_added", 0),
+        "clothing_count": res.get("clothing_stored", 0),
+        "footwear_count": res.get("footwear_stored", 0),
+        "fat_count": res.get("fat_count", 0),
+        "engine": res.get("engine", ""),
+        "blocked": res.get("blocked", False),
+        "by_source": res.get("by_source") or {},
+        "sources": res.get("sources") or [],
         "warnings": warnings,
     }
 
@@ -243,6 +267,10 @@ def get_listings(
     q: str | None = None,
     sort: str = "score",
     limit: int = 300,
+    source: str | None = None,
+    fat_only: bool = False,
+    deal_type: str | None = None,
+    hide_fakes: bool = False,
 ):
     return db.list_listings(
         status=status,
@@ -256,6 +284,10 @@ def get_listings(
         sort=sort,
         limit=limit,
         commission_pct=_comm(),
+        source=source or None,
+        fat_only=fat_only,
+        deal_type=deal_type or None,
+        hide_fakes=hide_fakes,
     )
 
 
@@ -277,16 +309,22 @@ def patch_listing(lid: int, payload: ListingUpdate):
 
 @app.post("/api/listings/{lid}/enrich")
 async def enrich_listing(lid: int):
-    """Подгружает полное описание, все фото бирок/швов, состояние и рейтинг продавца со страницы товара Avito."""
+    """Подгружает полное описание, все фото бирок/швов, состояние и рейтинг продавца со страницы товара (Avito / Юла / Мешок)."""
     l = db.get_listing(lid, commission_pct=_comm())
     if not l:
         raise HTTPException(404, "Лот не найден")
-    if not l.get("url") or "avito.ru" not in l["url"]:
-        raise HTTPException(400, "У лота нет прямой ссылки на Avito")
+    src = source_from_url(l.get("url") or "")
+    if src not in SOURCES:
+        raise HTTPException(400, "У лота нет прямой ссылки на Avito, Юлу или Мешок")
+    label = SOURCES[src]["label"]
 
-    full = await asyncio.to_thread(fetch_avito_item, l["url"])
+    try:
+        full = await asyncio.to_thread(fetch_item_any, l["url"])
+    except Exception as e:  # noqa: BLE001
+        log.warning("Догрузка %s: %s", label, e)
+        full = None
     if not full:
-        raise HTTPException(502, "Не удалось загрузить страницу объявления с Avito (возможно, снято или капча)")
+        raise HTTPException(502, f"Не удалось загрузить страницу объявления с площадки {label} (возможно, снято или капча)")
 
     updates = {
         "description": full.get("description") or l.get("description") or "",
@@ -298,6 +336,12 @@ async def enrich_listing(lid: int):
         "has_delivery": bool(full.get("has_delivery") or l.get("has_delivery")),
         "nuances": full.get("nuances") or l.get("nuances") or [],
     }
+    if full.get("deal_type"):
+        updates["deal_type"] = full["deal_type"]
+    if full.get("bids") is not None:
+        updates["bids"] = int(full.get("bids") or 0)
+    if full.get("location") and not l.get("location"):
+        updates["location"] = full["location"]
     if full.get("images") and len(full["images"]) >= len(l.get("images") or []):
         updates["images"] = full["images"]
         updates["image_url"] = full["images"][0]
@@ -353,7 +397,7 @@ def export_csv():
     return Response(
         content=csv_text.encode("utf-8"),
         media_type="text/csv; charset=utf-8",
-        headers={"Content-Disposition": "attachment; filename=avito_listings.csv"},
+        headers={"Content-Disposition": "attachment; filename=auto_resale_listings.csv"},
     )
 
 
@@ -367,7 +411,18 @@ def get_settings():
 
 @app.post("/api/settings")
 def post_settings(payload: dict):
-    return settings.save_settings(payload)
+    before = settings.load_settings()
+    saved = settings.save_settings(payload)
+    keys = ("commission_pct", "fat_min_profit", "fat_min_roi", "ship_cost_avito", "ship_cost_youla", "ship_cost_meshok")
+    if any(before.get(k) != saved.get(k) for k in keys):
+        # Пороги «Весь жир» / комиссия / пересылка изменились -> пересчитываем сохранённые оценки
+        db.recompute_assessments(float(saved.get("commission_pct", 7.0)))
+    return saved
+
+
+@app.post("/api/recompute-assessments")
+def recompute_assessments():
+    return {"updated": db.recompute_assessments(_comm())}
 
 
 @app.post("/api/test-proxies")
