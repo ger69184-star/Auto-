@@ -1577,3 +1577,40 @@ input[type="range"] {
 .mini-input { width: 84px; padding: 3px 6px; border-radius: 6px; border: 1px solid var(--line); background: var(--panel); color: var(--text); font-size: 12px; }
 .fat-scan-hero { text-align: center; padding: 36px 18px; }
 .fat-scan-hero .big { font-size: 40px; margin-bottom: 6px; }
+
+/* ---------- v3.5 Smart Analyst: светофор, сезон, ЗА/ПРОТИВ, пробив фото ---------- */
+label.check-title { display: block; cursor: pointer; }
+.legit-badge, .season-badge {
+  display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px;
+  font-size: 11.5px; font-weight: 700; border: 1px solid transparent; white-space: nowrap;
+}
+.legit-red { color: var(--red); background: rgba(239, 68, 68, .14); border-color: rgba(239, 68, 68, .45); }
+.legit-yellow { color: #d97706; background: rgba(245, 158, 11, .14); border-color: rgba(245, 158, 11, .4); }
+.legit-green { color: var(--green); background: rgba(34, 197, 94, .14); border-color: rgba(34, 197, 94, .4); }
+.season-in { color: #ea580c; background: rgba(249, 115, 22, .15); border-color: rgba(249, 115, 22, .4); }
+.season-pre { color: #0284c7; background: rgba(14, 165, 233, .13); border-color: rgba(14, 165, 233, .38); }
+.season-off { color: var(--muted); background: rgba(148, 163, 184, .12); border-color: rgba(148, 163, 184, .35); }
+.season-freeze { color: var(--red); background: rgba(239, 68, 68, .12); border-color: rgba(239, 68, 68, .45); }
+.legit-box {
+  padding: 9px 11px; border-radius: 10px; font-size: 12.6px; line-height: 1.5; border: 1px solid var(--line);
+}
+.legit-box.legit-red, .legit-box.legit-yellow, .legit-box.legit-green { color: var(--text); }
+.verdict { display: grid; grid-template-columns: 1fr; gap: 6px; margin: 4px 0 2px; font-size: 12.3px; line-height: 1.42; }
+.verdict-col { border-radius: 9px; padding: 6px 9px; border: 1px solid var(--line); }
+.verdict-col.pros { background: rgba(34, 197, 94, .06); border-color: rgba(34, 197, 94, .28); }
+.verdict-col.cons { background: rgba(245, 158, 11, .06); border-color: rgba(245, 158, 11, .3); }
+.verdict-h { font-weight: 700; font-size: 11.5px; letter-spacing: .02em; margin-bottom: 2px; }
+.verdict ul { margin: 0; padding-left: 16px; }
+.verdict li { margin: 1px 0; }
+.form-stack .verdict { grid-template-columns: 1fr 1fr; font-size: 12.8px; }
+@media (max-width: 720px) { .form-stack .verdict { grid-template-columns: 1fr; } }
+.lens-menu { position: relative; display: inline-block; }
+.lens-menu > summary { list-style: none; cursor: pointer; }
+.lens-menu > summary::-webkit-details-marker { display: none; }
+.lens-pop {
+  position: absolute; bottom: calc(100% + 6px); right: 0; z-index: 30; display: flex; flex-direction: column; gap: 4px;
+  min-width: 170px; padding: 7px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, .35);
+}
+.lens-pop a { color: var(--text); text-decoration: none; padding: 5px 8px; border-radius: 7px; font-size: 12.5px; }
+.lens-pop a:hover { background: var(--panel-2); }

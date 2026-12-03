@@ -5,6 +5,7 @@
 import json
 import os
 
+from app.config import DEFAULT_PACKAGING_COST, DEFAULT_PVZ_COST
 from app.config import ALL_SOURCES, DATA_DIR, DEFAULT_REGION, MAX_PAGES, SOURCES, normalize_region, normalize_sources
 
 SETTINGS_PATH = DATA_DIR / "settings.json"
@@ -42,6 +43,11 @@ def defaults() -> dict:
         "fat_min_profit": 4000,
         "fat_min_roi": 40,
         "hide_high_fake": False,
+        # v3.5: полная экономика сделки, сезонность, проверка фото
+        "pvz_cost": DEFAULT_PVZ_COST,
+        "packaging_cost": DEFAULT_PACKAGING_COST,
+        "season_enabled": True,
+        "photo_check_scan": True,
     }
 
 
@@ -93,6 +99,10 @@ def _normalize(s: dict) -> dict:
     except (TypeError, ValueError):
         s["fat_min_roi"] = 40
     s["hide_high_fake"] = _to_bool(s.get("hide_high_fake", False))
+    s["pvz_cost"] = max(0, min(3000, _to_int(s.get("pvz_cost"), DEFAULT_PVZ_COST)))
+    s["packaging_cost"] = max(0, min(1000, _to_int(s.get("packaging_cost"), DEFAULT_PACKAGING_COST)))
+    s["season_enabled"] = _to_bool(s.get("season_enabled", True))
+    s["photo_check_scan"] = _to_bool(s.get("photo_check_scan", True))
 
     mode = str(s.get("engine_mode") or "auto").lower()
     if mode not in ("auto", "browser", "http"):
@@ -133,6 +143,7 @@ def save_settings(data: dict) -> dict:
         "strict_junk_filter", "expand_cyrillic_brands", "commission_pct",
         "blocked_sellers", "sources_enabled", "ship_cost_avito", "ship_cost_youla", "ship_cost_meshok",
         "fat_min_profit", "fat_min_roi", "hide_high_fake",
+        "pvz_cost", "packaging_cost", "season_enabled", "photo_check_scan",
     )
     for k in allowed_keys:
         if k in data:

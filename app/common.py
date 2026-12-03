@@ -188,7 +188,7 @@ def enrich_item(item: dict, query: str = "") -> dict:
                 cat = "clothing"
 
     nuances = detect_nuances(title, desc)
-    cond = assess_condition(title, desc, params, nuances=nuances)
+    cond = assess_condition(title, desc, params, nuances=nuances, price=item.get("price"))
 
     item["category"] = cat
     item["brand"] = brand
@@ -200,6 +200,46 @@ def enrich_item(item: dict, query: str = "") -> dict:
         item["seller_type"] = detect_seller_type(f"{title} {desc}", item.get("seller") or "")
     item.pop("category_hint", None)
     return item
+
+
+_RU_MONTHS = {
+    "январ": 1, "феврал": 2, "март": 3, "апрел": 4, "ма": 5, "июн": 6, "июл": 7,
+    "август": 8, "сентябр": 9, "октябр": 10, "ноябр": 11, "декабр": 12,
+}
+_SINCE_RE = re.compile(
+    r"(?:на\s+(?:авито|юле|мешке|сайте|площадке)|зарегистрирован\w*|с\s+нами)\s+с\s+"
+    r"(?:(\d{1,2})\s+)?([а-я]+)?\s*(\d{4})",
+    re.IGNORECASE,
+)
+_REVIEWS_RE = re.compile(r"(\d{1,5})\s+(?:отзыв\w*|оценк\w*)", re.IGNORECASE)
+_NO_REVIEWS_RE = re.compile(r"(?:нет\s+отзывов|отзывов\s+(?:пока\s+)?нет|пока\s+нет\s+отзывов)", re.IGNORECASE)
+
+
+def parse_seller_meta(text: str) -> dict:
+    """
+    v3.5: «На Авито с марта 2024» / «На сайте с 2019» → seller_since='2024-03';
+    «12 отзывов» → seller_reviews=12; «Нет отзывов» → 0. Пустой dict, если ничего не нашли.
+    """
+    out: dict = {}
+    if not text:
+        return out
+    t = re.sub(r"\s+", " ", str(text)).lower().replace("ё", "е")
+    m = _SINCE_RE.search(t)
+    if m:
+        month = 1
+        word = (m.group(2) or "").strip()
+        for stem, num in _RU_MONTHS.items():
+            if word.startswith(stem) and (stem != "ма" or word.startswith(("май", "мая"))):
+                month = num
+                break
+        out["seller_since"] = f"{int(m.group(3)):04d}-{month:02d}"
+    if _NO_REVIEWS_RE.search(t):
+        out["seller_reviews"] = 0
+    else:
+        m = _REVIEWS_RE.search(t)
+        if m:
+            out["seller_reviews"] = int(m.group(1))
+    return out
 
 
 def enrich_and_filter(

@@ -12,20 +12,40 @@ v3.0 — исправления:
   * подвалы продавцов (шкала винила, правила магазина, условия доставки) вырезаются перед оценкой;
   * «размер 48-50» больше не считается магазинным размерным рядом;
   * «MM6 Maison Margiela» / «Rick Owens DRKSHDW» / «RRL Ralph Lauren» — диффузные линии определяются верно.
+
+v3.5 «Smart Analyst Edition»:
+  * Seasonality Engine (app/season.py): 🔥 в сезон ×1.25 к скорости, 📈 предсезонье ×1.1,
+    ❄️ несезон +45–60 дней и «Заморозка денег» для вещей дороже ~450 ₽;
+  * Decision Explainer: build_verdict() — списки «✅ ЗА» / «⚠️ ПРОТИВ» для каждого лота;
+  * светофор легитности 🔴/🟡/🟢 (legit_light): стоп-фразы перекупов, новый аккаунт + хайп-бренд,
+    «новое с биркой» дешевле 15% ритейла, каталожное фото (белый студийный фон) + подсказка,
+    какую бирку запросить (Certilogo / Gold Tag / артикул на языке);
+  * кросс-проверка «Новое»: «носил / б/у / следы носки» или цена < 600 ₽ без бирки → 7/10 (б/у);
+  * потолок цены массовых линеек (NB 574/373/X-90, базовый Nike), словарь сленга незнающих продавцов
+    («кофта с очками», «толстовка с акулой», «стоник»…);
+  * полная экономика: доставка до ПВЗ + упаковка входят во вложения, маржу и ROI.
 """
 from __future__ import annotations
 
 import re
+from datetime import datetime
 from functools import lru_cache
 
+from app import season as season_mod
 from app.config import (
+    AUTH_TAG_HINTS,
     BRAND_ALIASES,
     BRAND_EST_RESALE,
+    DEFAULT_PACKAGING_COST,
+    DEFAULT_PVZ_COST,
     FAST_LIQUIDITY_BRANDS,
     HIGH_FAKE_RISK_BRANDS,
     LINE_RULES,
+    MASS_LINE_CEILINGS,
     MATERIAL_RULES,
     NICHE_ARCHIVE_BRANDS,
+    SLANG_BRAND_HINTS,
+    SNEAKER_AUTH_HINT,
     SOURCES,
     TIER1_BRANDS,
 )
@@ -261,6 +281,11 @@ REPLICA_PATTERNS = (
     (r"все\s+размеры\s+в\s+наличии|в\s+наличии\s+все\s+размеры|есть\s+все\s+размеры|все\s+размеры\s+есть", "размерный ряд"),
     (r"размерный\s+ряд|много\s+размеров|наличие\s+размеров\s+уточняйте|уточняйте\s+(?:наличие\s+)?размер\w*|размеры\s+в\s+ассортименте|в\s+наличии\s+размеры", "размерный ряд"),
     (r"другие\s+цвета\s+(?:в\s+наличии|уточняйте)|любые\s+цвета\s+и\s+размеры", "магазинный ассортимент"),
+    # v3.5: стоп-фразы перекупов/китайских реплик
+    (r"фабричн\w*\s+(?:китай|китая|пошив\w*|производств\w*|реплик\w*)", "фабричный Китай"),
+    (r"(?:пиши|пишите|напиши|напишите)\s+(?:свой\s+|нужный\s+|ваш\s+)?размер\w*\s+(?:в\s+)?(?:лс|личк\w*|личные|сообщени\w*|чат|директ|директе)", "«пиши размер в лс»"),
+    (r"привез\w*\s+любой\s+размер|любой\s+размер\s+(?:под\s+заказ|привез\w*|в\s+наличии|за\s+\d)|любые\s+размеры\s+(?:под\s+заказ|в\s+наличии)", "«привезу любой размер»"),
+    (r"(?:poizon|пойзон)\s+(?:оригинал|качеств\w*)|с\s+(?:poizon|пойзона)\s+под\s+заказ", "выкуп с Poizon/Китая"),
 )
 _REPLICA_RES = tuple((re.compile(_B + p), label) for p, label in REPLICA_PATTERNS)
 # Совместимость со старым API (UI/тесты читали список фраз)
@@ -395,6 +420,17 @@ BARGAIN_WORDS = (
     "не подошёл размер", "подарили", "лежит без дела", "цена снижена",
     "отдаю дешево", "отдаю дёшево", "разумный торг", "быстрым торг", "переезд",
     "уступлю", "торг уместен",
+)
+
+# v3.5: признаки «незнающего» продавца / срочного слива (вещи родственников, разбор шкафа, сленг)
+UNKNOWING_SELLER_WORDS = (
+    "вещи сына", "вещи мужа", "вещи дочери", "вещи брата", "вещи папы", "вещи отца", "от сына", "от мужа",
+    "сыну мала", "сыну мал", "сыну малы", "сын вырос", "сын не носит", "муж не носит", "мужу мала", "мужу мал",
+    "дочке мала", "дочь не носит", "разбираю шкаф", "разбор шкафа", "чищу шкаф", "освобождаю шкаф",
+    "разбираю гардероб", "освобождаю место", "фирму не знаю", "какая фирма не знаю", "бренд не знаю",
+    "не знаю фирму", "не разбираюсь", "забирайте", "срочная продажа", "срочно продаю", "отдам за",
+    "отдаю за копейки", "за символическую", "лежала в шкафу", "лежит в шкафу", "достала из шкафа",
+    "после сына", "после мужа",
 )
 
 SOFT_FAKE_MARKERS = (
@@ -538,6 +574,19 @@ _PRIORITY_BRAND_RULES = (
 )
 
 
+_SLANG_RES = tuple((re.compile(rx), brand, label) for rx, brand, label in SLANG_BRAND_HINTS)
+
+
+def detect_slang(text: str) -> list[tuple[str, str]]:
+    """Сленг/ошибки незнающих продавцов → [(бренд, метка)], напр. «кофта с очками» → CP Company."""
+    t = " " + _norm(text) + " "
+    out: list[tuple[str, str]] = []
+    for rx, brand, label in _SLANG_RES:
+        if rx.search(t) and (brand, label) not in out:
+            out.append((brand, label))
+    return out
+
+
 def detect_brand(text: str) -> str:
     t = " " + _norm(text) + " "
     for pat, canonical in _PRIORITY_BRAND_RULES:
@@ -547,6 +596,10 @@ def detect_brand(text: str) -> str:
     for pat, canonical in _SORTED_BRAND_PATTERNS:
         if pat.search(t):
             return canonical
+    # v3.5: сленг незнающих продавцов («кофта с очками», «толстовка с акулой», «стоник»)
+    slang = detect_slang(t)
+    if slang:
+        return slang[0][0]
     return ""
 
 
@@ -666,7 +719,60 @@ _EXC_MARKERS = (
 )
 
 
+_WORN_RE = re.compile(
+    _B + r"(?:носил\w*|носила|носили|ношен\w*|поношен\w*|б\s*/\s*у|бу(?![а-я])|б\.у\.?|"
+    r"состояние\s+хорошее|хорошее\s+состояние|следы\s+носки|следы\s+эксплуатац\w*|"
+    r"в\s+носке|была\s+в\s+носке|был\s+в\s+носке|были\s+в\s+носке)" + _E
+)
+_NOT_WORN_RE = re.compile(
+    r"(?:не|ни\s+разу\s+не|ни\s+разу|ниразу|ни\s+дня\s+не|почти\s+не|без|нет)\s+"
+    r"(?:носил\w*|носила|носили|ношен\w*|надевал\w*|одевал\w*|следов\s+носки|следы\s+носки|в\s+носке)"
+)
+_TAG_OR_BOX_RE = re.compile(_B + r"(?:бирк\w*|этикетк\w*|ярлык\w*|коробк\w*|в\s+упаковке|упаковк\w*|nwt|bnwt|deadstock|чек\w*)")
+USED_CLAIMED_NEW = {
+    "score_10": 7.0,
+    "label": "Б/у: заявлено «новое», но есть признаки носки (7/10)",
+    "short": "🟡 Б/у 7/10",
+    "mult": 0.9,
+    "prep_cost": 250,
+}
+
+
+def _cross_check_new(info: dict, t_all: str, price: int | None) -> dict:
+    """
+    v3.5: продавцы часто ставят «Новое» в параметрах на поношенные вещи. Если в тексте есть «носил / б/у /
+    следы носки / состояние хорошее» или цена < 600 ₽ без упоминания бирки/коробки — понижаем 10/10 → 7/10.
+    """
+    if info.get("grade") != "new_tag":
+        return info
+    cleaned = _NOT_WORN_RE.sub(" ", t_all)
+    reason = ""
+    m = _WORN_RE.search(cleaned)
+    if m:
+        reason = f"в тексте «{m.group(0).strip()}»"
+    elif price and 0 < price < 600 and not _TAG_OR_BOX_RE.search(t_all):
+        reason = f"цена {price} ₽ без бирки/коробки"
+    if not reason:
+        return info
+    out = dict(USED_CLAIMED_NEW)
+    out["grade"] = "good"
+    out["downgraded"] = f"Заявлено «новое», но {reason} — считаем б/у 7/10"
+    return out
+
+
 def assess_condition(
+    title: str,
+    description: str = "",
+    params: str = "",
+    nuances: list[str] | None = None,
+    price: int | None = None,
+) -> dict:
+    info = _assess_condition_raw(title, description, params, nuances)
+    t_all = _norm(f"{title} {params} {strip_boilerplate(description)}")
+    return _cross_check_new(info, t_all, price)
+
+
+def _assess_condition_raw(
     title: str,
     description: str = "",
     params: str = "",
@@ -828,7 +934,8 @@ def _is_golden_size(size_str: str, category: str) -> int:
         m = re.search(r"(\d{2}(?:[.,]5)?)", s)
         if m:
             val = float(m.group(1).replace(",", "."))
-            if 41.0 <= val <= 44.0 or 37.0 <= val <= 39.0:
+            # v3.5: ходовые 38–43 EU (+ мужской 44), узкие — до 35.5 и от 46
+            if 38.0 <= val <= 44.0:
                 return 1
             if val <= 35.5 or val >= 46.0:
                 return -1
@@ -836,7 +943,7 @@ def _is_golden_size(size_str: str, category: str) -> int:
 
     if any(tok in s for tok in ("(M)", "(L)", "(XL)")) or s in ("M", "L", "XL", "48", "50", "52"):
         return 1
-    if any(tok in s for tok in ("(XXS)", "(XS)", "(3XL)")) or s in ("XXS", "XS", "3XL", "40", "56", "58"):
+    if any(tok in s for tok in ("(XXS)", "(XS)", "(3XL)", "(4XL)")) or s in ("XXS", "XS", "3XL", "4XL", "XXXL", "40", "56", "58", "60"):
         return -1
     return 0
 
@@ -869,6 +976,9 @@ def evaluate_resale_economics(
     deal_type: str = "fixed",
     bids: int = 0,
     ship_cost: int | None = None,
+    season: dict | None = None,
+    pvz_cost: int | None = None,
+    packaging_cost: int | None = None,
 ) -> dict:
     """
     Точный расчёт рыночной цены с учётом типа вещи, линейки, материала и состояния,
@@ -881,15 +991,28 @@ def evaluate_resale_economics(
     value_mult, value_tags = value_adjustments(brand or "", title, description, category)
 
     market_est: int | None = None
+    mass_ceiling_note = ""
     if base_brand_price:
         raw_est = base_brand_price * subtype_mult * cond_mult * value_mult
         market_est = max(1000, int(round(raw_est / 100.0) * 100))
+        # v3.5: массовые бюджетные линейки упираются в «потолок», сколько бы ни стоил бренд
+        for label, cap, note in MASS_LINE_CEILINGS:
+            if label in value_tags:
+                cap_eff = int(cap * (1.25 if condition.get("grade") == "new_tag" else 1.0))
+                if market_est > cap_eff:
+                    market_est = max(1000, int(round(cap_eff / 100.0) * 100))
+                mass_ceiling_note = note
+                break
 
     target = user_target_price if (user_target_price and user_target_price > 0) else market_est
     is_auto_target = not (user_target_price and user_target_price > 0) and (target is not None)
 
     prep_cost = int(user_prep_cost) if user_prep_cost is not None else int(condition.get("prep_cost", 0))
     ship = int(ship_cost) if ship_cost is not None else source_ship_cost(source)
+    # v3.5: полная экономика — входящая доставка до ПВЗ (если у площадки нет своей пересылки) + упаковка
+    pvz = max(0, int(pvz_cost if pvz_cost is not None else DEFAULT_PVZ_COST))
+    packaging = max(0, int(packaging_cost if packaging_cost is not None else DEFAULT_PACKAGING_COST))
+    inbound = ship if ship > 0 else pvz
 
     # Аукцион: текущая ставка — не финальная цена. Оцениваем реалистичный выкуп.
     is_auction = (deal_type or "fixed") == "auction"
@@ -914,7 +1037,7 @@ def evaluate_resale_economics(
         commission_rub = round(target * (commission_pct / 100.0))
         net_payout = target - commission_rub
         if expected_buy and expected_buy > 0:
-            total_invested = expected_buy + prep_cost + ship
+            total_invested = expected_buy + prep_cost + inbound + packaging
             est_profit = net_payout - total_invested
             est_roi = round((est_profit / total_invested) * 100) if total_invested > 0 else 0
 
@@ -983,9 +1106,18 @@ def evaluate_resale_economics(
         d_min *= 0.92
         d_max *= 0.92
 
+    # v3.5: сезонность — 🔥 ×1.25 к скорости, 📈 ×1.1, ❄️ +45–60 дней
+    season = season or {}
+    if season:
+        d_min, d_max = season_mod.adjust_sell_days(d_min, d_max, season)
+        if season.get("status") == "off":
+            liq_reason = "несезон · долгая продажа"
+        elif season.get("status") == "in" and liq_tier != "low":
+            liq_reason = f"{liq_reason} · пик сезона"
+
     sell_min = max(1, int(round(d_min)))
     sell_max = max(sell_min + 2, int(round(d_max)))
-    prefix = "⚡ " if sell_max <= 7 else "⏱ "
+    prefix = "⚡ " if sell_max <= 7 else ("❄️ " if season.get("status") == "off" else "⏱ ")
     sell_label = f"{prefix}~{sell_min}–{sell_max} дн."
 
     return {
@@ -994,6 +1126,14 @@ def evaluate_resale_economics(
         "estimated_target": is_auto_target,
         "prep_cost": prep_cost,
         "ship_cost": ship,
+        "pvz_cost": pvz if ship <= 0 else 0,
+        "inbound_cost": inbound,
+        "packaging_cost": packaging,
+        "mass_ceiling_note": mass_ceiling_note,
+        "season_status": season.get("status") or "all",
+        "season_tag": season.get("tag") or "",
+        "season_note": season.get("note") or "",
+        "season_freeze": bool(season.get("freeze")),
         "commission_rub": commission_rub,
         "net_payout": net_payout,
         "expected_buy": expected_buy,
@@ -1119,9 +1259,102 @@ def assess_authenticity(listing: dict, econ: dict | None = None, brand: str = ""
         risk += 8
         flags.append(f"низкий рейтинг продавца ({rating})")
 
+    # --- v3.5: anti-fake 2.0 ---
+    red: list[str] = []
+    stop = replica_hit(text)
+    if stop:
+        red.append(f"стоп-фраза перекупа ({stop})")
+        risk += 40
+    months = seller_account_months(listing.get("seller_since"))
+    reviews = _to_int_or_none(listing.get("seller_reviews"))
+    ratio = (price / market_est) if (market_est and price) else None
+    if high_fake and months is not None and months < 2 and (reviews or 0) == 0 and ratio is not None and ratio < 0.45:
+        red.append("новый аккаунт без отзывов + дешёвый хайп-бренд")
+        risk += 30
+    retail_est = int(market_est * 1.25) if (market_est and cond_grade == "new_tag") else None
+    if high_fake and retail_est and price and price < retail_est * 0.15:
+        red.append(f"«новое с биркой» дешевле 15% ритейла (~{retail_est} ₽)")
+        risk += 25
+    catalog = _to_int_or_none(listing.get("catalog_photo"))
+    if catalog == 1:
+        flags.append("фото из каталога (белый студийный фон)")
+        risk += 18 if high_fake else 8
+        if high_fake:
+            red.append("каталожное фото Poizon/1688 на хайп-бренде")
+
     risk = max(0, min(100, risk))
     level = "high" if risk >= 55 else ("medium" if risk >= 28 else "low")
-    return {"risk": risk, "level": level, "flags": flags, "seller_type": seller_type, "strong_proof": bool(strong)}
+    for r in red:
+        if r not in flags:
+            flags.insert(0, r)
+    return {
+        "risk": risk, "level": level, "flags": flags, "seller_type": seller_type, "strong_proof": bool(strong),
+        "red_flags": red, "account_months": months, "reviews": reviews, "catalog_photo": catalog,
+        "rating": rating,
+    }
+
+
+def _to_int_or_none(v) -> int | None:
+    if v is None or v == "":
+        return None
+    try:
+        iv = int(v)
+    except (TypeError, ValueError):
+        return None
+    return None if iv < 0 else iv
+
+
+def seller_account_months(since: str | None, now: datetime | None = None) -> int | None:
+    """«2024-03» (или «2024-03-15») → сколько полных месяцев аккаунту. None — неизвестно."""
+    if not since:
+        return None
+    m = re.match(r"(\d{4})-(\d{1,2})", str(since))
+    if not m:
+        return None
+    now = now or datetime.now()
+    y, mo = int(m.group(1)), int(m.group(2))
+    return max(0, (now.year - y) * 12 + (now.month - mo))
+
+
+def legit_light(listing: dict, auth: dict, brand: str, category: str) -> dict:
+    """
+    Светофор легитности:
+      🔴 red    — стоп-фразы, новый аккаунт + дешёвый хайп, «новое» за <15% ритейла, каталожное фото, риск ≥ 55;
+      🟡 yellow — хайп-бренд от обычного продавца / средний риск → подсказка, какую бирку запросить;
+      🟢 green  — домашние фото / личный гардероб + один размер + «старый» аккаунт с отзывами, низкий риск.
+    """
+    high_fake = brand in HIGH_FAKE_RISK_BRANDS
+    hint = ""
+    if high_fake or category == "footwear":
+        hint = AUTH_TAG_HINTS.get(brand) or (SNEAKER_AUTH_HINT if category == "footwear" else "")
+    reasons: list[str] = []
+    if auth.get("red_flags") or auth.get("level") == "high":
+        reasons = list(auth.get("red_flags") or []) or list(auth.get("flags") or [])[:2]
+        return {"light": "red", "label": "🔴 Высокий риск подделки", "reasons": reasons[:3], "tag_hint": hint}
+
+    months = auth.get("account_months")
+    reviews = auth.get("reviews")
+    rating = auth.get("rating")
+    home_photo = auth.get("catalog_photo") == 0
+    private = auth.get("seller_type") == "private"
+    old_account = (months is not None and months >= 12) or (reviews is not None and reviews >= 5) or (
+        rating is not None and rating >= 4.8 and (reviews is None or reviews >= 3))
+    green_evidence = (home_photo or private) and old_account
+    if home_photo:
+        reasons.append("домашние фото")
+    if private:
+        reasons.append("личный гардероб")
+    if months is not None and months >= 12:
+        reasons.append(f"аккаунту {months // 12} г.+" if months >= 24 else "аккаунту больше года")
+    if reviews:
+        reasons.append(f"{reviews} отзывов")
+
+    if auth.get("level") == "low" and (auth.get("strong_proof") or green_evidence or (not high_fake and auth.get("seller_type") != "shop")):
+        if auth.get("strong_proof"):
+            reasons.insert(0, "есть чек / Certilogo")
+        return {"light": "green", "label": "🟢 Высокий шанс легита", "reasons": reasons[:3] or ["низкий риск"], "tag_hint": hint if high_fake and not auth.get("strong_proof") else ""}
+    reasons = list(auth.get("flags") or [])[:2] or (["хайп-бренд — часто подделывают"] if high_fake else ["проверьте детали"])
+    return {"light": "yellow", "label": "🟡 Проверьте оригинальность", "reasons": reasons, "tag_hint": hint}
 
 
 def compute_fat(listing: dict, econ: dict, cond: dict, auth: dict, cfg: dict | None = None) -> dict:
@@ -1145,6 +1378,11 @@ def compute_fat(listing: dict, econ: dict, cond: dict, auth: dict, cfg: dict | N
     auth_bonus = {"low": 6, "medium": -6, "high": -40}.get(auth.get("level") or "low", 0)
     src_bonus = int((SOURCES.get(listing.get("source") or "") or {}).get("arb_bonus", 0))
     drop_bonus = 5 if listing.get("price_drop") else 0
+    # v3.5: сезон — в пик сделка «жирнее», заморозка денег — минус
+    season_bonus = {"in": 6, "pre": 3}.get(econ.get("season_status") or "", 0)
+    if econ.get("season_freeze"):
+        season_bonus = -12
+    drop_bonus += season_bonus
 
     score = 0.0
     score += min(45.0, max(-20.0, profit / max(min_profit, 1) * 22.0))
@@ -1159,6 +1397,8 @@ def compute_fat(listing: dict, econ: dict, cond: dict, auth: dict, cfg: dict | N
         and roi >= min_roi
         and cond.get("grade") != "fair"
         and auth.get("level") != "high"
+        and not auth.get("red_flags")
+        and not econ.get("season_freeze")
         # Для часто подделываемых брендов «жир» только при низком риске или явных доказательствах оригинала
         and not (
             (listing.get("brand") or "") in HIGH_FAKE_RISK_BRANDS
@@ -1176,6 +1416,8 @@ def compute_fat(listing: dict, econ: dict, cond: dict, auth: dict, cfg: dict | N
             reasons.append(f"арбитраж {SOURCES[listing['source']]['label']} → Avito")
         if econ.get("is_auction"):
             reasons.append("аукцион — ставьте до ожидаемого выкупа")
+        if econ.get("season_status") == "in":
+            reasons.append("пик сезона")
     # Инвариант: жирная сделка <=> fat_score >= 50 (удобно фильтровать в SQL)
     fat_score = max(50, fat_score) if is_fat else min(fat_score, 49)
     return {"is_fat": bool(is_fat), "fat_score": fat_score, "fat_reasons": reasons}
@@ -1192,15 +1434,22 @@ def full_assessment(
     desc = listing.get("description") or ""
     params = listing.get("params") or ""
     nuances = listing.get("nuances") if isinstance(listing.get("nuances"), list) else None
-    cond = condition or assess_condition(title, desc, params, nuances=nuances)
+    cond = condition or assess_condition(title, desc, params, nuances=nuances, price=listing.get("price"))
     cat = listing.get("category") or classify_item_type(title, desc, params)
     brand = listing.get("brand") or detect_brand(f"{title} {desc}")
     src = listing.get("source") or "avito"
+    cfg = cfg or {}
+    season = season_mod.season_info(
+        title, cat, params, price=listing.get("price"),
+        month=cfg.get("season_month_override") or None,
+        enabled=bool(cfg.get("season_enabled", True)),
+    )
+    size = listing.get("size") or extract_size(title, desc, params)
     econ = evaluate_resale_economics(
         brand=brand,
         title=title,
         category=cat,
-        size=listing.get("size") or extract_size(title, desc, params),
+        size=size,
         buy_price=listing.get("price"),
         condition=cond,
         has_delivery=bool(listing.get("has_delivery")),
@@ -1212,9 +1461,18 @@ def full_assessment(
         deal_type=listing.get("deal_type") or "fixed",
         bids=int(listing.get("bids") or 0),
         ship_cost=source_ship_cost(src, cfg),
+        season=season,
+        pvz_cost=_cfg_int(cfg, "pvz_cost", DEFAULT_PVZ_COST),
+        packaging_cost=_cfg_int(cfg, "packaging_cost", DEFAULT_PACKAGING_COST),
     )
+    # «Новое» с признаками носки — оценку подделки считаем по фактическому б/у
     auth = assess_authenticity(listing, econ, brand=brand, cond_grade=cond.get("grade", ""))
     fat = compute_fat({**listing, "brand": brand, "source": src}, econ, cond, auth, cfg)
+    legit = legit_light(listing, auth, brand, cat)
+    verdict = build_verdict(
+        listing, brand=brand, category=cat, size=size, cond=cond, econ=econ, auth=auth,
+        legit=legit, season=season, nuances=nuances,
+    )
     return {
         "condition": cond,
         "econ": econ,
@@ -1222,7 +1480,127 @@ def full_assessment(
         "fat": fat,
         "brand": brand,
         "category": cat,
+        "season": season,
+        "legit": legit,
+        "verdict": verdict,
     }
+
+
+def _cfg_int(cfg: dict, key: str, default: int) -> int:
+    try:
+        v = cfg.get(key)
+        return default if v is None or v == "" else max(0, int(v))
+    except (TypeError, ValueError):
+        return default
+
+
+def _fmt_rub(v: int | float) -> str:
+    return f"{int(round(v)):,}".replace(",", " ") + " ₽"
+
+
+def build_verdict(
+    listing: dict,
+    brand: str,
+    category: str,
+    size: str,
+    cond: dict,
+    econ: dict,
+    auth: dict,
+    legit: dict,
+    season: dict,
+    nuances: list[str] | None = None,
+) -> dict:
+    """
+    Decision Explainer: почему стоит (✅ ЗА) или не стоит (⚠️ ПРОТИВ) брать лот.
+    Каждая строка — короткий человекочитаемый аргумент; сначала самые важные.
+    """
+    pros: list[str] = []
+    cons: list[str] = []
+    title = listing.get("title") or ""
+    desc = strip_boilerplate(listing.get("description") or "")
+    text = _norm(f"{title} {desc}")
+    price = int(listing.get("price") or 0)
+    buy = int(econ.get("expected_buy") or price or 0)
+    market = econ.get("market_est")
+
+    # --- ЗА --- (для «красных» лотов цену/маржу не хвалим: дешевизна там — признак подделки)
+    is_red = legit.get("light") == "red"
+    if market and buy and buy < market * 0.9 and not is_red:
+        pct = round((1 - buy / market) * 100)
+        pros.append(f"Цена на {pct}% ниже медианной по этой линейке (~{_fmt_rub(market)})")
+    profit, roi = econ.get("est_profit"), econ.get("est_roi")
+    if profit is not None and profit > 0 and not is_red:
+        pros.append(f"Чистая маржа +{_fmt_rub(profit)} (ROI {roi}%) с учётом комиссии, доставки и упаковки")
+
+    slang = detect_slang(f"{title} {desc}")
+    unknowing = [w for w in UNKNOWING_SELLER_WORDS if w in text]
+    bargain = [w.strip() for w in BARGAIN_WORDS if w.replace("ё", "е") in text]
+    signals = [lbl for _, lbl in slang] + [f"«{w}»" for w in (unknowing + bargain)[:2]]
+    if signals:
+        pros.append("Признаки срочного слива / незнающего продавца: " + ", ".join(signals[:3]))
+
+    sz = _is_golden_size(size, category)
+    if sz > 0:
+        pros.append(f"Ходовой размер ({size}) — {'38–44 EU' if category == 'footwear' else 'M/L/XL'}")
+    if season.get("status") == "in":
+        pros.append("Пик сезона — " + (season.get("profile_label") or "вещь") + " продаётся быстрее (×1.25)")
+    elif season.get("status") == "pre":
+        pros.append("Предсезонье — закупка по низу рынка до пика спроса (×1.1)")
+
+    if legit.get("light") == "green":
+        if auth.get("catalog_photo") == 0 or auth.get("seller_type") == "private":
+            pros.append("Домашние фото и смешанный профиль продавца (высокий шанс легита)")
+        else:
+            pros.append("Риск подделки низкий")
+    if auth.get("strong_proof"):
+        pros.append("Есть доказательства оригинала (чек / Certilogo / QR)")
+    if (econ.get("value_mult") or 1.0) >= 1.3 and econ.get("value_tags"):
+        pros.append("Премиальная линейка/материал: " + ", ".join(econ["value_tags"][:2]))
+    if cond.get("grade") in ("new_tag", "like_new"):
+        pros.append(f"Состояние: {cond.get('label')}")
+    if econ.get("liquidity_tier") == "fast":
+        pros.append("Бренд с высоким спросом — быстрый выкуп")
+
+    # --- ПРОТИВ ---
+    if legit.get("light") == "red":
+        cons.append("🔴 " + "; ".join(legit.get("reasons") or ["высокий риск подделки"]))
+    if season.get("status") == "off":
+        if season.get("freeze"):
+            cons.append(f"Несезон: заморозка денег до {season.get('until') or 'сезона'} — продажа может затянуться на 2–3 месяца")
+        else:
+            cons.append("Несезон: продажа может затянуться на 2–3 месяца")
+    if econ.get("mass_ceiling_note"):
+        cons.append(econ["mass_ceiling_note"])
+    if cond.get("downgraded"):
+        cons.append(cond["downgraded"])
+    prep = int(econ.get("prep_cost") or 0)
+    if nuances is None:
+        nuances = detect_nuances(title, desc)
+    if nuances:
+        cons.append(f"Обнаружены нюансы ({', '.join(nuances[:3])}) — заложен резерв {_fmt_rub(prep)}")
+    if sz < 0:
+        cons.append(f"Узкий размер ({size}) — {'XS / 46+ EU' if category == 'footwear' else 'XS / 3XL'}, продажа дольше")
+    if brand in HIGH_FAKE_RISK_BRANDS and legit.get("light") != "red" and not auth.get("strong_proof"):
+        hint = legit.get("tag_hint") or "Certilogo / Gold Tag"
+        cons.append(f"Высокий риск подделки по бренду — запроси фото бирок: {hint}")
+    elif legit.get("light") == "yellow" and legit.get("tag_hint"):
+        cons.append(f"Проверь оригинальность: {legit['tag_hint']}")
+    if auth.get("seller_type") == "shop":
+        cons.append("Магазин / перекуп — цена обычно уже рыночная")
+    if auth.get("catalog_photo") == 1 and legit.get("light") != "red":
+        cons.append("Фото из каталога (белый студийный фон) — попроси живые фото")
+    if profit is not None and profit <= 0:
+        cons.append(f"Минус по марже: {_fmt_rub(profit)} после всех расходов")
+    elif profit is not None and 0 < profit < 1000:
+        cons.append(f"Тонкая маржа: всего +{_fmt_rub(profit)}")
+    if not brand:
+        cons.append("Бренд не определён — оценка рынка приблизительная")
+    if econ.get("is_auction"):
+        cons.append(f"Аукцион: финальная цена может вырасти ({econ.get('auction_note')})")
+    if (econ.get("sell_days_max") or 0) > 30 and season.get("status") != "off":
+        cons.append(f"Долгая продажа: {econ.get('sell_time_label', '').strip()}")
+
+    return {"pros": pros[:7], "cons": cons[:7]}
 
 
 # ---------------------------------------------------------------------------
@@ -1481,6 +1859,25 @@ def score_against_filter(
     if bargain_hits:
         score += 8
         reasons.append(f"Срочная продажа ({bargain_hits[0]})")
+    # v3.5: незнающий продавец (сленг / вещи родственников / разбор шкафа) — повышенный шанс низкой цены
+    slang_hits = detect_slang(f"{title} {desc}")
+    unknowing_hits = [w for w in UNKNOWING_SELLER_WORDS if w in text]
+    if slang_hits or unknowing_hits:
+        score += 10
+        lbl = slang_hits[0][1] if slang_hits else f"«{unknowing_hits[0]}»"
+        reasons.append(f"Незнающий продавец ({lbl})")
+
+    # v3.5: сезонность
+    season = analysis.get("season") or {}
+    if season.get("score_bonus"):
+        score += int(season["score_bonus"])
+        if season.get("tag"):
+            reasons.append(season["tag"])
+
+    legit = analysis.get("legit") or {}
+    if legit.get("light") == "red" and auth["level"] != "high":
+        score -= 20
+        reasons.append("🔴 " + ", ".join((legit.get("reasons") or [])[:2]))
 
     arb = int((SOURCES.get(src) or {}).get("arb_bonus", 0))
     if arb and detected_brand:
@@ -1520,6 +1917,7 @@ def score_against_filter(
         reasons.insert(0, f"🔥 Весь жир: {fat['fat_reasons'][0] if fat['fat_reasons'] else 'топ-сделка'}")
 
     listing["fake_risk"] = auth["risk"]
+    listing["legit"] = legit.get("light") or ""
     listing["fat_score"] = fat["fat_score"]
     listing["seller_type"] = auth.get("seller_type") or listing.get("seller_type") or ""
 

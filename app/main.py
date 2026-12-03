@@ -51,7 +51,7 @@ async def lifespan(app: FastAPI):
         pass
 
 
-app = FastAPI(title="Auto-Avito — комбайн ресейлера одежды и обуви", version="3.0.0", lifespan=lifespan)
+app = FastAPI(title="Auto-Avito — комбайн ресейлера одежды и обуви", version="3.5.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -72,7 +72,7 @@ def _comm() -> float:
 # ---------------------------------------------------------------------------
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "version": "3.0.0"}
+    return {"status": "ok", "version": "3.5.0"}
 
 
 @app.get("/api/brands")
@@ -349,9 +349,38 @@ async def enrich_listing(lid: int):
         if l.get("price") and full["price"] != l["price"]:
             updates["prev_price"] = l["price"]
         updates["price"] = full["price"]
+    # v3.5: возраст аккаунта / отзывы продавца + проверка главного фото на «каталожность»
+    if full.get("seller_since"):
+        updates["seller_since"] = full["seller_since"]
+    if full.get("seller_reviews") is not None:
+        updates["seller_reviews"] = int(full["seller_reviews"])
+    main_img = updates.get("image_url") or l.get("image_url") or ""
+    if main_img.startswith("http"):
+        res = await asyncio.to_thread(vision.photo_check_url, main_img, 8)
+        if res:
+            updates["image_hash"] = res["image_hash"]
+            updates["catalog_photo"] = res["catalog_photo"]
 
     db.update_listing(lid, updates)
     return db.get_listing(lid, commission_pct=_comm())
+
+
+@app.post("/api/listings/{lid}/photo-check")
+async def photo_check_listing(lid: int):
+    """v3.5: проверка главного фото — студийный белый фон (Poizon/1688/Weidian) или домашнее фото."""
+    l = db.get_listing(lid, commission_pct=_comm())
+    if not l:
+        raise HTTPException(404, "Лот не найден")
+    img = l.get("image_url") or ""
+    if not img.startswith("http"):
+        raise HTTPException(400, "У лота нет фото для проверки")
+    res = await asyncio.to_thread(vision.photo_check_url, img, 8)
+    if not res:
+        raise HTTPException(502, "Не удалось загрузить фото (площадка не отдала картинку)")
+    db.update_listing(lid, {"image_hash": res["image_hash"], "catalog_photo": res["catalog_photo"]})
+    out = db.get_listing(lid, commission_pct=_comm()) or {}
+    out["photo_check"] = res
+    return out
 
 
 @app.delete("/api/listings/{lid}")
@@ -413,7 +442,8 @@ def get_settings():
 def post_settings(payload: dict):
     before = settings.load_settings()
     saved = settings.save_settings(payload)
-    keys = ("commission_pct", "fat_min_profit", "fat_min_roi", "ship_cost_avito", "ship_cost_youla", "ship_cost_meshok")
+    keys = ("commission_pct", "fat_min_profit", "fat_min_roi", "ship_cost_avito", "ship_cost_youla", "ship_cost_meshok",
+            "pvz_cost", "packaging_cost", "season_enabled")
     if any(before.get(k) != saved.get(k) for k in keys):
         # Пороги «Весь жир» / комиссия / пересылка изменились -> пересчитываем сохранённые оценки
         db.recompute_assessments(float(saved.get("commission_pct", 7.0)))
@@ -470,9 +500,10 @@ def _find_matches_by_hash(
 ):
     comm = _comm()
     items = db.list_listings(filter_id=filter_id, limit=limit, commission_pct=comm)
-    newly_hashed = vision.batch_compute_hashes(items, max_workers=8)
-    for lid, h_val in newly_hashed.items():
-        db.update_listing(lid, {"image_hash": h_val})
+    checked = vision.batch_photo_check(items, max_workers=8)
+    newly_hashed = {lid: r["image_hash"] for lid, r in checked.items()}
+    for lid, r in checked.items():
+        db.update_listing(lid, {"image_hash": r["image_hash"], "catalog_photo": r["catalog_photo"]})
 
     matches = []
     scanned = 0
@@ -555,9 +586,9 @@ async def similar_photos_for_listing(lid: int, threshold: int = 12):
 async def recompute_hashes(limit: int = 300):
     def _work():
         items = db.list_listings(limit=limit, commission_pct=_comm())
-        computed = vision.batch_compute_hashes(items, max_workers=8)
-        for lid, h in computed.items():
-            db.update_listing(lid, {"image_hash": h})
+        computed = vision.batch_photo_check(items, max_workers=8)
+        for lid, r in computed.items():
+            db.update_listing(lid, {"image_hash": r["image_hash"], "catalog_photo": r["catalog_photo"]})
         return {"done": len(computed), "remaining": db.count_listings_without_hash()}
 
     return await asyncio.to_thread(_work)

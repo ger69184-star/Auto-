@@ -234,6 +234,61 @@ function rememberListings(items) {
   items.forEach((it) => listingsById.set(String(it.id), it));
 }
 
+// ---------------------------------------------------------------------------
+// v3.5 Smart Analyst: светофор легитности, сезонность, Decision Explainer, пробив фото
+// ---------------------------------------------------------------------------
+const LEGIT_META = {
+  red: { cls: "legit-red", icon: "🔴", text: "Паль?" },
+  yellow: { cls: "legit-yellow", icon: "🟡", text: "Проверить" },
+  green: { cls: "legit-green", icon: "🟢", text: "Легит" },
+};
+
+function legitBadgeHtml(l) {
+  const m = LEGIT_META[l.legit];
+  if (!m) return "";
+  const tip = [l.legit_label, ...(l.legit_reasons || []), l.tag_hint ? `Запроси: ${l.tag_hint}` : ""].filter(Boolean).join(" · ");
+  return `<span class="legit-badge ${m.cls}" title="${esc(tip)}">${m.icon} ${m.text}</span>`;
+}
+
+function seasonBadgeHtml(l) {
+  const s = l.season || {};
+  if (!s.tag) return "";
+  const cls = s.status === "in" ? "season-in" : s.status === "pre" ? "season-pre" : s.freeze ? "season-freeze" : "season-off";
+  return `<span class="season-badge ${cls}" title="${esc(s.note || "")}">${esc(s.tag)}</span>`;
+}
+
+function verdictHtml(v, limit) {
+  if (!v || (!(v.pros || []).length && !(v.cons || []).length)) return "";
+  const n = limit || 99;
+  const pros = (v.pros || []).slice(0, n).map((x) => `<li>${esc(x)}</li>`).join("");
+  const cons = (v.cons || []).slice(0, n).map((x) => `<li>${esc(x)}</li>`).join("");
+  return `<div class="verdict">
+    ${pros ? `<div class="verdict-col pros"><div class="verdict-h">✅ ЗА</div><ul>${pros}</ul></div>` : ""}
+    ${cons ? `<div class="verdict-col cons"><div class="verdict-h">⚠️ ПРОТИВ</div><ul>${cons}</ul></div>` : ""}
+  </div>`;
+}
+
+function lensLinks(imgUrl) {
+  if (!imgUrl || !/^https?:/i.test(imgUrl)) return null;
+  const u = encodeURIComponent(imgUrl);
+  return {
+    google: `https://lens.google.com/uploadbyurl?url=${u}`,
+    yandex: `https://yandex.ru/images/search?rpt=imageview&url=${u}`,
+  };
+}
+
+function lensMenuHtml(imgUrl) {
+  const links = lensLinks(imgUrl);
+  if (!links) return "";
+  return `<details class="lens-menu">
+    <summary class="btn sm" title="Найти это фото в интернете: если оно с Poizon/1688/Weidian или сайта бренда — это каталожная картинка перекупа">🔍 Пробить фото</summary>
+    <div class="lens-pop">
+      <a href="${esc(links.google)}" target="_blank" rel="noopener">Google Lens ↗</a>
+      <a href="${esc(links.yandex)}" target="_blank" rel="noopener">Яндекс Картинки ↗</a>
+    </div>
+  </details>`;
+}
+
 function cardHtml(l) {
   const imgs = l.images && l.images.length ? l.images : (l.image_url ? [l.image_url] : []);
   const img = imgs.length
@@ -293,6 +348,11 @@ function cardHtml(l) {
   const fakeBadge = ["high", "medium"].includes(l.fake_level)
     ? `<span class="fake-badge ${esc(l.fake_level)}" title="${esc((l.fake_flags || []).join(" · "))}">${l.fake_level === "high" ? "🚩 Риск пали" : "⚠️ Проверить"} ${l.fake_risk}%</span>`
     : "";
+  // v3.5: светофор легитности, сезон, «ЗА / ПРОТИВ», пробив фото
+  const legitBadge = legitBadgeHtml(l);
+  const seasonBadge = seasonBadgeHtml(l);
+  const verdictBlock = verdictHtml(l.verdict, 3);
+  const lensMenu = lensMenuHtml(imgs[0] || "");
   const valueTags = (l.value_tags || []).slice(0, 1)
     .map((t) => `<span class="value-badge" title="Поправка цены за линейку / материал (×${l.value_mult || 1})">💎 ${esc(t)}</span>`).join("");
   const fatRibbon = l.is_fat ? `<span class="fat-ribbon" title="${esc((l.fat_reasons || []).join(" · "))}">🔥 ЖИР ${l.fat_score}</span>` : "";
@@ -321,6 +381,7 @@ function cardHtml(l) {
       <div class="meta-row">
         ${srcBadge}
         ${auctionBadge}
+        ${legitBadge}
         ${fakeBadge}
       </div>
       ${titleEl}
@@ -332,6 +393,7 @@ function cardHtml(l) {
       <div class="meta-row">
         ${condBadge}
         ${sellBadge}
+        ${seasonBadge}
       </div>
       <div class="meta-row">
         ${brand}
@@ -344,7 +406,7 @@ function cardHtml(l) {
         ${locParts ? `<span class="loc-line">${esc(locParts)}</span>` : ""}
       </div>
       ${desc}
-      ${reasons ? `<ul class="reasons">${reasons}</ul>` : ""}
+      ${verdictBlock || (reasons ? `<ul class="reasons">${reasons}</ul>` : "")}
       <input class="note-input" type="text" placeholder="Заметка (бирка, замеры, торг…)" value="${esc(l.note)}" data-note="${l.id}" />
       <div class="card-actions">
         <button type="button" class="btn sm" data-inspect="${l.id}" title="Галерея бирок, состояние и точная маржа">🔍 Осмотр</button>
@@ -352,6 +414,7 @@ function cardHtml(l) {
         <button type="button" class="btn sm amber ${status === "watch" ? "is-active" : ""}" data-act="watch">⭐ Торг</button>
         <button type="button" class="btn sm purple ${status === "bought" ? "is-active" : ""}" data-act="bought" title="Отметить как выкупленное">🛒 Закуп</button>
         <button type="button" class="btn sm red ${status === "fake" ? "is-active" : ""}" data-act="fake">✕ Паль</button>
+        ${lensMenu}
       </div>
     </div>
   </article>`;
@@ -515,6 +578,9 @@ function renderInspectModal(l) {
       <div class="header-actions" style="margin-top:12px">
         <button type="button" class="btn sm primary" id="ins-enrich-btn">🔎 Догрузить все фото и описание с ${esc(l.source_label || "площадки")}</button>
         <button type="button" class="btn sm" id="ins-find-dups">📷 Искать дубли по этому фото</button>
+        <button type="button" class="btn sm" id="ins-photo-check" title="Белый студийный фон по краям = фото из каталога Poizon/1688/Weidian">🧪 Каталожное фото?</button>
+        ${lensLinks(curImg) ? `<a class="btn sm" href="${esc(lensLinks(curImg).google)}" target="_blank" rel="noopener">🔍 Пробить: Google Lens ↗</a>
+        <a class="btn sm" href="${esc(lensLinks(curImg).yandex)}" target="_blank" rel="noopener">🔍 Пробить: Яндекс ↗</a>` : ""}
         ${l.url ? `<a class="btn sm" href="${esc(l.url)}" target="_blank" rel="noopener">Открыть: ${esc(l.source_label || "площадка")} ↗</a>` : ""}
       </div>
     </div>
@@ -531,12 +597,17 @@ function renderInspectModal(l) {
       <div class="meta-row">
         <span class="src-badge src-${esc(l.source || "avito")}">${(SOURCE_META[l.source] || {}).emoji || ""} ${esc(l.source_label || "Avito")}</span>
         ${l.deal_type === "auction" ? `<span class="auction-badge">🔨 Аукцион${l.bids ? ` · ставок: ${l.bids}` : ""}</span>` : ""}
-        ${l.ship_cost ? `<span class="tag">🚚 Пересылка ~${fmtPrice(l.ship_cost)}</span>` : ""}
+        ${l.inbound_cost ? `<span class="tag" title="${l.ship_cost ? "Пересылка с площадки" : "Доставка до вашего ПВЗ (Настройки)"}">🚚 Доставка ~${fmtPrice(l.inbound_cost)}</span>` : ""}
+        ${l.packaging_cost ? `<span class="tag">📦 Упаковка ~${fmtPrice(l.packaging_cost)}</span>` : ""}
+        ${seasonBadgeHtml(l)}
         ${(l.value_tags || []).map((t) => `<span class="value-badge">💎 ${esc(t)}</span>`).join("")}
       </div>
       ${l.auction_note ? `<div class="muted">🔨 ${esc(l.auction_note)}</div>` : ""}
       ${l.is_fat ? `<div class="fat-reasons"><b>🔥 Весь жир · ${l.fat_score}/100</b><br>${(l.fat_reasons || []).map(esc).join(" · ")}</div>` : ""}
       ${["high", "medium"].includes(l.fake_level) ? `<div class="fat-reasons" style="border-color:rgba(239,68,68,.4);background:rgba(239,68,68,.06)"><b>${l.fake_level === "high" ? "🚩" : "⚠️"} Риск подделки ${l.fake_risk}%</b><br>${(l.fake_flags || []).map(esc).join(" · ") || "Проверьте бирки, швы и фото"}</div>` : ""}
+      ${l.legit ? `<div class="legit-box ${(LEGIT_META[l.legit] || {}).cls || ""}"><b>${esc(l.legit_label || "")}</b>${(l.legit_reasons || []).length ? `<br>${l.legit_reasons.map(esc).join(" · ")}` : ""}${l.tag_hint ? `<br>🏷️ Запроси у продавца: <b>${esc(l.tag_hint)}</b>` : ""}${l.catalog_photo === 1 ? "<br>🧪 Главное фото — каталожное (белый студийный фон)" : l.catalog_photo === 0 ? "<br>🏠 Главное фото — домашнее" : ""}${l.account_months != null ? `<br>👤 Аккаунту: ${l.account_months < 12 ? `${l.account_months} мес.` : `${Math.floor(l.account_months / 12)} г.`}${l.seller_reviews >= 0 ? ` · отзывов: ${l.seller_reviews}` : ""}` : ""}</div>` : ""}
+      ${l.condition_downgraded ? `<div class="muted">🔁 ${esc(l.condition_downgraded)}</div>` : ""}
+      ${verdictHtml(l.verdict)}
 
       ${l.location ? `<div class="muted">📍 ${esc(l.location)} ${l.posted_at ? "· " + esc(l.posted_at) : ""}</div>` : ""}
 
@@ -703,6 +774,23 @@ function renderInspectModal(l) {
     }
   });
 
+  document.getElementById("ins-photo-check").addEventListener("click", async (ev) => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    btn.textContent = "🧪 Проверяю фото…";
+    try {
+      const updated = await api("POST", `/api/listings/${l.id}/photo-check`);
+      listingsById.set(String(l.id), updated);
+      renderInspectModal(updated);
+      loadFeed();
+      toast(updated.catalog_photo === 1 ? "🧪 Фото похоже на каталожное (белый студийный фон) — попросите живые фото" : "🏠 Фото выглядит домашним");
+    } catch (err) {
+      toast(err.message, true);
+      btn.disabled = false;
+      btn.textContent = "🧪 Каталожное фото?";
+    }
+  });
+
   document.getElementById("ins-find-dups").addEventListener("click", async () => {
     document.getElementById("inspect-modal").classList.add("hidden");
     switchTab("photo");
@@ -736,14 +824,16 @@ function updateCalcPreview(l, sellPrice, prepCost) {
   const el = document.getElementById("ins-calc-output");
   if (!el) return;
   const buyPrice = l.expected_buy || l.price || 0;
-  const ship = Number(l.ship_cost || 0);
+  // v3.5: входящая доставка (пересылка площадки или ПВЗ) + упаковка
+  const ship = Number(l.inbound_cost ?? l.ship_cost ?? 0);
+  const pack = Number(l.packaging_cost || 0);
   if (!buyPrice || !sellPrice) {
     el.innerHTML = `<span class="muted">Введите ожидаемую цену перепродажи для точного расчёта чистой прибыли и срока экспозиции.</span>`;
     return;
   }
   const commRub = Math.round(sellPrice * (commissionPct / 100));
   const net = sellPrice - commRub;
-  const totalIn = buyPrice + prepCost + ship;
+  const totalIn = buyPrice + prepCost + ship + pack;
   const profit = net - totalIn;
   const roi = totalIn > 0 ? Math.round((profit / totalIn) * 100) : 0;
   const color = profit > 0 ? "var(--green)" : "var(--red)";
@@ -752,7 +842,7 @@ function updateCalcPreview(l, sellPrice, prepCost) {
 
   el.innerHTML = `
     <div class="muted">
-      ${l.deal_type === "auction" && buyPrice !== l.price ? `Ожид. выкуп на аукционе: <b>${fmtPrice(buyPrice)}</b> · ` : ""}Закуп + уход${ship ? " + пересылка" : ""}: <b>${fmtPrice(totalIn)}</b> · Комиссия (${commissionPct}%): <b>−${fmtPrice(commRub)}</b> · На руки: <b>${fmtPrice(net)}</b>
+      ${l.deal_type === "auction" && buyPrice !== l.price ? `Ожид. выкуп на аукционе: <b>${fmtPrice(buyPrice)}</b> · ` : ""}Закуп + уход${ship ? ` + доставка ${fmtPrice(ship)}` : ""}${pack ? ` + упаковка ${fmtPrice(pack)}` : ""}: <b>${fmtPrice(totalIn)}</b> · Комиссия (${commissionPct}%): <b>−${fmtPrice(commRub)}</b> · На руки: <b>${fmtPrice(net)}</b>
     </div>
     <div class="calc-kpi-row">
       <span>Чистая маржа: <span style="color:${color}">${sign}${fmtPrice(profit)} (${sign}${roi}% ROI)</span></span>
@@ -1726,6 +1816,10 @@ async function loadSettings() {
     document.getElementById("set-fat-profit").value = s.fat_min_profit ?? 4000;
     document.getElementById("set-fat-roi").value = s.fat_min_roi ?? 40;
     document.getElementById("set-hide-fake").checked = !!s.hide_high_fake;
+    document.getElementById("set-pvz-cost").value = s.pvz_cost ?? 180;
+    document.getElementById("set-packaging-cost").value = s.packaging_cost ?? 30;
+    document.getElementById("set-season").checked = s.season_enabled !== false;
+    document.getElementById("set-photo-check").checked = s.photo_check_scan !== false;
     fatSettings = { fat_min_profit: s.fat_min_profit ?? 4000, fat_min_roi: s.fat_min_roi ?? 40 };
     if (s.hide_high_fake && !hideFakesFeed) {
       hideFakesFeed = true;
@@ -1734,6 +1828,14 @@ async function loadSettings() {
   } catch (e) {
     toast(e.message, true);
   }
+}
+
+// Пустое поле -> значение по умолчанию, но «0» — это осознанный ноль (а не «по умолчанию»)
+function numOr(raw, def) {
+  const v = String(raw ?? "").trim();
+  if (v === "") return def;
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 0 ? n : def;
 }
 
 document.getElementById("save-settings").addEventListener("click", async () => {
@@ -1752,12 +1854,16 @@ document.getElementById("save-settings").addEventListener("click", async () => {
     proxies: document.getElementById("set-proxies").value.split("\n").map((x) => x.trim()).filter(Boolean),
     blocked_sellers: document.getElementById("set-blocked-sellers").value.split("\n").map((x) => x.trim()).filter(Boolean),
     sources_enabled: ALL_SOURCES.filter((k) => document.getElementById(`set-src-${k}`).checked),
-    ship_cost_avito: Number(document.getElementById("set-ship-avito").value) || 0,
+    ship_cost_avito: numOr(document.getElementById("set-ship-avito").value, 0),
     ship_cost_youla: Number(document.getElementById("set-ship-youla").value) || 0,
     ship_cost_meshok: Number(document.getElementById("set-ship-meshok").value) || 0,
     fat_min_profit: Number(document.getElementById("set-fat-profit").value) || 4000,
     fat_min_roi: Number(document.getElementById("set-fat-roi").value) || 40,
     hide_high_fake: document.getElementById("set-hide-fake").checked,
+    pvz_cost: numOr(document.getElementById("set-pvz-cost").value, 180),
+    packaging_cost: numOr(document.getElementById("set-packaging-cost").value, 30),
+    season_enabled: document.getElementById("set-season").checked,
+    photo_check_scan: document.getElementById("set-photo-check").checked,
   };
   if (!payload.sources_enabled.length) {
     toast("Оставьте включённой хотя бы одну площадку", true);

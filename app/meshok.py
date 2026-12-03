@@ -29,6 +29,7 @@ from app.common import (
     jsonld_offer_price,
     jsonld_products,
     make_soup,
+    parse_seller_meta,
     price_from_text,
 )
 from app.config import MESHOK_BASE
@@ -467,6 +468,7 @@ def parse_item_html(html: str, url: str) -> Optional[dict]:
         "deal_type": deal_type,
         "bids": bids,
         "size": size.upper() if size and len(size) <= 8 else "",
+        **parse_seller_meta(full_text),
     }
     return enrich_item(item)
 

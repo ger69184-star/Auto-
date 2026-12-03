@@ -76,6 +76,9 @@ CREATE TABLE IF NOT EXISTS listings (
     condition_manual INTEGER DEFAULT 0,
     clone_count     INTEGER DEFAULT 1,
     seller_type     TEXT DEFAULT '',
+    seller_since    TEXT DEFAULT '',
+    seller_reviews  INTEGER DEFAULT -1,
+    catalog_photo   INTEGER DEFAULT -1,
     status          TEXT DEFAULT 'new',
     note            TEXT DEFAULT '',
     created_at      TEXT DEFAULT (datetime('now')),
@@ -177,6 +180,9 @@ def init_db() -> None:
             ("listings", "condition_manual", "INTEGER DEFAULT 0"),
             ("listings", "clone_count", "INTEGER DEFAULT 1"),
             ("listings", "seller_type", "TEXT DEFAULT ''"),
+            ("listings", "seller_since", "TEXT DEFAULT ''"),
+            ("listings", "seller_reviews", "INTEGER DEFAULT -1"),
+            ("listings", "catalog_photo", "INTEGER DEFAULT -1"),
             ("scan_logs", "fat_count", "INTEGER DEFAULT 0"),
             ("scan_logs", "sources", "TEXT DEFAULT ''"),
         )
@@ -413,7 +419,7 @@ def _find_existing(conn: sqlite3.Connection, source: str, external_id: str, url:
     cols = (
         "id, price, prev_price, target_price, prep_cost, condition_grade, "
         "image_hash, images, description, params, size, brand, seller, seller_rating, has_delivery, "
-        "condition_manual"
+        "condition_manual, seller_type, seller_since, seller_reviews, catalog_photo"
     )
     if external_id:
         row = conn.execute(
@@ -444,6 +450,7 @@ def _resolve_condition(d: dict) -> dict:
         d.get("description") or "",
         d.get("params") or "",
         nuances=d.get("nuances") if isinstance(d.get("nuances"), list) else None,
+        price=d.get("price"),
     )
     if saved_grade in CONDITION_GRADES and int(d.get("condition_manual") or 0):
         info = dict(CONDITION_GRADES[saved_grade])
@@ -493,6 +500,17 @@ def _hydrate_listing(row: sqlite3.Row | dict, commission_pct: float = 7.0, cfg: 
     d["is_fat"] = fat["is_fat"]
     d["fat_score"] = fat["fat_score"]
     d["fat_reasons"] = fat["fat_reasons"]
+    # v3.5: сезон, светофор легитности, «ЗА / ПРОТИВ»
+    if cond.get("downgraded"):
+        d["condition_downgraded"] = cond["downgraded"]
+    d["season"] = {k: analysis["season"].get(k) for k in ("status", "tag", "note", "freeze", "profile_label", "until")}
+    legit = analysis["legit"]
+    d["legit"] = legit["light"]
+    d["legit_label"] = legit["label"]
+    d["legit_reasons"] = legit["reasons"]
+    d["tag_hint"] = legit.get("tag_hint") or ""
+    d["verdict"] = analysis["verdict"]
+    d["account_months"] = auth.get("account_months")
     return d
 
 
@@ -502,6 +520,15 @@ def _load_cfg() -> dict:
         return settings.load_settings()
     except Exception:
         return {}
+
+
+def _int_or(v, default: int) -> int:
+    if v is None or v == "":
+        return default
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return default
 
 
 def upsert_listing(data: dict) -> tuple[int, bool]:
@@ -536,6 +563,11 @@ def upsert_listing(data: dict) -> tuple[int, bool]:
             seller_val = data.get("seller") or existing["seller"] or ""
             rating_val = data.get("seller_rating") or existing["seller_rating"] or ""
             deliv_val = 1 if (data.get("has_delivery") or existing["has_delivery"]) else 0
+            since_val = data.get("seller_since") or existing["seller_since"] or ""
+            reviews_val = _int_or(data.get("seller_reviews"), _int_or(existing["seller_reviews"], -1))
+            catalog_val = _int_or(data.get("catalog_photo"), _int_or(existing["catalog_photo"], -1))
+            if data.get("image_hash") and existing["image_hash"] and data.get("image_hash") != existing["image_hash"] and data.get("catalog_photo") is None:
+                catalog_val = -1  # сменилось главное фото — каталожность пересчитаем
             # Ручной грейд пользователя сохраняем, авто-грейд — обновляем свежей оценкой
             if int(existing["condition_manual"] or 0):
                 cond_val = existing["condition_grade"] or ""
@@ -558,7 +590,8 @@ def upsert_listing(data: dict) -> tuple[int, bool]:
                     brand=?, category=?, size=?, url=?, image_url=?, images=?, image_hash=?,
                     location=?, seller=?, seller_rating=?, has_delivery=?, posted_at=?,
                     score=?, reasons=?, nuances=?, filter_id=COALESCE(?, filter_id),
-                    deal_type=?, bids=?, fake_risk=?, fat_score=?, clone_count=?, seller_type=?, updated_at=?
+                    deal_type=?, bids=?, fake_risk=?, fat_score=?, clone_count=?, seller_type=?,
+                    seller_since=?, seller_reviews=?, catalog_photo=?, updated_at=?
                 WHERE id=?
                 """,
                 (
@@ -589,7 +622,10 @@ def upsert_listing(data: dict) -> tuple[int, bool]:
                     int(data.get("fake_risk") or 0),
                     int(data.get("fat_score") or 0),
                     int(data.get("clone_count") or 1),
-                    data.get("seller_type") or "",
+                    data.get("seller_type") or existing["seller_type"] or "",
+                    since_val,
+                    reviews_val,
+                    catalog_val,
                     _now(),
                     existing["id"],
                 ),
@@ -604,9 +640,10 @@ def upsert_listing(data: dict) -> tuple[int, bool]:
                  target_price, prep_cost, condition_grade, currency, brand, category, size, url,
                  image_url, images, image_hash, location, seller, seller_rating, has_delivery,
                  posted_at, score, reasons, nuances, deal_type, bids, fake_risk, fat_score,
-                 clone_count, seller_type, condition_manual, status, updated_at)
+                 clone_count, seller_type, seller_since, seller_reviews, catalog_photo,
+                 condition_manual, status, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?, ?, 0, 'new', ?)
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'new', ?)
             """,
             (
                 data.get("filter_id"),
@@ -641,6 +678,9 @@ def upsert_listing(data: dict) -> tuple[int, bool]:
                 int(data.get("fat_score") or 0),
                 int(data.get("clone_count") or 1),
                 data.get("seller_type") or "",
+                data.get("seller_since") or "",
+                _int_or(data.get("seller_reviews"), -1),
+                _int_or(data.get("catalog_photo"), -1),
                 _now(),
             ),
         )
@@ -737,7 +777,8 @@ def list_listings(
         if fat_only:
             out = [x for x in out if x.get("is_fat")]
         if hide_fakes:
-            out = [x for x in out if x.get("fake_level") != "high"]
+            # v3.5: при включённом фильтре прячем всё «красное» (стоп-фразы, каталожные фото, высокий риск)
+            out = [x for x in out if x.get("fake_level") != "high" and x.get("legit") != "red"]
 
         if sort == "profit":
             out.sort(key=lambda x: (x.get("est_profit") is not None, x.get("est_profit") or -999999), reverse=True)
@@ -793,7 +834,7 @@ def update_listing(lid: int, data: dict) -> bool:
             "target_price", "prep_cost", "condition_grade", "title", "description",
             "params", "image_url", "images", "image_hash", "seller", "seller_rating",
             "has_delivery", "nuances", "filter_id", "deal_type", "bids", "location",
-            "fake_risk", "fat_score", "seller_type",
+            "fake_risk", "fat_score", "seller_type", "seller_since", "seller_reviews", "catalog_photo",
         }
         fields = {}
         for k, v in data.items():

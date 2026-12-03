@@ -4,6 +4,7 @@
 при запуске из start.bat автоматически открывает браузер на http://localhost:8000.
 """
 import os
+import socket
 import sys
 import threading
 import time
@@ -30,8 +31,19 @@ def _setup_windows_console() -> bool:
     return False
 
 
-def _open_browser_later(url: str) -> None:
-    time.sleep(1.5)
+def _port_busy(port: int) -> bool:
+    """True, если порт уже занят (например, Auto-Avito уже открыт в другом окне)."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(0.5)
+        return s.connect_ex(("127.0.0.1", port)) == 0
+
+
+def _open_browser_later(url: str, port: int) -> None:
+    # v3.5: открываем браузер, когда сервер реально начал слушать порт (а не через фиксированные 1.5 с)
+    for _ in range(60):
+        if _port_busy(port):
+            break
+        time.sleep(0.25)
     try:
         webbrowser.open(url)
     except Exception:
@@ -43,13 +55,22 @@ if __name__ == "__main__":
     port = int(os.getenv("PORT", "8000"))
     url = f"http://localhost:{port}"
 
+    if _port_busy(port):
+        print("=" * 60)
+        print(f"  Порт {port} уже занят — похоже, Auto-Avito уже запущен.")
+        print(f"  Открываю {url}. Чтобы запустить на другом порту: set PORT=8010")
+        print("=" * 60)
+        if os.getenv("AUTO_OPEN_BROWSER", "0") == "1":
+            webbrowser.open(url)
+        sys.exit(0)
+
     print("=" * 60)
-    print(f"  Auto-Avito запущен -> {url}")
+    print(f"  Auto-Avito 3.5 Smart Analyst запущен -> {url}")
     print("  Не закрывайте это окно во время работы с приложением.")
     print("=" * 60)
 
     if os.getenv("AUTO_OPEN_BROWSER", "0") == "1":
-        threading.Thread(target=_open_browser_later, args=(url,), daemon=True).start()
+        threading.Thread(target=_open_browser_later, args=(url, port), daemon=True).start()
 
     uvicorn.run(
         "app.main:app",

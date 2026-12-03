@@ -30,6 +30,7 @@ from app.common import (
     jsonld_offer_price,
     jsonld_products,
     make_soup,
+    parse_seller_meta,
     price_from_text,
 )
 from app.config import YOULA_BASE, normalize_region
@@ -568,6 +569,7 @@ def parse_item_html(html: str, url: str) -> Optional[dict]:
         "bids": 0,
         "size": size.upper() if size and len(size) <= 8 else "",
         "category_hint": _category_hint(info.get("cat") or "", info.get("sub")),
+        **parse_seller_meta(full_text),
     }
     return enrich_item(item)
 

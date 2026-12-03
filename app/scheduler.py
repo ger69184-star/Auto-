@@ -7,16 +7,16 @@ import logging
 import time
 from datetime import datetime, timezone
 
-from app import db, settings
+from app import db, settings, vision
 from app.avito import reset_all_engines
-from app.config import SOURCES, normalize_sources
+from app.config import HIGH_FAKE_RISK_BRANDS, SOURCES, normalize_sources
 from app.matcher import score_against_filter
 from app.scanner import filter_to_params, scan_marketplaces
 
 log = logging.getLogger("scheduler")
 
 SCAN_TIMEOUT_SEC = 170.0
-STUCK_AFTER_SEC = 185.0
+STUCK_AFTER_SEC = 240.0  # скан (170 с) + проверка фото и сохранение
 
 STATE = {
     "running": False,
@@ -87,6 +87,13 @@ def store_items_for_filter(items: list[dict], f: dict | None = None) -> tuple[in
     fid = f["id"] if f and f.get("id") else None
     cfg = settings.load_settings()
     comm = float(cfg.get("commission_pct", 7.0) or 7.0)
+
+    # v3.5: проверяем главное фото хайп-брендов на «каталожность» (белый студийный фон Poizon/1688)
+    if cfg.get("photo_check_scan", True):
+        try:
+            vision.check_items_inplace(items, limit=24, max_workers=10, only_brands=HIGH_FAKE_RISK_BRANDS)
+        except Exception as e:  # noqa: BLE001
+            log.info("Проверка фото пропущена: %s", e)
 
     for raw in items:
         score, reasons, passed = score_against_filter(raw, f, commission_pct=comm, cfg=cfg)

@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Auto-Avito 3.0 — Avito · Юла · Мешок · комбайн ресейлера</title>
+  <title>Auto-Avito 3.5 Smart Analyst — Avito · Юла · Мешок · комбайн ресейлера</title>
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
@@ -14,7 +14,7 @@
         <div class="brand-left">
           <div class="logo-mark">A</div>
           <div class="logo-texts">
-            <div class="logo-title">Auto-Avito <span class="ver-tag">3.0</span></div>
+            <div class="logo-title">Auto-Avito <span class="ver-tag">3.5</span></div>
             <div class="logo-sub">Avito · Юла · Мешок</div>
           </div>
         </div>
@@ -241,7 +241,7 @@
               </div>
               <button type="button" id="toggle-fat-feed" class="chip-toggle fat" title="Только «🔥 Весь жир» — крупная маржа, высокий ROI, низкий риск пали">🔥 Жир</button>
               <button type="button" id="toggle-auction-feed" class="chip-toggle" title="Только аукционы (Мешок)">🔨 Аукционы</button>
-              <button type="button" id="toggle-nofake-feed" class="chip-toggle" title="Скрыть лоты с высоким риском подделки">🛡️ Без пали</button>
+              <button type="button" id="toggle-nofake-feed" class="chip-toggle" title="Скрыть 🔴 красные лоты: высокий риск подделки, стоп-фразы перекупов, каталожные фото">🛡️ Без пали</button>
               <button type="button" id="toggle-delivery-feed" class="chip-toggle" title="Показать лоты с доставкой">📦 Доставка</button>
               <button type="button" id="toggle-drop-feed" class="chip-toggle" title="Показать лоты, где продавец снизил цену">📉 Скидка</button>
             </div>
@@ -464,9 +464,9 @@
             <div class="panel form-stack">
               <h3 class="section-title">Площадки и «🔥 Весь жир»</h3>
               <div class="src-settings">
-                <label class="check-card"><input type="checkbox" id="set-src-avito" /><div><div class="check-title">🟢 Avito</div><div class="muted">Пересылка к вам, ₽: <input id="set-ship-avito" class="mini-input" type="number" min="0" step="50" /></div></div></label>
-                <label class="check-card"><input type="checkbox" id="set-src-youla" /><div><div class="check-title">🟣 Юла</div><div class="muted">Пересылка к вам, ₽: <input id="set-ship-youla" class="mini-input" type="number" min="0" step="50" /></div></div></label>
-                <label class="check-card"><input type="checkbox" id="set-src-meshok" /><div><div class="check-title">🟠 Мешок</div><div class="muted">Пересылка к вам, ₽: <input id="set-ship-meshok" class="mini-input" type="number" min="0" step="50" /></div></div></label>
+                <div class="check-card"><input type="checkbox" id="set-src-avito" /><div><label class="check-title" for="set-src-avito">🟢 Avito</label><div class="muted"><label for="set-ship-avito">Своя пересылка, ₽ (0 = доставка до ПВЗ ниже):</label> <input id="set-ship-avito" class="mini-input" type="number" min="0" step="50" /></div></div></div>
+                <div class="check-card"><input type="checkbox" id="set-src-youla" /><div><label class="check-title" for="set-src-youla">🟣 Юла</label><div class="muted"><label for="set-ship-youla">Пересылка к вам, ₽:</label> <input id="set-ship-youla" class="mini-input" type="number" min="0" step="50" /></div></div></div>
+                <div class="check-card"><input type="checkbox" id="set-src-meshok" /><div><label class="check-title" for="set-src-meshok">🟠 Мешок</label><div class="muted"><label for="set-ship-meshok">Пересылка к вам, ₽:</label> <input id="set-ship-meshok" class="mini-input" type="number" min="0" step="50" /></div></div></div>
               </div>
               <div class="form-grid-2">
                 <div class="field">
@@ -481,8 +481,35 @@
               <label class="check-card">
                 <input type="checkbox" id="set-hide-fake" />
                 <div>
-                  <div class="check-title">Скрывать лоты с высоким риском подделки по умолчанию</div>
-                  <div class="muted">Цена «слишком хороша», размерные ряды, магазинные маркеры без доказательств оригинала</div>
+                  <div class="check-title">Скрывать 🔴 «красные» лоты по умолчанию (фильтр «🛡️ Без пали»)</div>
+                  <div class="muted">Стоп-фразы перекупов (1:1, фабричный Китай, «пиши размер в лс»), новый аккаунт + дешёвый хайп-бренд, «новое с биркой» дешевле 15% ритейла, каталожные фото</div>
+                </div>
+              </label>
+
+              <h3 class="section-title">💸 Полная экономика сделки и сезонность (v3.5)</h3>
+              <div class="form-grid-2">
+                <div class="field">
+                  <label for="set-pvz-cost">Доставка купленной вещи до ПВЗ, ₽</label>
+                  <input id="set-pvz-cost" type="number" min="0" max="3000" step="10" />
+                </div>
+                <div class="field">
+                  <label for="set-packaging-cost">Упаковка для отправки покупателю, ₽</label>
+                  <input id="set-packaging-cost" type="number" min="0" max="1000" step="5" />
+                </div>
+              </div>
+              <div class="muted">Входят во «Всего вложено», чистую маржу и ROI. ПВЗ считается, если у площадки нет своей пересылки.</div>
+              <label class="check-card">
+                <input type="checkbox" id="set-season" />
+                <div>
+                  <div class="check-title">Учитывать сезонность (🔥 в сезон / 📈 предсезонье / ❄️ несезон)</div>
+                  <div class="muted">Пуховик в декабре продаётся в 1.25× быстрее, шорты — замораживают деньги до весны</div>
+                </div>
+              </label>
+              <label class="check-card">
+                <input type="checkbox" id="set-photo-check" />
+                <div>
+                  <div class="check-title">Проверять главное фото хайп-брендов при скане</div>
+                  <div class="muted">Белый студийный фон по краям (RGB &gt; 245) = фото из каталога Poizon / 1688 / Weidian → 🔴</div>
                 </div>
               </label>
 

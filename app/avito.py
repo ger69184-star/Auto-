@@ -47,7 +47,7 @@ from app.fetcher import (
     is_genuine_empty_search_html,
     reset_http_session,
 )
-from app.common import collapse_clones, enrich_and_filter, enrich_item, price_from_text
+from app.common import collapse_clones, enrich_and_filter, enrich_item, parse_seller_meta, price_from_text
 from app.fetcher import looks_hard_blocked
 from app.matcher import (
     CLOTHING_KEYWORDS,
@@ -1103,6 +1103,15 @@ def fetch_avito_item(url: str) -> Optional[dict]:
     seller = _clean_text(soup.select_one('[data-marker="seller-info/name"]'))
     seller_rating = _clean_text(soup.select_one('[data-marker="seller-rating/score"]'))
     has_delivery = bool(soup.select_one('[data-marker*="delivery"]'))
+    # v3.5: возраст аккаунта и число отзывов продавца — для светофора легитности
+    seller_box = (
+        soup.select_one('[data-marker="item-view/seller-info"]')
+        or soup.select_one('[data-marker*="seller-info"]')
+        or soup.select_one('[class*="seller-info"]')
+    )
+    meta = parse_seller_meta(seller_box.get_text(" ", strip=True) if seller_box else "")
+    if not meta:
+        meta = parse_seller_meta(soup.get_text(" ", strip=True)[:20000])
 
     item = {
         "source": "avito",
@@ -1120,6 +1129,7 @@ def fetch_avito_item(url: str) -> Optional[dict]:
         "has_delivery": has_delivery,
         "posted_at": "",
         "image_hash": "",
+        **meta,
     }
     return enrich_item(item)
 

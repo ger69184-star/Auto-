@@ -299,7 +299,7 @@ class AutoAvitoFullTest(unittest.TestCase):
 
         try:
             r = requests.get(f"{base_url}/api/health", timeout=5)
-            self.assertEqual(r.json()["version"], "3.0.0")
+            self.assertEqual(r.json()["version"], "3.5.0")
 
             r_brands = requests.get(f"{base_url}/api/brands", timeout=5).json()
             self.assertIn("Raf Simons", r_brands["brands"])
@@ -352,8 +352,12 @@ class AutoAvitoFullTest(unittest.TestCase):
                 json={"target_price": 20000, "prep_cost": 1000, "condition_grade": "excellent"},
                 timeout=5,
             ).json()
-            # 20000 * 0.93 = 18600; 18600 - (8000 + 1000) = +9600 ₽
-            self.assertEqual(r_patch["est_profit"], 9600)
+            # v3.5: 20000 * 0.93 = 18600; 18600 - (8000 + 1000 + ПВЗ 180 + упаковка 30) = +9390 ₽
+            self.assertEqual(r_patch["est_profit"], 9390)
+            self.assertEqual(r_patch["inbound_cost"], 180)
+            self.assertEqual(r_patch["packaging_cost"], 30)
+            self.assertIn("verdict", r_patch)
+            self.assertIn(r_patch["legit"], ("red", "yellow", "green"))
             self.assertEqual(r_patch["condition_grade"], "excellent")
 
             # Сброс сессии сканера
