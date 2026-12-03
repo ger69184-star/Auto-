@@ -1,19 +1,21 @@
 """
-Координатор ручного и фонового сканирования с отслеживанием живого прогресса по шагам
-и записью истории сканов в SQLite.
+Координатор ручного и фонового сканирования с жёсткой защитой от зависаний,
+живым прогрессом по шагам и записью истории сканов в SQLite.
 """
 import asyncio
 import logging
+import time
 from datetime import datetime, timezone
 
 from app import db, settings
-from app.avito import scan_avito_pipeline, search_avito
+from app.avito import reset_all_engines, scan_avito_pipeline, search_avito
 from app.matcher import score_against_filter
 
 log = logging.getLogger("scheduler")
 
 STATE = {
     "running": False,
+    "started_ts": 0.0,
     "progress_step": 0,
     "progress_total": 0,
     "progress_pct": 0,
@@ -41,6 +43,26 @@ def _set_progress(step: int, total: int, label: str) -> None:
     STATE["progress_total"] = total
     STATE["progress_pct"] = min(99, max(5, pct))
     STATE["progress_label"] = label
+
+
+def _check_stuck_running() -> bool:
+    """Автоматически снимает флаг running, если предыдущая задача зависла дольше 170 сек."""
+    if STATE["running"] and STATE.get("started_ts"):
+        if time.time() - float(STATE["started_ts"]) > 170.0:
+            log.warning("Предыдущий скан превысил лимит времени — сбрасываем блокировку.")
+            STATE["running"] = False
+            reset_all_engines(clear_cookies=False)
+            return False
+    return bool(STATE["running"])
+
+
+def force_reset(clear_cookies: bool = False) -> dict:
+    """Ручной сброс состояния сканера и перезапуск сетевых/браузерных сессий."""
+    STATE["running"] = False
+    STATE["progress_pct"] = 0
+    STATE["progress_label"] = "Сессия обновлена"
+    res = reset_all_engines(clear_cookies=clear_cookies)
+    return {"ok": True, **res}
 
 
 def store_items_for_filter(items: list[dict], f: dict | None = None) -> tuple[int, int, int, int]:
@@ -77,29 +99,33 @@ def store_items_for_filter(items: list[dict], f: dict | None = None) -> tuple[in
 
 
 async def run_manual_scan(params: dict) -> dict:
-    if STATE["running"]:
+    if _check_stuck_running():
         return {"skipped": True, "message": "Сканирование уже выполняется, подождите пару секунд."}
 
     STATE["running"] = True
+    STATE["started_ts"] = time.time()
     _set_progress(0, 1, "Подготовка запроса к Avito…")
     try:
-        res = await asyncio.to_thread(
-            scan_avito_pipeline,
-            query=params.get("query", ""),
-            include_keywords="",
-            exclude_keywords=params.get("exclude_keywords", ""),
-            item_type=params.get("item_type", "both"),
-            region=params.get("region", "all"),
-            pages=params.get("pages", 1),
-            sort_avito=params.get("sort_avito", "date"),
-            min_price=params.get("min_price"),
-            max_price=params.get("max_price"),
-            only_delivery=bool(params.get("only_delivery", False)),
-            expand_cyrillic=params.get("expand_cyrillic"),
-            on_progress=_set_progress,
+        res = await asyncio.wait_for(
+            asyncio.to_thread(
+                scan_avito_pipeline,
+                query=params.get("query", ""),
+                include_keywords="",
+                exclude_keywords=params.get("exclude_keywords", ""),
+                item_type=params.get("item_type", "both"),
+                region=params.get("region", "all"),
+                pages=params.get("pages", 1),
+                sort_avito=params.get("sort_avito", "date"),
+                min_price=params.get("min_price"),
+                max_price=params.get("max_price"),
+                only_delivery=bool(params.get("only_delivery", False)),
+                expand_cyrillic=params.get("expand_cyrillic"),
+                on_progress=_set_progress,
+            ),
+            timeout=160.0,
         )
 
-        STATE["progress_label"] = "Оценка выгоды и сохранение в базу…"
+        STATE["progress_label"] = "Оценка состояния, маржи и сохранение в базу…"
         virtual_filter = {
             "id": None,
             "brands": params.get("query", ""),
@@ -109,7 +135,7 @@ async def run_manual_scan(params: dict) -> dict:
             "max_price": params.get("max_price"),
             "size": params.get("size", ""),
             "only_delivery": bool(params.get("only_delivery", False)),
-            "condition": "any",
+            "condition": params.get("condition") or "any",
         }
         stored, newly_added, c_cnt, fw_cnt = await asyncio.to_thread(
             store_items_for_filter, res["items"], virtual_filter
@@ -161,12 +187,27 @@ async def run_manual_scan(params: dict) -> dict:
             "warnings": res["warnings"],
             "scanned_at": STATE["last_scan_at"],
         }
+    except asyncio.TimeoutError:
+        reset_all_engines(clear_cookies=False)
+        return {
+            "skipped": False,
+            "raw_found": 0,
+            "junk_filtered": 0,
+            "stored": 0,
+            "newly_added": 0,
+            "clothing_count": 0,
+            "footwear_count": 0,
+            "engine": "timeout",
+            "blocked": True,
+            "warnings": ["Превышен лимит ожидания ответа Avito. Сессия автоматически перезапущена — повторите скан."],
+            "scanned_at": _now_str(),
+        }
     finally:
         STATE["running"] = False
 
 
 async def scan_all_filters() -> dict:
-    if STATE["running"]:
+    if _check_stuck_running():
         return {"skipped": True, "message": "Сканирование уже выполняется"}
 
     enabled = db.list_filters(only_enabled=True)
@@ -185,6 +226,7 @@ async def scan_all_filters() -> dict:
         }
 
     STATE["running"] = True
+    STATE["started_ts"] = time.time()
     _set_progress(0, len(enabled), "Запуск сохранённых фильтров…")
     try:
         total_raw = 0
@@ -199,7 +241,10 @@ async def scan_all_filters() -> dict:
 
         for idx, f in enumerate(enabled):
             _set_progress(idx + 1, len(enabled), f"Фильтр {idx + 1}/{len(enabled)}: «{f['name']}»")
-            items, warns, meta = await asyncio.to_thread(search_avito, f)
+            items, warns, meta = await asyncio.wait_for(
+                asyncio.to_thread(search_avito, f),
+                timeout=150.0,
+            )
             engine = meta.get("engine", engine)
             total_raw += meta.get("raw_found", 0)
             st, new_cnt, c_cnt, fw_cnt = await asyncio.to_thread(store_items_for_filter, items, f)
@@ -215,7 +260,7 @@ async def scan_all_filters() -> dict:
                 blocked_any = True
                 break
             if idx + 1 < len(enabled):
-                await asyncio.sleep(1.4)
+                await asyncio.sleep(1.3)
 
         STATE.update({
             "progress_pct": 100,
@@ -289,4 +334,5 @@ def start() -> asyncio.Task:
 
 
 def status() -> dict:
+    _check_stuck_running()
     return dict(STATE)

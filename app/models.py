@@ -14,7 +14,7 @@ class FilterCreate(BaseModel):
     max_price: Optional[int] = None
     size: str = ""
     region: str = "all"
-    condition: str = "any"  # any | new | used
+    condition: str = "any"  # any | excellent_plus | new
     only_delivery: bool = False
     enabled: bool = True
 
@@ -42,6 +42,8 @@ class ListingUpdate(BaseModel):
     size: Optional[str] = None
     price: Optional[int] = None
     target_price: Optional[int] = None
+    prep_cost: Optional[int] = Field(default=None, ge=0)
+    condition_grade: Optional[str] = None  # new_tag | like_new | excellent | good | fair | ""
     title: Optional[str] = None
     filter_id: Optional[int] = None
 
@@ -58,6 +60,7 @@ class ScanManual(BaseModel):
     min_price: Optional[int] = None
     max_price: Optional[int] = None
     size: str = ""
+    condition: str = "any"  # any | excellent_plus | new
     region: str = "all"
     pages: int = 1
     sort_avito: str = "date"  # date | price_asc | default
@@ -67,3 +70,7 @@ class ScanManual(BaseModel):
 
 class BlacklistSellerRequest(BaseModel):
     seller: str
+
+
+class SessionResetRequest(BaseModel):
+    clear_cookies: bool = False

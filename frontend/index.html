@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Auto-Avito — Комбайн ресейлера одежды и обуви</title>
+  <title>Auto-Avito 2.5 — Комбайн ресейлера одежды и обуви</title>
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
@@ -14,7 +14,7 @@
         <div class="brand-left">
           <div class="logo-mark">A</div>
           <div class="logo-texts">
-            <div class="logo-title">Auto-Avito <span class="ver-tag">2.0</span></div>
+            <div class="logo-title">Auto-Avito <span class="ver-tag">2.5</span></div>
             <div class="logo-sub">одежда и обувь · ресейл</div>
           </div>
         </div>
@@ -72,26 +72,30 @@
             <div class="panel-header">
               <div>
                 <h2 class="panel-title">⚡ Ручной скан Avito</h2>
-                <p class="panel-sub">Забирает целевой ценовой диапазон с Avito, отсеивает реплики/коробки/спам и раскладывает на одежду и обувь</p>
+                <p class="panel-sub">Авто-оценка состояния (4–10/10), точный расчёт чистой маржи с учётом состояния и прогноз срока продажи</p>
               </div>
               <div class="header-actions">
                 <button type="button" id="run-all-filters" class="btn" title="Прогнать все включённые фильтры">
                   ↻ По всем фильтрам
                 </button>
-                <button type="button" id="unlock-avito-top" class="btn warn-outline" title="Открыть окно Edge/Chrome для разового прохождения капчи">
+                <button type="button" id="reset-session-btn" class="btn" title="Перезапустить TLS и браузерную сессию, если Avito подтормаживает">
+                  🔄 Сброс сессии
+                </button>
+                <button type="button" id="unlock-avito-top" class="btn warn-outline" title="Открыть окно Chrome/Edge для разового прохождения капчи">
                   🔓 Капча / Куки
                 </button>
               </div>
             </div>
 
             <div class="preset-bar">
-              <span class="preset-label">Быстрые подборки:</span>
-              <button type="button" class="chip" data-preset="mix">🔥 Топ-бренды (Одежда + Обувь)</button>
-              <button type="button" class="chip" data-preset="clothing">👕 Куртки / Худи / Свитеры</button>
-              <button type="button" class="chip" data-preset="footwear">👟 Кроссовки и Ботинки</button>
+              <span class="preset-label">Подборки:</span>
+              <button type="button" class="chip" data-preset="mix">🔥 Хиты (SI, Carhartt, NB, Nike)</button>
+              <button type="button" class="chip" data-preset="clothing">👕 Одежда (Куртки / Худи)</button>
+              <button type="button" class="chip" data-preset="footwear">👟 Обувь и Кроссовки</button>
+              <button type="button" class="chip" data-preset="archive">🖤 Архив (Raf Simons, Rick Owens, Margiela)</button>
               <button type="button" class="chip" data-preset="gorp">🏔️ Outdoor (Arc'teryx, TNF, Salomon)</button>
-              <button type="button" class="chip" data-preset="casual">🧥 Casual (Ralph Lauren, Barbour, Lacoste)</button>
-              <button type="button" class="chip" data-preset="lux">💎 Люкс (Prada, Balenciaga, Margiela)</button>
+              <button type="button" class="chip" data-preset="casual">🧥 Casual (Ralph Lauren, Barbour)</button>
+              <button type="button" class="chip" data-preset="lux">💎 Люкс (Prada, Balenciaga, Loro Piana)</button>
             </div>
 
             <form id="manual-scan-form" class="scan-form">
@@ -99,8 +103,8 @@
 
               <div class="form-grid-main">
                 <div class="field field-wide">
-                  <label for="m-query">Бренды или поисковый запрос (через запятую)</label>
-                  <input id="m-query" list="brands-datalist" type="text" placeholder="Напр.: Nike, New Balance, Stone Island, Carhartt (пусто = авто-подборка одежды и обуви)" />
+                  <label for="m-query">Бренды или поисковый запрос (через запятую — более 200 брендов + любые свои)</label>
+                  <input id="m-query" list="brands-datalist" type="text" placeholder="Напр.: Raf Simons, Rick Owens, Stone Island, New Balance (пусто = авто-подборка)" />
                 </div>
                 <div class="field">
                   <label for="m-type">Категория вещей</label>
@@ -140,7 +144,7 @@
                 </div>
                 <div class="field">
                   <label for="m-max">Цена до, ₽</label>
-                  <input id="m-max" type="number" min="0" step="500" placeholder="12000" />
+                  <input id="m-max" type="number" min="0" step="500" placeholder="15000" />
                 </div>
                 <div class="field">
                   <label for="m-size">Размер</label>
@@ -173,7 +177,7 @@
                   <input type="checkbox" id="m-delivery" />
                   <span>📦 Только с Avito Доставкой</span>
                 </label>
-                <label class="inline-check" title="Дополнительно искать русское написание бренда (напр. «Стоун Айленд», «Ральф Лорен»)">
+                <label class="inline-check" title="Дополнительно искать русское написание бренда (напр. «Раф Симонс», «Стоун Айленд», «Ральф Лорен»)">
                   <input type="checkbox" id="m-cyrillic" />
                   <span>🔤 + Русское написание брендов</span>
                 </label>
@@ -186,7 +190,7 @@
                 <button type="button" id="save-as-filter-btn" class="btn">
                   💾 Сохранить в фильтры
                 </button>
-                <span id="scan-live-hint" class="muted">Ценовой фильтр передаётся прямо в URL поиска Avito</span>
+                <span id="scan-live-hint" class="muted">Постоянный прогретый контур: Chrome TLS + авто-добор браузером</span>
               </div>
             </form>
 
@@ -217,11 +221,17 @@
             </div>
 
             <div class="feed-filters">
-              <input id="search" type="text" placeholder="Поиск по ленте (вещь, город, р-р)…" />
-              <select id="filter-brand">
+              <input id="search" type="text" placeholder="Поиск по ленте (вещь, бренд, р-р)…" />
+              <select id="filter-brand" title="Фильтр по бренду">
                 <option value="">Все бренды</option>
               </select>
-              <select id="filter-status">
+              <select id="filter-condition" title="Фильтр по авто-оценке состояния">
+                <option value="">Любое состояние</option>
+                <option value="excellent_plus">🟢 Отличное и выше (8–10)</option>
+                <option value="new_only">✨ Только Новое / Идеал (9–10)</option>
+                <option value="no_nuances">Без серьёзных нюансов</option>
+              </select>
+              <select id="filter-status" title="Статус лота">
                 <option value="">Все статусы</option>
                 <option value="new">Новые</option>
                 <option value="watch">⭐ На контроле</option>
@@ -231,18 +241,20 @@
                 <option value="fake">✕ Подделка</option>
                 <option value="skipped">Пропущено</option>
               </select>
-              <select id="sort">
+              <select id="sort" title="Сортировка ленты">
                 <option value="score">По выгоде ↓</option>
                 <option value="profit">По чистой марже 💰</option>
+                <option value="fast_sell">По скорости продажи ⚡</option>
                 <option value="new">Сначала новые</option>
                 <option value="price_asc">Дешевле ↑</option>
                 <option value="price_desc">Дороже ↓</option>
               </select>
-              <button type="button" id="export-csv" class="btn" title="Выгрузить таблицу для Excel">⬇ CSV</button>
+              <button type="button" id="export-csv" class="btn" title="Выгрузить таблицу с состоянием, маржой и сроком продажи в Excel">⬇ CSV</button>
               <button type="button" id="clear-feed" class="btn danger-outline" title="Очистить объявления">🗑️</button>
             </div>
           </div>
 
+          <div id="feed-summary" class="feed-summary hidden"></div>
           <div id="feed" class="cards-grid"></div>
         </section>
 
@@ -251,7 +263,7 @@
           <div class="page-head">
             <div>
               <h1>Проверка подлинности</h1>
-              <p class="muted">Очередь новых лотов. Нажмите на фото для осмотра бирок и расчёта маржи</p>
+              <p class="muted">Очередь новых лотов. Наведите на фото для просмотра слайдов или кликните для детального расчёта маржи</p>
             </div>
             <div class="header-actions">
               <span id="review-count" class="pill-info">К проверке: 0</span>
@@ -264,7 +276,7 @@
             <kbd>2</kbd> Паль
             <kbd>3</kbd> На контроль
             <kbd>4</kbd> Скип
-            <kbd>Space</kbd> Осмотр фото
+            <kbd>Space</kbd> Осмотр и маржа
             <kbd>O</kbd> Открыть Avito
           </div>
 
@@ -276,7 +288,7 @@
           <div class="page-head">
             <div>
               <h1>Закуп, торг и продажи</h1>
-              <p class="muted">Объявления со статусами «⭐ На контроле», «✓ Подлинное», «🛒 Куплено» и «💰 Продано»</p>
+              <p class="muted">Управление сделками: от торга с продавцом до учёта проданных вещей</p>
             </div>
             <div class="seg-group" id="deals-tabs">
               <button type="button" class="seg-btn active" data-dstatus="watch">⭐ На контроле</button>
@@ -293,7 +305,7 @@
           <div class="page-head">
             <div>
               <h1>Сохранённые фильтры</h1>
-              <p class="muted">Готовые поисковые пресеты с лимитами цены и категорией вещей</p>
+              <p class="muted">Готовые поисковые пресеты с лимитами цены, состоянием и категорией вещей</p>
             </div>
             <div class="header-actions">
               <button type="button" id="run-filters-tab" class="btn">↻ Запустить все</button>
@@ -438,8 +450,8 @@
               <div class="field">
                 <label for="set-engine">Движок подключения к Avito</label>
                 <select id="set-engine">
-                  <option value="auto">Авто: Chrome TLS + при блоке локальный браузер Edge/Chrome (рекомендуется)</option>
-                  <option value="browser">Всегда через реальный браузер Edge / Chrome (максимальный обход защиты)</option>
+                  <option value="auto">Авто: постоянная Chrome TLS + добор прогретым браузером Chrome/Edge (рекомендуется)</option>
+                  <option value="browser">Всегда через реальный браузер Chrome / Edge (максимальный обход защиты)</option>
                   <option value="http">Только быстрый Chrome TLS (без запуска браузера)</option>
                 </select>
               </div>
@@ -456,7 +468,7 @@
                 <input type="checkbox" id="set-cyrillic" />
                 <div>
                   <div class="check-title">Искать русские написания брендов по умолчанию</div>
-                  <div class="muted">Автоматически добавлять запросы вроде «Стоун Айленд», «Нью Баланс», «Ральф Лорен»</div>
+                  <div class="muted">Автоматически добавлять запросы вроде «Раф Симонс», «Стоун Айленд», «Нью Баланс»</div>
                 </div>
               </label>
 
@@ -472,12 +484,15 @@
             <div class="panel form-stack">
               <h3 class="section-title">Антибот, Прокси и Чёрный список продавцов</h3>
               <p class="muted">
-                Если Avito ограничил IP (ошибки 429 / 439), нажмите кнопку ниже — откроется окно вашего Edge/Chrome.
-                Пройдите капчу один раз, и куки сохранятся в <code>data/avito_cookies.json</code>.
+                Если Avito ограничил IP (ошибки 429 / 439), нажмите кнопку ниже — откроется окно вашего Chrome/Edge.
+                Пройдите капчу один раз, и куки с доменами сохранятся в <code>data/avito_cookies.json</code>.
               </p>
-              <div>
+              <div class="header-actions">
                 <button type="button" id="unlock-avito-settings" class="btn warn-outline">
                   🔓 Открыть Avito в браузере и обновить куки
+                </button>
+                <button type="button" id="clear-cookies-btn" class="btn danger-outline">
+                  🧹 Очистить куки и сбросить сессию
                 </button>
               </div>
 
@@ -504,7 +519,7 @@
           <div class="page-head">
             <div>
               <h1>Статистика и экономика ресейла</h1>
-              <p class="muted">Аналитика по одежде и обуви, топ брендов в базе, вложения и чистая прибыль</p>
+              <p class="muted">Аналитика по одежде и обуви, топ брендов в базе, вложения и точная чистая прибыль</p>
             </div>
           </div>
           <div id="stats" class="stats-grid"></div>
@@ -525,7 +540,7 @@
         <input type="hidden" id="f-id" />
         <div class="field">
           <label for="f-name">Название фильтра</label>
-          <input id="f-name" required placeholder="Напр.: Куртки Stone Island и Carhartt" />
+          <input id="f-name" required placeholder="Напр.: Архив Raf Simons и Rick Owens" />
         </div>
         <div class="form-grid-2">
           <div class="field">
@@ -543,7 +558,7 @@
         </div>
         <div class="field">
           <label for="f-brands">Бренды (через запятую — каждый обходится отдельным запросом)</label>
-          <input id="f-brands" placeholder="Stone Island, Carhartt, Nike, New Balance" />
+          <input id="f-brands" placeholder="Raf Simons, Stone Island, Carhartt, New Balance" />
         </div>
         <div class="field">
           <label for="f-inc">Уточняющие слова (необязательно)</label>
@@ -551,7 +566,7 @@
         </div>
         <div class="field">
           <label for="f-exc">Стоп-слова (через запятую)</label>
-          <input id="f-exc" placeholder="реплика, копия, паль, дефект" />
+          <input id="f-exc" placeholder="реплика, копия, паль, под заказ" />
         </div>
         <div class="form-grid-2">
           <div class="field">
@@ -560,7 +575,7 @@
           </div>
           <div class="field">
             <label for="f-max">Цена до, ₽</label>
-            <input id="f-max" type="number" min="0" placeholder="10000" />
+            <input id="f-max" type="number" min="0" placeholder="15000" />
           </div>
         </div>
         <div class="form-grid-2">
@@ -569,10 +584,11 @@
             <input id="f-size" placeholder="M, L, 42" />
           </div>
           <div class="field">
-            <label for="f-cond">Состояние</label>
+            <label for="f-cond">Минимальное состояние</label>
             <select id="f-cond">
               <option value="any">Любое</option>
-              <option value="new">Только новое / с биркой</option>
+              <option value="excellent_plus">Отличное и выше (8–10/10)</option>
+              <option value="new">Только Новое / Идеал (9–10/10)</option>
             </select>
           </div>
         </div>
@@ -588,7 +604,7 @@
     </div>
   </div>
 
-  <!-- ==================== МОДАЛКА ДЕТАЛЬНОГО ОСМОТРА И КАЛЬКУЛЯТОРА МАРЖИ ==================== -->
+  <!-- ==================== МОДАЛКА ДЕТАЛЬНОГО ОСМОТРА И ТОЧНОЙ МАРЖИ ==================== -->
   <div id="inspect-modal" class="modal hidden">
     <div class="modal-box modal-wide">
       <div class="modal-head">

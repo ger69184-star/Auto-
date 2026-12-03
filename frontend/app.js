@@ -16,13 +16,22 @@ const TYPE_LABEL = {
   footwear: "👟 Только обувь",
 };
 
+const COND_OPTIONS = [
+  { grade: "new_tag", label: "🏷️ Новое с биркой (10/10)" },
+  { grade: "like_new", label: "✨ Как новое / Идеал (9/10)" },
+  { grade: "excellent", label: "🟢 Отличное (8/10)" },
+  { grade: "good", label: "🟡 Хорошее б/у (6.5/10)" },
+  { grade: "fair", label: "🟠 С нюансами / под уход (4/10)" },
+];
+
 const PRESETS = {
-  mix: { query: "Stone Island, Carhartt, New Balance, Nike", type: "both", max: "12000" },
-  clothing: { query: "Stone Island куртка, Carhartt толстовка, Ralph Lauren свитер, CP Company", type: "clothing", max: "13000" },
+  mix: { query: "Stone Island, Carhartt, New Balance, Nike", type: "both", max: "13000" },
+  clothing: { query: "Stone Island куртка, Carhartt толстовка, Ralph Lauren свитер, CP Company", type: "clothing", max: "14000" },
   footwear: { query: "New Balance кроссовки, Nike Air, Salomon кроссовки, Asics", type: "footwear", max: "10000" },
-  gorp: { query: "Arc'teryx, The North Face, Salomon, Patagonia", type: "both", max: "15000" },
-  casual: { query: "Ralph Lauren, Barbour, Lacoste, Fred Perry", type: "clothing", max: "9000" },
-  lux: { query: "Prada, Balenciaga, Maison Margiela, Rick Owens", type: "both", max: "25000" },
+  archive: { query: "Raf Simons, Rick Owens, Maison Margiela, Helmut Lang", type: "both", max: "30000" },
+  gorp: { query: "Arc'teryx, The North Face, Salomon, Patagonia", type: "both", max: "16000" },
+  casual: { query: "Ralph Lauren, Barbour, Lacoste, Fred Perry", type: "clothing", max: "9500" },
+  lux: { query: "Prada, Balenciaga, Loro Piana, Burberry", type: "both", max: "28000" },
 };
 
 let filtersCache = [];
@@ -75,7 +84,7 @@ function toast(msg, isError = false) {
   t.style.borderColor = isError ? "var(--red)" : "var(--accent)";
   t.classList.remove("hidden");
   clearTimeout(toast._t);
-  toast._t = setTimeout(() => t.classList.add("hidden"), 3800);
+  toast._t = setTimeout(() => t.classList.add("hidden"), 4000);
 }
 
 function esc(s) {
@@ -108,7 +117,7 @@ function debounce(fn, ms) {
   };
 }
 
-// Закрытие модалок по кнопке, фону и клавише Esc
+// Закрытие модалок по кнопке, фону и Esc
 document.querySelectorAll("[data-close-modal]").forEach((btn) => {
   btn.addEventListener("click", () => {
     document.getElementById(btn.dataset.closeModal).classList.add("hidden");
@@ -192,7 +201,7 @@ async function refreshCounters() {
     if (sc.running) {
       side.textContent = `⏳ ${sc.progress_label || "Сканирование…"}`;
     } else if (sc.last_scan_at) {
-      const eng = sc.last_engine && sc.last_engine.startsWith("browser") ? "Браузер" : "Chrome TLS";
+      const eng = sc.last_engine && sc.last_engine.includes("browser") ? "Браузер" : "Chrome TLS";
       side.textContent = `Скан: +${sc.last_found} годных (${eng})`;
     } else {
       side.textContent = sc.has_cookies
@@ -220,16 +229,39 @@ function cardHtml(l) {
     catBadge = `<span class="cat-badge cat-footwear">👟 Обувь</span>`;
   }
 
+  const dotsHtml = imgs.length > 1
+    ? `<div class="slider-dots">` +
+      imgs.slice(0, 6).map((_, i) => `<span class="slider-dot ${i === 0 ? "active" : ""}"></span>`).join("") +
+      `</div>`
+    : "";
+
   const photoCnt = imgs.length > 1 ? `<span class="photo-count-pill">📷 ${imgs.length}</span>` : "";
   const deliv = l.has_delivery ? `<span class="deliv-pill">📦 Доставка</span>` : "";
   const brand = l.brand ? `<span class="brand-badge">${esc(l.brand)}</span>` : "";
   const size = l.size ? `<span class="size-badge">${esc(l.size)}</span>` : "";
+
+  const condGrade = l.condition_grade || "good";
+  const condShort = l.condition_short || "🟡 Хор.";
+  const condBadge = `<span class="cond-pill cond-${esc(condGrade)}" title="Авто-оценка состояния: ${esc(l.condition_label || "")}">${esc(condShort)}</span>`;
+
   const drop = l.price_drop > 0
     ? `<span class="drop-badge" title="Старая цена: ${fmtPrice(l.prev_price)}">📉 −${l.price_drop_pct}%</span>`
     : "";
-  const profit = l.est_profit != null && l.est_profit > 0
-    ? `<span class="profit-badge" title="Ориентир чистой маржи после комиссии">💰 +${fmtPrice(l.est_profit)}</span>`
+
+  let profitBadge = "";
+  if (l.est_profit != null) {
+    if (l.est_profit > 0) {
+      profitBadge = `<span class="profit-badge" title="Ожид. продажа: ${fmtPrice(l.calc_target)} · Вложения: ${fmtPrice(l.prep_cost || 0)} · На руки после комиссии: ${fmtPrice(l.net_payout)}">💰 +${fmtPrice(l.est_profit)} · ${l.est_roi}%</span>`;
+    } else {
+      profitBadge = `<span class="profit-badge neg" title="Выше расчётного рынка (${fmtPrice(l.calc_target)}) — нужен торг!">⚠️ ${fmtPrice(l.est_profit)}</span>`;
+    }
+  }
+
+  const isFast = (l.sell_days_max || 99) <= 7;
+  const sellBadge = l.sell_time_label
+    ? `<span class="sell-time-badge ${isFast ? "fast" : ""}" title="Прогноз экспозиции на Avito (${esc(l.liquidity_note || "")})">${esc(l.sell_time_label)}</span>`
     : "";
+
   const nuances = (l.nuances || []).slice(0, 2)
     .map((n) => `<span class="nuance-badge">⚠️ ${esc(n)}</span>`)
     .join("");
@@ -245,11 +277,12 @@ function cardHtml(l) {
 
   return `
   <article class="card" data-id="${l.id}">
-    <div class="thumb" data-inspect="${l.id}" title="Нажмите для осмотра всех фото и расчёта маржи">
+    <div class="thumb" data-inspect="${l.id}" title="Наведите для листания фото · Кликните для осмотра и расчёта маржи">
       ${img}
       ${catBadge}
       <span class="score-badge" style="color:${scoreColor(l.score)}">${l.score}</span>
       ${deliv}
+      ${dotsHtml}
       ${photoCnt}
     </div>
     <div class="body">
@@ -257,7 +290,11 @@ function cardHtml(l) {
       <div class="meta-row">
         <span class="price">${fmtPrice(l.price)}</span>
         ${drop}
-        ${profit}
+        ${profitBadge}
+      </div>
+      <div class="meta-row">
+        ${condBadge}
+        ${sellBadge}
       </div>
       <div class="meta-row">
         ${brand}
@@ -272,11 +309,11 @@ function cardHtml(l) {
       ${reasons ? `<ul class="reasons">${reasons}</ul>` : ""}
       <input class="note-input" type="text" placeholder="Заметка (бирка, замеры, торг…)" value="${esc(l.note)}" data-note="${l.id}" />
       <div class="card-actions">
-        <button type="button" class="btn sm" data-inspect="${l.id}" title="Галерея фото и калькулятор маржи">🔍 Фото</button>
+        <button type="button" class="btn sm" data-inspect="${l.id}" title="Галерея бирок, состояние и точная маржа">🔍 Осмотр</button>
         <button type="button" class="btn sm green ${status === "authentic" ? "is-active" : ""}" data-act="authentic">✓ Ориг</button>
         <button type="button" class="btn sm amber ${status === "watch" ? "is-active" : ""}" data-act="watch">⭐ Торг</button>
+        <button type="button" class="btn sm purple ${status === "bought" ? "is-active" : ""}" data-act="bought" title="Отметить как выкупленное">🛒 Закуп</button>
         <button type="button" class="btn sm red ${status === "fake" ? "is-active" : ""}" data-act="fake">✕ Паль</button>
-        <button type="button" class="btn sm ${status === "skipped" ? "is-active" : ""}" data-act="skipped">Скип</button>
       </div>
     </div>
   </article>`;
@@ -287,13 +324,38 @@ function bindCardActions(root) {
     el.addEventListener("click", () => openInspectModal(el.dataset.inspect));
   });
 
+  // Плавное переключение слайдов фото прямо при движении мыши по превью карточки!
   root.querySelectorAll(".card").forEach((card) => {
     const id = card.dataset.id;
+    const item = listingsById.get(String(id));
+    const thumb = card.querySelector(".thumb");
+    const imgEl = thumb ? thumb.querySelector("img") : null;
+    if (thumb && imgEl && item && item.images && item.images.length > 1) {
+      const photos = item.images.slice(0, 6);
+      const dots = thumb.querySelectorAll(".slider-dot");
+      thumb.addEventListener("mousemove", (ev) => {
+        const rect = thumb.getBoundingClientRect();
+        const rel = Math.max(0, Math.min(0.999, (ev.clientX - rect.left) / Math.max(1, rect.width)));
+        const idx = Math.floor(rel * photos.length);
+        if (imgEl.dataset.curIdx !== String(idx)) {
+          imgEl.dataset.curIdx = String(idx);
+          imgEl.src = photos[idx];
+          dots.forEach((d, di) => d.classList.toggle("active", di === idx));
+        }
+      });
+      thumb.addEventListener("mouseleave", () => {
+        imgEl.dataset.curIdx = "0";
+        imgEl.src = photos[0];
+        dots.forEach((d, di) => d.classList.toggle("active", di === 0));
+      });
+    }
+
     card.querySelectorAll("[data-act]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         await changeListingStatus(id, btn.dataset.act);
       });
     });
+
     const note = card.querySelector("[data-note]");
     if (note) {
       note.addEventListener("change", async () => {
@@ -323,7 +385,7 @@ async function changeListingStatus(id, newStatus) {
   }
 }
 
-// ---------- Модалка детального осмотра и калькулятора маржи ----------
+// ---------- Модалка детального осмотра, оценки состояния и точной маржи ----------
 async function openInspectModal(id) {
   let l = listingsById.get(String(id));
   if (!l) {
@@ -339,6 +401,34 @@ async function openInspectModal(id) {
   inspectState = { id: l.id, imgIdx: 0, images: imgs };
   renderInspectModal(l);
   document.getElementById("inspect-modal").classList.remove("hidden");
+}
+
+function estimateDynamicSellTime(l, targetPrice) {
+  const baseMin = l.sell_days_min || 5;
+  const baseMax = l.sell_days_max || 12;
+  const market = l.market_est || l.calc_target || 0;
+  if (!market || !targetPrice) {
+    return `${l.sell_time_label || `~${baseMin}–${baseMax} дн.`} (${l.liquidity_note || "средний спрос"})`;
+  }
+  const ratio = targetPrice / market;
+  let mult = 1.0;
+  let note = l.liquidity_note || "рыночная цена";
+  if (ratio <= 0.82) {
+    mult = 0.6;
+    note = "ниже рынка · быстрый флип ⚡";
+  } else if (ratio <= 0.95) {
+    mult = 0.85;
+    note = "чуть ниже рынка · бодрый спрос";
+  } else if (ratio >= 1.25) {
+    mult = 1.65;
+    note = "заметно выше рынка · дольше продажа";
+  } else if (ratio >= 1.12) {
+    mult = 1.28;
+    note = "верх рынка · ожидание своего покупателя";
+  }
+  const d1 = Math.max(1, Math.round(baseMin * mult));
+  const d2 = Math.max(d1 + 2, Math.round(baseMax * mult));
+  return `${d2 <= 7 ? "⚡" : "⏱"} ~${d1}–${d2} дн. (${note})`;
 }
 
 function renderInspectModal(l) {
@@ -365,6 +455,11 @@ function renderInspectModal(l) {
 
   const sellerLine = [l.seller, l.seller_rating ? `★ ${l.seller_rating}` : ""].filter(Boolean).join(" · ");
   const targetVal = l.calc_target || "";
+  const prepVal = l.prep_cost ?? 0;
+
+  const condSelectOpts = COND_OPTIONS.map((o) =>
+    `<option value="${o.grade}" ${l.condition_grade === o.grade ? "selected" : ""}>${o.label}</option>`
+  ).join("");
 
   const statusButtons = ["new", "watch", "authentic", "bought", "sold", "fake", "skipped"]
     .map((st) =>
@@ -388,10 +483,11 @@ function renderInspectModal(l) {
 
     <div class="form-stack">
       <div class="meta-row">
-        <span class="price" style="font-size:21px">${fmtPrice(l.price)}</span>
+        <span class="price" style="font-size:22px">${fmtPrice(l.price)}</span>
+        ${l.price_drop > 0 ? `<span class="drop-badge">📉 Скидка −${l.price_drop_pct}% (было ${fmtPrice(l.prev_price)})</span>` : ""}
         ${l.brand ? `<span class="brand-badge">${esc(l.brand)}</span>` : ""}
         ${l.size ? `<span class="size-badge">Размер: ${esc(l.size)}</span>` : ""}
-        ${l.has_delivery ? `<span class="tag">📦 Avito Доставка</span>` : ""}
+        ${l.has_delivery ? `<span class="tag">📦 Доставка</span>` : ""}
       </div>
 
       ${l.location ? `<div class="muted">📍 ${esc(l.location)} ${l.posted_at ? "· " + esc(l.posted_at) : ""}</div>` : ""}
@@ -402,26 +498,41 @@ function renderInspectModal(l) {
           ${l.seller ? `<button type="button" class="btn sm danger-outline" id="ins-block-seller">🚫 В ЧС продавца</button>` : ""}
         </div>` : ""}
 
-      ${(l.nuances || []).length ? `<div class="meta-row">${l.nuances.map((n) => `<span class="nuance-badge">⚠️ Нюанс: ${esc(n)}</span>`).join("")}</div>` : ""}
+      ${(l.nuances || []).length ? `<div class="meta-row">${l.nuances.map((n) => `<span class="nuance-badge">⚠️ Нюанс в тексте: ${esc(n)}</span>`).join("")}</div>` : ""}
 
-      <!-- Калькулятор чистой прибыли перекупа -->
+      <!-- Блок оценки состояния + Точный калькулятор маржи и срока продажи -->
       <div class="calc-card">
-        <div style="font-weight:700;font-size:13px">💰 Калькулятор маржи перекупа (комиссия ${commissionPct}%)</div>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+          <div style="font-weight:700;font-size:13.5px">💎 Состояние, точная маржа и срок продажи</div>
+          ${l.market_est ? `<span class="muted">Рынок для этого состояния: <b>~${fmtPrice(l.market_est)}</b></span>` : ""}
+        </div>
+
+        <div class="field">
+          <label>Оценка состояния вещи (влияет на рыночную цену и срок продажи)</label>
+          <select id="ins-cond-select">${condSelectOpts}</select>
+        </div>
+
         <div class="form-grid-2">
           <div class="field">
-            <label>Ожидаемая / факт. цена продажи, ₽</label>
-            <input type="number" id="ins-target-input" min="0" step="500" value="${esc(targetVal)}" placeholder="Напр.: 14000" />
+            <label>Цена перепродажи, ₽ ${l.estimated_target ? "(авто-рынок)" : "(ваша цена)"}</label>
+            <input type="number" id="ins-target-input" min="0" step="200" value="${esc(targetVal)}" placeholder="Напр.: 16000" />
           </div>
-          <div class="field" style="justify-content:flex-end">
-            <button type="button" class="btn primary" id="ins-save-target">Сохранить цену продажи</button>
+          <div class="field">
+            <label>Вложения / химчистка / ремонт, ₽</label>
+            <input type="number" id="ins-prep-input" min="0" step="100" value="${esc(prepVal)}" placeholder="0" />
           </div>
         </div>
-        <div id="ins-calc-output" class="calc-result"></div>
+
+        <div id="ins-calc-output" class="calc-breakdown"></div>
+
+        <div style="display:flex;justify-content:flex-end">
+          <button type="button" class="btn sm primary" id="ins-save-target">💾 Сохранить расчёт по лоту</button>
+        </div>
       </div>
 
       <div class="field">
         <label>Описание и параметры объявления</label>
-        <div style="max-height:140px;overflow-y:auto;background:var(--panel-2);border:1px solid var(--line);border-radius:9px;padding:9px 11px;font-size:12.8px;white-space:pre-wrap">${esc(
+        <div style="max-height:130px;overflow-y:auto;background:var(--panel-2);border:1px solid var(--line);border-radius:9px;padding:9px 11px;font-size:12.8px;white-space:pre-wrap">${esc(
           [l.params, l.description].filter(Boolean).join("\n\n") || "Описание короткое — нажмите «Догрузить все фото и описание с Avito»."
         )}</div>
       </div>
@@ -438,19 +549,47 @@ function renderInspectModal(l) {
     </div>
   `;
 
-  updateCalcPreview(l.price, Number(targetVal) || 0);
+  const refreshCalc = () => {
+    const tVal = Number(document.getElementById("ins-target-input").value) || 0;
+    const pVal = Number(document.getElementById("ins-prep-input").value) || 0;
+    updateCalcPreview(l, tVal, pVal);
+  };
+  refreshCalc();
 
-  document.getElementById("ins-target-input").addEventListener("input", (e) => {
-    updateCalcPreview(l.price, Number(e.target.value) || 0);
+  document.getElementById("ins-target-input").addEventListener("input", refreshCalc);
+  document.getElementById("ins-prep-input").addEventListener("input", refreshCalc);
+
+  // Смена грейда состояния на сервере сразу пересчитывает рыночный ориентир и вложения
+  document.getElementById("ins-cond-select").addEventListener("change", async (e) => {
+    try {
+      const updated = await api("PATCH", `/api/listings/${l.id}`, {
+        condition_grade: e.target.value,
+        // Если цена продажи не задавалась вручную, пересчитаем под новое состояние
+        ...(l.estimated_target ? { target_price: null } : {}),
+      });
+      listingsById.set(String(l.id), updated);
+      renderInspectModal(updated);
+      loadFeed();
+      toast(`Состояние обновлено: ${updated.condition_label}`);
+    } catch (err) {
+      toast(err.message, true);
+    }
   });
 
   document.getElementById("ins-save-target").addEventListener("click", async () => {
     const val = document.getElementById("ins-target-input").value.trim();
+    const prepRaw = document.getElementById("ins-prep-input").value.trim();
     const tPrice = val === "" ? null : Number(val);
+    const pCost = prepRaw === "" ? 0 : Math.max(0, Number(prepRaw));
     try {
-      const updated = await api("PATCH", `/api/listings/${l.id}`, { target_price: tPrice });
+      const updated = await api("PATCH", `/api/listings/${l.id}`, {
+        target_price: tPrice,
+        prep_cost: pCost,
+        condition_grade: document.getElementById("ins-cond-select").value,
+      });
       listingsById.set(String(l.id), updated);
-      toast("Расчёт цены перепродажи сохранён");
+      toast("Точный расчёт маржи сохранён");
+      renderInspectModal(updated);
       loadFeed();
     } catch (e) {
       toast(e.message, true);
@@ -507,7 +646,7 @@ function renderInspectModal(l) {
       inspectState.images = enriched.images || [];
       inspectState.imgIdx = 0;
       renderInspectModal(enriched);
-      toast(`Подгружено фото: ${inspectState.images.length}`);
+      toast(`Подгружено фото: ${inspectState.images.length}, состояние пересчитано`);
       loadFeed();
     } catch (err) {
       toast(err.message, true);
@@ -545,19 +684,32 @@ function renderInspectModal(l) {
   }
 }
 
-function updateCalcPreview(buyPrice, sellPrice) {
+function updateCalcPreview(l, sellPrice, prepCost) {
   const el = document.getElementById("ins-calc-output");
   if (!el) return;
+  const buyPrice = l.price || 0;
   if (!buyPrice || !sellPrice) {
-    el.innerHTML = `<span class="muted">Введите ожидаемую цену перепродажи для расчёта чистой прибыли</span>`;
+    el.innerHTML = `<span class="muted">Введите ожидаемую цену перепродажи для точного расчёта чистой прибыли и срока экспозиции.</span>`;
     return;
   }
-  const net = Math.round(sellPrice * (1 - commissionPct / 100));
-  const profit = net - buyPrice;
-  const roi = Math.round((profit / buyPrice) * 100);
+  const commRub = Math.round(sellPrice * (commissionPct / 100));
+  const net = sellPrice - commRub;
+  const totalIn = buyPrice + prepCost;
+  const profit = net - totalIn;
+  const roi = totalIn > 0 ? Math.round((profit / totalIn) * 100) : 0;
   const color = profit > 0 ? "var(--green)" : "var(--red)";
   const sign = profit > 0 ? "+" : "";
-  el.innerHTML = `На руки: ${fmtPrice(net)} · Чистая прибыль: <span style="color:${color}">${sign}${fmtPrice(profit)} (${sign}${roi}% ROI)</span>`;
+  const sellForecast = estimateDynamicSellTime(l, sellPrice);
+
+  el.innerHTML = `
+    <div class="muted">
+      Закуп + уход: <b>${fmtPrice(totalIn)}</b> · Комиссия (${commissionPct}%): <b>−${fmtPrice(commRub)}</b> · На руки: <b>${fmtPrice(net)}</b>
+    </div>
+    <div class="calc-kpi-row">
+      <span>Чистая маржа: <span style="color:${color}">${sign}${fmtPrice(profit)} (${sign}${roi}% ROI)</span></span>
+      <span class="sell-time-badge">${esc(sellForecast)}</span>
+    </div>
+  `;
 }
 
 // ---------- Горячие клавиши ----------
@@ -567,9 +719,8 @@ document.addEventListener("keydown", (e) => {
     return;
   }
 
-  // Листание фото в открытой модалке осмотра
   const insModal = document.getElementById("inspect-modal");
-  if (!insModal.classList.contains("hidden") && !["INPUT", "TEXTAREA"].includes(document.activeElement?.tagName)) {
+  if (!insModal.classList.contains("hidden") && !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) {
     if (e.key === "ArrowRight" && inspectState.images.length > 1) {
       inspectState.imgIdx = (inspectState.imgIdx + 1) % inspectState.images.length;
       const cur = listingsById.get(String(inspectState.id));
@@ -584,7 +735,6 @@ document.addEventListener("keydown", (e) => {
     }
   }
 
-  // Быстрая проверка на вкладке «Проверка»
   if (
     document.getElementById("tab-review").classList.contains("active") &&
     insModal.classList.contains("hidden") &&
@@ -607,7 +757,7 @@ document.addEventListener("keydown", (e) => {
   }
 });
 
-// ---------- Ручной скан Avito и живой прогресс ----------
+// ---------- Ручной скан Avito, сброс сессии и живой прогресс ----------
 document.querySelectorAll("[data-preset]").forEach((chip) => {
   chip.addEventListener("click", () => {
     const p = PRESETS[chip.dataset.preset];
@@ -615,7 +765,7 @@ document.querySelectorAll("[data-preset]").forEach((chip) => {
     document.getElementById("m-query").value = p.query;
     document.getElementById("m-type").value = p.type;
     document.getElementById("m-max").value = p.max;
-    toast("Подставлена подборка — нажмите «Запустить ручной скан Avito»");
+    toast("Подборка подставлена — нажмите «Запустить ручной скан Avito»");
   });
 });
 
@@ -640,7 +790,7 @@ function startProgressPolling() {
         bar.style.width = `${p}%`;
       }
     } catch (_) {}
-  }, 900);
+  }, 850);
 }
 
 function stopProgressPolling() {
@@ -654,8 +804,9 @@ function renderScanReport(r) {
   box.classList.remove("hidden", "blocked");
   if (r.blocked) box.classList.add("blocked");
 
-  const engLabel = (r.engine || "").startsWith("browser")
-    ? `Браузер (${r.engine.replace("browser:", "")})`
+  const engRaw = r.engine || "chrome_tls";
+  const engLabel = engRaw.includes("browser")
+    ? `Браузер (${engRaw.replace("chrome_tls+", "").replace("browser:", "")})`
     : "Chrome TLS";
 
   const metrics = `
@@ -677,7 +828,7 @@ function renderScanReport(r) {
     warnHtml += `
       <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:4px">
         <button type="button" class="btn sm warn-outline" id="report-unlock-btn">
-          🔓 Открыть браузер Edge/Chrome и пройти капчу
+          🔓 Открыть браузер Chrome/Edge и пройти капчу
         </button>
         <span class="muted">После разового прохождения куки сохранятся автоматически.</span>
       </div>
@@ -687,6 +838,25 @@ function renderScanReport(r) {
   box.innerHTML = metrics + warnHtml;
   const unlockBtn = document.getElementById("report-unlock-btn");
   if (unlockBtn) unlockBtn.addEventListener("click", triggerBrowserUnlock);
+}
+
+function resetRestrictiveFeedFiltersIfNeeded() {
+  // Чтобы после нового скана другого бренда (например, Raf Simons) старый фильтр ленты не прятал результаты!
+  let changed = false;
+  if (document.getElementById("filter-brand").value !== "") {
+    document.getElementById("filter-brand").value = "";
+    changed = true;
+  }
+  if (onlyDropFeed) {
+    onlyDropFeed = false;
+    document.getElementById("toggle-drop-feed").classList.remove("active");
+    changed = true;
+  }
+  if (document.getElementById("search").value.trim() !== "") {
+    document.getElementById("search").value = "";
+    changed = true;
+  }
+  return changed;
 }
 
 document.getElementById("manual-scan-form").addEventListener("submit", async (e) => {
@@ -716,6 +886,7 @@ document.getElementById("manual-scan-form").addEventListener("submit", async (e)
       toast(r.message || "Скан уже выполняется");
     } else {
       renderScanReport(r);
+      if (r.stored > 0) resetRestrictiveFeedFiltersIfNeeded();
       toast(`Готово: годных ${r.stored} (👕 ${r.clothing_count}, 👟 ${r.footwear_count})`);
       await Promise.all([loadFeed(), loadFeedBrands(), refreshCounters()]);
     }
@@ -725,6 +896,26 @@ document.getElementById("manual-scan-form").addEventListener("submit", async (e)
     stopProgressPolling();
     btn.disabled = false;
     btn.textContent = "🔍 Запустить ручной скан Avito";
+  }
+});
+
+document.getElementById("reset-session-btn").addEventListener("click", async () => {
+  try {
+    await api("POST", "/api/scan/reset", { clear_cookies: false });
+    toast("Сессия Chrome TLS и контекст браузера перезапущены — готово к скану!");
+    refreshCounters();
+  } catch (e) {
+    toast(e.message, true);
+  }
+});
+
+document.getElementById("clear-cookies-btn").addEventListener("click", async () => {
+  try {
+    await api("POST", "/api/scan/reset", { clear_cookies: true });
+    toast("Куки очищены, сетевой и браузерный движки сброшены!");
+    refreshCounters();
+  } catch (e) {
+    toast(e.message, true);
   }
 });
 
@@ -784,7 +975,7 @@ document.getElementById("run-all-filters").addEventListener("click", (e) => runA
 document.getElementById("run-filters-tab").addEventListener("click", (e) => runAllSavedFilters(e.currentTarget));
 
 async function triggerBrowserUnlock() {
-  toast("Открываем Edge/Chrome… Пройдите капчу на Avito (если появится), окно закроется само.");
+  toast("Открываем Chrome/Edge… Пройдите капчу на Avito (если появится), окно закроется само.");
   try {
     const r = await api("POST", "/api/avito/unlock");
     if (r.ok) {
@@ -801,7 +992,7 @@ async function triggerBrowserUnlock() {
 document.getElementById("unlock-avito-top").addEventListener("click", triggerBrowserUnlock);
 document.getElementById("unlock-avito-settings").addEventListener("click", triggerBrowserUnlock);
 
-// ---------- Лента ----------
+// ---------- Лента и сводная аналитика ----------
 document.querySelectorAll("#cat-tabs .seg-btn").forEach((btn) => {
   btn.addEventListener("click", () => {
     document.querySelectorAll("#cat-tabs .seg-btn").forEach((b) => b.classList.remove("active"));
@@ -823,15 +1014,41 @@ document.getElementById("toggle-drop-feed").addEventListener("click", (e) => {
   loadFeed();
 });
 
+function renderFeedSummary(items) {
+  const bar = document.getElementById("feed-summary");
+  if (!items.length) {
+    bar.classList.add("hidden");
+    return;
+  }
+  const cCnt = items.filter((x) => x.category === "clothing").length;
+  const fCnt = items.filter((x) => x.category === "footwear").length;
+  const profItems = items.filter((x) => x.est_profit != null && x.est_profit > 0);
+  const avgProf = profItems.length
+    ? Math.round(profItems.reduce((acc, x) => acc + x.est_profit, 0) / profItems.length)
+    : 0;
+  const fastCnt = items.filter((x) => (x.sell_days_max || 99) <= 7).length;
+  const excCnt = items.filter((x) => ["new_tag", "like_new", "excellent"].includes(x.condition_grade)).length;
+
+  bar.classList.remove("hidden");
+  bar.innerHTML = `
+    <span>Показано: <b>${items.length}</b> (👕 ${cCnt} · 👟 ${fCnt})</span>
+    <span>🟢 Состояние ≥8/10: <b>${excCnt}</b></span>
+    <span>💰 Плюсовая маржа: <b>${profItems.length} шт.</b> ${avgProf > 0 ? `(ср. <b>+${fmtPrice(avgProf)}</b>)` : ""}</span>
+    <span>⚡ Быстрый флип (≤7 дн.): <b>${fastCnt} шт.</b></span>
+  `;
+}
+
 async function loadFeed() {
   const status = document.getElementById("filter-status").value;
   const brand = document.getElementById("filter-brand").value;
+  const minCond = document.getElementById("filter-condition").value;
   const sort = document.getElementById("sort").value;
   const q = document.getElementById("search").value.trim();
 
   const params = new URLSearchParams({ sort });
   if (status) params.set("status", status);
   if (brand) params.set("brand", brand);
+  if (minCond) params.set("min_condition", minCond);
   if (activeCategory) params.set("category", activeCategory);
   if (onlyDeliveryFeed) params.set("only_delivery", "true");
   if (onlyDropFeed) params.set("only_price_drop", "true");
@@ -841,10 +1058,11 @@ async function loadFeed() {
   try {
     const items = await api("GET", `/api/listings?${params.toString()}`);
     rememberListings(items);
+    renderFeedSummary(items);
     if (!items.length) {
       feed.innerHTML = `
         <div class="empty">
-          По текущим условиям объявлений нет. Выберите быструю подборку выше или введите бренд и нажмите
+          По текущим условиям объявлений нет. Выберите подборку выше или введите бренд (например, <b>Raf Simons</b>, <b>Stone Island</b>) и нажмите
           <b>«🔍 Запустить ручной скан Avito»</b>.
         </div>`;
       return;
@@ -856,8 +1074,9 @@ async function loadFeed() {
   }
 }
 
-document.getElementById("search").addEventListener("input", debounce(loadFeed, 260));
+document.getElementById("search").addEventListener("input", debounce(loadFeed, 250));
 document.getElementById("filter-brand").addEventListener("change", loadFeed);
+document.getElementById("filter-condition").addEventListener("change", loadFeed);
 document.getElementById("filter-status").addEventListener("change", loadFeed);
 document.getElementById("sort").addEventListener("change", loadFeed);
 
@@ -948,6 +1167,7 @@ function filterCardHtml(f) {
   if (f.min_price) tags.push(`<span class="tag">от ${fmtPrice(f.min_price)}</span>`);
   if (f.max_price) tags.push(`<span class="tag">до ${fmtPrice(f.max_price)}</span>`);
   if (f.size) tags.push(`<span class="tag">р-р: ${esc(f.size)}</span>`);
+  if (f.condition && f.condition !== "any") tags.push(`<span class="tag">сост: ${f.condition === "new" ? "Новое/Идеал" : "Отл.+"}</span>`);
   if (f.only_delivery) tags.push(`<span class="tag">📦 Доставка</span>`);
   if (f.region) tags.push(`<span class="tag">регион: ${esc(f.region)}</span>`);
 
@@ -1062,7 +1282,7 @@ document.getElementById("filter-form").addEventListener("submit", async (e) => {
   }
 });
 
-// ---------- Поиск по фото (Drag&Drop + Ctrl+V из буфера обмена) ----------
+// ---------- Поиск по фото (Drag&Drop + Ctrl+V) ----------
 async function loadPhotoTab() {
   const sel = document.getElementById("photo-filter");
   try {
@@ -1113,7 +1333,6 @@ dropZone.addEventListener("drop", (e) => {
   }
 });
 
-// Вставка скриншота по Ctrl+V
 document.addEventListener("paste", (e) => {
   if (!document.getElementById("tab-photo").classList.contains("active")) return;
   const items = e.clipboardData?.items || [];
@@ -1351,6 +1570,7 @@ async function loadStats() {
       .join("");
 
     const profitColor = (s.realized_profit || 0) >= 0 ? "var(--green)" : "var(--red)";
+    const potColor = (s.potential_bought_profit || 0) >= 0 ? "var(--teal)" : "var(--red)";
 
     box.innerHTML = `
       <div class="stat-card"><div class="num">${s.total}</div><div class="lbl">Всего лотов в базе</div></div>
@@ -1358,7 +1578,8 @@ async function loadStats() {
       <div class="stat-card"><div class="num" style="color:var(--teal)">👟 ${s.footwear ?? 0}</div><div class="lbl">Обувь</div></div>
       <div class="stat-card"><div class="num">${s.price_drops ?? 0}</div><div class="lbl">Лотов со скидкой 📉</div></div>
       <div class="stat-card"><div class="num">${fmtPrice(s.bought_sum)}</div><div class="lbl">Вложено в закуп</div></div>
-      <div class="stat-card"><div class="num" style="color:${profitColor}">${fmtPrice(s.realized_profit)}</div><div class="lbl">Чистая прибыль (продано)</div></div>
+      <div class="stat-card"><div class="num" style="color:${potColor}">${fmtPrice(s.potential_bought_profit ?? 0)}</div><div class="lbl">Ожид. прибыль со склада («Куплено»)</div></div>
+      <div class="stat-card"><div class="num" style="color:${profitColor}">${fmtPrice(s.realized_profit)}</div><div class="lbl">Чистая прибыль («Продано»)</div></div>
       <div class="stat-card" style="grid-column:span 2">
         <div class="lbl">Статусы объявлений</div>
         <div class="stat-bar">${statusRows || `<span class="muted">Нет данных</span>`}</div>

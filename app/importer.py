@@ -129,12 +129,15 @@ def import_csv(text: str, filters: list[dict]) -> tuple[int, list[str]]:
         title = row.get("title") or row.get("Название") or ""
         price_raw = row.get("price") or row.get("Цена (₽)") or ""
         price_digits = "".join(ch for ch in str(price_raw) if ch.isdigit())
+        target_raw = row.get("target_price") or row.get("Ожид. продажа (₽)") or ""
+        target_digits = "".join(ch for ch in str(target_raw) if ch.isdigit())
         raw = {
             "source": _source_from_url(url),
             "external_id": str(row.get("id") or row.get("ID") or row.get("external_id") or url),
             "title": title,
             "description": row.get("description") or "",
             "price": int(price_digits) if price_digits else None,
+            "target_price": int(target_digits) if target_digits else None,
             "url": url,
             "image_url": row.get("image_url") or "",
             "location": row.get("location") or row.get("Город") or "",

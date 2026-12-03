@@ -1,18 +1,23 @@
 """
-Парсер и сканер Avito (👕 Одежда + 👟 Обувь).
+Парсер и двухконтурный сканер Avito (👕 Одежда + 👟 Обувь) v2.5.
 
-Улучшения:
-  * Передача pmin/pmax прямо в поисковый URL Avito — вся выдача на странице сразу попадает в целевой бюджет!
-  * Сбор полной галереи фотографий (все слайды из карточки + детальной страницы) для проверки бирок и швов.
-  * Извлечение значка «Avito Доставка», имени и рейтинга продавца.
-  * Опциональный добор русских написаний брендов («Стоун Айленд», «Нью Баланс», «Ральф Лорен»).
-  * Колбэк живого прогресса по шагам для отображения статус-бара в UI.
-  * Chrome TLS (curl_cffi + куки) -> авто-переключение на системный Microsoft Edge / Chrome (Playwright).
+Ключевые улучшения стабильности и обхода:
+  * Постоянный воркер браузера (_BrowserWorker) в выделенном потоке:
+    больше никаких блокировок профиля Edge/Chrome (SingletonLock) после 1-го скана!
+    Второй, третий и десятый сканы работают мгновенно в уже прогретом контексте.
+  * Детектор «тихого блока» (HTTP 200 с пустой JS-заглушкой без карточек и без
+    маркера «Ничего не найдено») с бесшовной передачей оставшихся URL в браузер.
+  * Точный экспорт кук с сохранением domain/path в живую TLS-сессию curl_cffi.
+  * Блокировка сторонних трекеров (метрики/рекламы) и плавный человеческий скролл.
+  * Авто-оценка состояния вещи (4..10/10) и распознавание 200+ брендов (вкл. Raf Simons
+    и динамический подхват редких архивных марок из поискового запроса).
 """
 import asyncio
+import atexit
 from collections.abc import Callable
 import json
 import logging
+import queue
 import random
 import re
 import sys
@@ -34,27 +39,63 @@ from app.config import (
     USER_AGENT,
     normalize_region,
 )
-from app.fetcher import AvitoHttpSession, BlockedError, is_blocked_html, save_cookies_dict
+from app.fetcher import (
+    AvitoHttpSession,
+    BlockedError,
+    inject_browser_cookies,
+    is_blocked_html,
+    is_genuine_empty_search_html,
+    reset_http_session,
+)
 from app.matcher import (
     CLOTHING_KEYWORDS,
     FOOTWEAR_KEYWORDS,
+    assess_condition,
     classify_item_type,
     detect_brand,
     detect_nuances,
     extract_size,
+    infer_brand_from_query,
     is_junk_listing,
 )
 
 log = logging.getLogger("avito")
 
-_BROWSER_LOCK = threading.Lock()
 ITEM_HREF_RE = re.compile(r"_\d{7,}(?:[/?#]|$)")
 HTTP_URL_RE = re.compile(r"https?://[^\s,\"'<>]+")
 
+BLOCKED_TRACKER_DOMAINS = (
+    "mc.yandex.ru",
+    "an.yandex.ru",
+    "google-analytics.com",
+    "googletagmanager.com",
+    "top-fwz1.mail.ru",
+    "vk.com/rtrg",
+    "doubleclick.net",
+)
+
 STEALTH_INIT_SCRIPT = """
-Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-window.chrome = window.chrome || { runtime: {} };
-Object.defineProperty(navigator, 'languages', { get: () => ['ru-RU', 'ru', 'en-US', 'en'] });
+(() => {
+  Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+  window.chrome = window.chrome || {
+    app: { isInstalled: false },
+    runtime: {},
+    csi: () => ({}),
+    loadTimes: () => ({})
+  };
+  Object.defineProperty(navigator, 'languages', { get: () => ['ru-RU', 'ru', 'en-US', 'en'] });
+  Object.defineProperty(navigator, 'platform', { get: () => 'Win32' });
+  Object.defineProperty(navigator, 'hardwareConcurrency', { get: () => 8 });
+  Object.defineProperty(navigator, 'deviceMemory', { get: () => 8 });
+  if (navigator.permissions && navigator.permissions.query) {
+    const origQuery = navigator.permissions.query.bind(navigator.permissions);
+    navigator.permissions.query = (params) => (
+      params && params.name === 'notifications'
+        ? Promise.resolve({ state: Notification.permission })
+        : origQuery(params)
+    );
+  }
+})();
 """
 
 
@@ -105,14 +146,12 @@ def _extract_card_images(card) -> list[str]:
         if u not in urls:
             urls.append(u)
 
-    # 1) Все элементы слайдера li[data-marker^="slider-image/image-https://..."]
     for li in card.select('[data-marker^="slider-image/image-"]'):
         dm = li.get("data-marker") or ""
         idx = dm.find("http")
         if idx != -1:
             _add(dm[idx:])
 
-    # 2) Теги img (берём максимальное разрешение из srcset либо src)
     for img in card.select("img"):
         srcset = (img.get("srcset") or "").strip()
         if srcset:
@@ -236,27 +275,48 @@ def _parse_search_html(html: str, base_url: str = AVITO_BASE) -> list[dict]:
             log.debug("Пропуск карточки: %s", e)
             continue
 
+    # Дополняем или берём из встроенного Hydration JSON, если DOM отрендерился частично
+    json_items = _parse_embedded_json(html, base_url)
     if not results:
-        results = _parse_embedded_json(html, base_url)
+        return json_items
+    if json_items:
+        by_id = {r["external_id"]: r for r in results}
+        for ji in json_items:
+            eid = ji["external_id"]
+            if eid in by_id:
+                cur = by_id[eid]
+                if not cur.get("images") and ji.get("images"):
+                    cur["images"] = ji["images"]
+                    cur["image_url"] = ji["images"][0]
+                if not cur.get("description") and ji.get("description"):
+                    cur["description"] = ji["description"]
+            else:
+                results.append(ji)
 
     return results
 
 
 def _parse_embedded_json(html: str, base_url: str) -> list[dict]:
     found: list[dict] = []
+    seen: set[str] = set()
     candidates: list[str] = []
     for m in re.finditer(r'window\.__initialData__\s*=\s*"([^"]+)"', html):
         try:
             candidates.append(unquote(m.group(1)))
         except Exception:
             pass
-    for m in re.finditer(r'<script[^>]*type="application/json"[^>]*>(.*?)</script>', html, re.DOTALL):
-        if "urlPath" in m.group(1):
-            candidates.append(m.group(1))
+    for m in re.finditer(r'<script[^>]*type="(?:application/json|mime/invalid)"[^>]*>(.*?)</script>', html, re.DOTALL):
+        body = m.group(1).strip()
+        if "urlPath" in body:
+            candidates.append(unquote(body) if body.startswith("%7B") else body)
 
     def _walk(obj):
         if isinstance(obj, dict):
             if obj.get("id") and obj.get("title") and obj.get("urlPath"):
+                eid = str(obj["id"])
+                if eid in seen:
+                    return
+                seen.add(eid)
                 price_val = None
                 pd = obj.get("priceDetailed")
                 if isinstance(pd, dict):
@@ -271,12 +331,13 @@ def _parse_embedded_json(html: str, base_url: str) -> list[dict]:
                                 images.append(vals[-1])
                 geo = obj.get("geo") if isinstance(obj.get("geo"), dict) else {}
                 has_deliv = bool(obj.get("delivery") or obj.get("hasDelivery"))
+                iva_step = str(obj.get("iva") or "")
                 found.append({
                     "source": "avito",
-                    "external_id": str(obj["id"]),
+                    "external_id": eid,
                     "title": str(obj.get("title") or "").strip(),
                     "description": str(obj.get("description") or "").strip(),
-                    "params": "",
+                    "params": str(obj.get(" category") or ""),
                     "price": int(price_val) if isinstance(price_val, (int, float)) else None,
                     "url": urljoin(base_url, str(obj["urlPath"])).split("?")[0],
                     "image_url": images[0] if images else "",
@@ -284,7 +345,7 @@ def _parse_embedded_json(html: str, base_url: str) -> list[dict]:
                     "location": str(geo.get("formattedAddress") or ""),
                     "seller": "",
                     "seller_rating": "",
-                    "has_delivery": has_deliv,
+                    "has_delivery": has_deliv or ("delivery" in iva_step.lower()),
                     "posted_at": "",
                     "image_hash": "",
                 })
@@ -320,7 +381,6 @@ def _build_avito_search_url(
         params.append("cd=1")
     if only_delivery:
         params.append("d=1")
-    # Отсекаем 1-рублёвый мусор прямо на стороне поиска Avito
     eff_min = max(300, int(min_price)) if min_price else 300
     params.append(f"pmin={eff_min}")
     if max_price and int(max_price) > 0:
@@ -362,12 +422,15 @@ def _plan_queries(
             DEFAULT_FOOTWEAR_QUERIES[1],
         ]
 
-    # При включённой опции добираем русское написание бренда («Stone Island» -> «стоун айленд»)
     if expand_cyrillic and brands_or_parts:
         expanded: list[str] = []
         for b in brands_or_parts:
             expanded.append(b)
             cyr = BRAND_CYRILLIC_EQUIV.get(b.lower())
+            if not cyr:
+                canon = detect_brand(b)
+                if canon:
+                    cyr = BRAND_CYRILLIC_EQUIV.get(canon.lower())
             if cyr and cyr not in [x.lower() for x in expanded]:
                 expanded.append(cyr)
         brands_or_parts = expanded
@@ -389,54 +452,293 @@ def _plan_queries(
     return queries[:6]
 
 
-def _launch_browser_context(pw, headless: bool, proxy: str | None = None):
-    BROWSER_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
-    args = [
-        "--disable-blink-features=AutomationControlled",
-        "--no-first-run",
-        "--no-default-browser-check",
-    ]
-    if sys.platform.startswith("linux"):
-        args.append("--no-sandbox")
-
-    common_kwargs = dict(
-        user_data_dir=str(BROWSER_PROFILE_DIR),
-        headless=headless,
-        args=args,
-        locale="ru-RU",
-        timezone_id="Europe/Moscow",
-        user_agent=USER_AGENT,
-        viewport={"width": 1366, "height": 820},
-    )
-    if proxy:
-        common_kwargs["proxy"] = {"server": proxy}
-
-    last_err = None
-    for channel in ("msedge", "chrome", None):
+def _clean_stale_profile_locks() -> None:
+    """Удаляет зависшие lock-файлы профиля браузера, если предыдущий процесс завершился некорректно."""
+    for name in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
+        p = BROWSER_PROFILE_DIR / name
         try:
-            kw = dict(common_kwargs)
-            if channel:
-                kw["channel"] = channel
-            ctx = pw.chromium.launch_persistent_context(**kw)
-            ctx.add_init_script(STEALTH_INIT_SCRIPT)
-            return ctx, (channel or "chromium")
-        except Exception as e:  # noqa: BLE001
-            last_err = e
-            continue
-    raise RuntimeError(
-        f"Не удалось запустить браузер (Edge/Chrome/Chromium): {last_err}"
-    )
+            if p.exists() or p.is_symlink():
+                p.unlink()
+        except Exception:
+            pass
 
 
-def _export_context_cookies(ctx) -> int:
-    try:
-        cookies = ctx.cookies("https://www.avito.ru")
-        cdict = {c["name"]: c["value"] for c in cookies if c.get("name") and c.get("value")}
-        if cdict:
-            save_cookies_dict(cdict, USER_AGENT)
-        return len(cdict)
-    except Exception:
-        return 0
+# ---------------------------------------------------------------------------
+# Постоянный браузерный движок в одном выделенном потоке (_BrowserWorker)
+# ---------------------------------------------------------------------------
+class _BrowserWorker:
+    """
+    Держит Playwright и контекст Chrome/Edge в ОДНОМ выделенном системном потоке.
+    Это полностью решает проблему блокировки профиля data/avito_profile и падений
+    на 2-м, 3-м и последующих сканах в Windows!
+    """
+    def __init__(self) -> None:
+        self._q: queue.Queue = queue.Queue()
+        self._started = False
+        self._start_lock = threading.Lock()
+
+    def _ensure_started(self) -> None:
+        with self._start_lock:
+            if self._started:
+                return
+            t = threading.Thread(target=self._loop, name="avito-browser-worker", daemon=True)
+            t.start()
+            self._started = True
+
+    def submit(self, cmd: str, payload: dict, timeout: float = 150.0):
+        self._ensure_started()
+        res_q: queue.Queue = queue.Queue(maxsize=1)
+        self._q.put((cmd, payload, res_q))
+        try:
+            ok, val = res_q.get(timeout=timeout)
+            if ok:
+                return val
+            raise RuntimeError(str(val))
+        except queue.Empty as e:
+            raise RuntimeError("Превышено время ожидания ответа от браузера.") from e
+
+    def _loop(self) -> None:
+        if sys.platform == "win32":
+            try:
+                asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
+            except Exception:
+                pass
+
+        pw_cm = None
+        pw = None
+        ctx = None
+        ch_name = "browser"
+        last_used = 0.0
+
+        def _close_ctx():
+            nonlocal ctx
+            if ctx is not None:
+                try:
+                    ctx.close()
+                except Exception:
+                    pass
+                ctx = None
+
+        def _ensure_pw():
+            nonlocal pw_cm, pw
+            if pw is None:
+                from playwright.sync_api import sync_playwright  # type: ignore
+                pw_cm = sync_playwright()
+                pw = pw_cm.start()
+            return pw
+
+        def _open_ctx(headless: bool, proxy: str | None):
+            nonlocal ctx, ch_name
+            p = _ensure_pw()
+            BROWSER_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+            _clean_stale_profile_locks()
+
+            args = [
+                "--disable-blink-features=AutomationControlled",
+                "--disable-background-mode",
+                "--disable-backgrounding-occluded-windows",
+                "--disable-features=Translate,msEdgeBackgroundMode,StartupBoost",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--no-service-autorun",
+            ]
+            if sys.platform.startswith("linux"):
+                args.append("--no-sandbox")
+
+            common_kw = dict(
+                user_data_dir=str(BROWSER_PROFILE_DIR),
+                headless=headless,
+                args=args,
+                locale="ru-RU",
+                timezone_id="Europe/Moscow",
+                user_agent=USER_AGENT,
+                viewport={"width": 1366, "height": 840},
+            )
+            if proxy:
+                common_kw["proxy"] = {"server": proxy}
+
+            # Сначала пробуем Chrome (не имеет фонового StartupBoost Windows), затем Edge, затем Chromium
+            last_err = None
+            for channel in ("chrome", "msedge", None):
+                try:
+                    kw = dict(common_kw)
+                    if channel:
+                        kw["channel"] = channel
+                    c = p.chromium.launch_persistent_context(**kw)
+                    c.add_init_script(STEALTH_INIT_SCRIPT)
+                    # Блокируем только внешние рекламные/метрические домены
+                    c.route(
+                        "**/*",
+                        lambda route: route.abort()
+                        if any(d in route.request.url for d in BLOCKED_TRACKER_DOMAINS)
+                        else route.continue_(),
+                    )
+                    ctx = c
+                    ch_name = channel or "chromium"
+                    return ctx, ch_name
+                except Exception as e:  # noqa: BLE001
+                    last_err = e
+                    continue
+            raise RuntimeError(f"Не удалось запустить браузер (Chrome/Edge): {last_err}")
+
+        def _sync_cookies_from_ctx(c) -> int:
+            try:
+                cookies = c.cookies("https://www.avito.ru")
+                return inject_browser_cookies(cookies, user_agent=USER_AGENT)
+            except Exception:
+                return 0
+
+        while True:
+            try:
+                item = self._q.get(timeout=45.0)
+            except queue.Empty:
+                # Закрываем простаивающий контекст через 4 минуты тишины, чтобы не держать ОЗУ
+                if ctx is not None and (time.time() - last_used > 240):
+                    _close_ctx()
+                continue
+
+            cmd, payload, res_q = item
+            last_used = time.time()
+
+            if cmd == "reset":
+                if payload.get("clear_profile_cookies") and ctx is not None:
+                    try:
+                        ctx.clear_cookies()
+                    except Exception:
+                        pass
+                _close_ctx()
+                res_q.put((True, {"ok": True}))
+                continue
+
+            if cmd == "unlock":
+                _close_ctx()
+                cfg = settings.load_settings()
+                proxies = cfg.get("proxies") or []
+                proxy = proxies[0] if proxies else None
+                timeout_sec = int(payload.get("timeout_sec", 120))
+                try:
+                    c, used_ch = _open_ctx(headless=False, proxy=proxy)
+                    try:
+                        page = c.pages[0] if c.pages else c.new_page()
+                        page.goto(f"{AVITO_BASE}/all/{AVITO_CATEGORY_ALL}", wait_until="domcontentloaded", timeout=30000)
+                        deadline = time.time() + timeout_sec
+                        unlocked = False
+                        while time.time() < deadline:
+                            try:
+                                html = page.content()
+                                if not is_blocked_html(html) and (
+                                    'data-marker="item"' in html
+                                    or "iva-item-root" in html
+                                    or 'data-marker="search-form' in html
+                                ):
+                                    unlocked = True
+                                    break
+                            except Exception:
+                                pass
+                            page.wait_for_timeout(1300)
+
+                        saved = _sync_cookies_from_ctx(c)
+                        if unlocked:
+                            res_q.put((True, {
+                                "ok": True,
+                                "browser": used_ch,
+                                "cookies_saved": saved,
+                                "message": f"Доступ подтверждён ({used_ch}), сохранено кук: {saved}.",
+                            }))
+                        else:
+                            res_q.put((True, {
+                                "ok": False,
+                                "browser": used_ch,
+                                "cookies_saved": saved,
+                                "error": "Окно закрыто до загрузки Avito или истекло время ожидания.",
+                            }))
+                    finally:
+                        _close_ctx()
+                except Exception as e:  # noqa: BLE001
+                    _close_ctx()
+                    res_q.put((True, {
+                        "ok": False,
+                        "error": f"Не удалось открыть окно браузера ({e}). Доступно при локальном запуске на ПК.",
+                    }))
+                continue
+
+            if cmd == "fetch_urls":
+                urls_with_labels: list[tuple[str, str]] = payload["urls"]
+                on_progress = payload.get("on_progress")
+                cfg = settings.load_settings()
+                proxies = cfg.get("proxies") or []
+                proxy = proxies[0] if proxies else None
+
+                html_pages: list[str] = []
+                warnings: list[str] = []
+                total = len(urls_with_labels)
+
+                try:
+                    # Проверяем живость существующего контекста или поднимаем новый
+                    if ctx is not None:
+                        try:
+                            _ = ctx.pages
+                        except Exception:
+                            _close_ctx()
+                    if ctx is None:
+                        _open_ctx(headless=True, proxy=proxy)
+
+                    page = ctx.pages[0] if ctx.pages else ctx.new_page()
+                    for i, (target_url, label) in enumerate(urls_with_labels):
+                        if on_progress:
+                            try:
+                                on_progress(i + 1, total, f"[{ch_name}] {label}")
+                            except Exception:
+                                pass
+                        try:
+                            if page.is_closed():
+                                page = ctx.new_page()
+                            page.goto(target_url, wait_until="domcontentloaded", timeout=26000)
+                            try:
+                                page.wait_for_selector(
+                                    '[data-marker="item"], [class*="iva-item-root"], [data-marker="empty-results"]',
+                                    timeout=6500,
+                                )
+                            except Exception:
+                                page.wait_for_timeout(1500)
+
+                            # Плавный микро-скролл для догрузки цен и слайдера фото
+                            try:
+                                page.evaluate("window.scrollBy(0, 480)")
+                                page.wait_for_timeout(280)
+                                page.evaluate("window.scrollBy(0, 520)")
+                                page.wait_for_timeout(250)
+                            except Exception:
+                                pass
+
+                            content = page.content()
+                            if is_blocked_html(content):
+                                warnings.append(
+                                    "Avito запросил капчу. Нажмите «🔓 Капча / Куки», один раз пройдите проверку в окне браузера — куки сохранятся."
+                                )
+                                break
+
+                            html_pages.append(content)
+                            _sync_cookies_from_ctx(ctx)
+                            if i + 1 < total:
+                                time.sleep(random.uniform(1.0, 2.0))
+                        except Exception as e:  # noqa: BLE001
+                            log.info("Ошибка загрузки вкладки (%s), переоткрываем вкладку...", e)
+                            try:
+                                page.close()
+                            except Exception:
+                                pass
+                            page = ctx.new_page()
+                            warnings.append(f"Таймаут страницы ({str(e)[:90]}).")
+                            break
+
+                    res_q.put((True, (html_pages, f"browser:{ch_name}", warnings)))
+                except Exception as e:  # noqa: BLE001
+                    _close_ctx()
+                    res_q.put((True, ([], "browser", [str(e)])))
+
+
+_BROWSER_WORKER = _BrowserWorker()
 
 
 def _fetch_urls_via_browser(
@@ -444,128 +746,59 @@ def _fetch_urls_via_browser(
     headless: bool = True,
     on_progress: Callable[[int, int, str], None] | None = None,
 ) -> tuple[list[str], str, list[str]]:
-    if sys.platform == "win32":
-        try:
-            asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
-        except Exception:
-            pass
-
     try:
-        from playwright.sync_api import sync_playwright  # type: ignore
+        import playwright  # noqa: F401
     except ImportError:
         return [], "none", ["Пакет playwright не установлен (запустите start.bat)."]
 
-    cfg = settings.load_settings()
-    proxies = cfg.get("proxies") or []
-    proxy = proxies[0] if proxies else None
-
-    html_pages: list[str] = []
-    warnings: list[str] = []
-    engine_used = "browser"
-    total = len(urls_with_labels)
-
-    with _BROWSER_LOCK:
-        try:
-            with sync_playwright() as pw:
-                ctx, ch_name = _launch_browser_context(pw, headless=headless, proxy=proxy)
-                engine_used = f"browser:{ch_name}"
-                try:
-                    page = ctx.pages[0] if ctx.pages else ctx.new_page()
-                    for i, (target_url, label) in enumerate(urls_with_labels):
-                        if on_progress:
-                            on_progress(i + 1, total, f"[{ch_name}] {label}")
-                        try:
-                            page.goto(target_url, wait_until="domcontentloaded", timeout=25000)
-                            try:
-                                page.wait_for_selector('[data-marker="item"], [class*="iva-item-root"]', timeout=6000)
-                            except Exception:
-                                page.wait_for_timeout(1400)
-                            content = page.content()
-                            if is_blocked_html(content):
-                                warnings.append(
-                                    "Avito запросил капчу. Нажмите «🔓 Капча / Куки», один раз пройдите проверку в браузере — куки сохранятся."
-                                )
-                                break
-                            html_pages.append(content)
-                            _export_context_cookies(ctx)
-                            if i + 1 < total:
-                                time.sleep(random.uniform(1.1, 2.2))
-                        except Exception as e:  # noqa: BLE001
-                            warnings.append(f"Таймаут загрузки страницы ({e}).")
-                            break
-                finally:
-                    ctx.close()
-        except Exception as e:  # noqa: BLE001
-            warnings.append(str(e))
-
-    return html_pages, engine_used, warnings
+    try:
+        return _BROWSER_WORKER.submit(
+            "fetch_urls",
+            {"urls": urls_with_labels, "headless": headless, "on_progress": on_progress},
+            timeout=140.0,
+        )
+    except Exception as e:  # noqa: BLE001
+        return [], "browser", [str(e)]
 
 
 def unlock_avito_interactive(timeout_sec: int = 120) -> dict:
-    if sys.platform == "win32":
-        try:
-            asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
-        except Exception:
-            pass
-
     try:
-        from playwright.sync_api import sync_playwright  # type: ignore
+        import playwright  # noqa: F401
     except ImportError:
         return {"ok": False, "error": "Playwright не установлен."}
 
-    cfg = settings.load_settings()
-    proxies = cfg.get("proxies") or []
-    proxy = proxies[0] if proxies else None
+    try:
+        return _BROWSER_WORKER.submit("unlock", {"timeout_sec": timeout_sec}, timeout=timeout_sec + 25.0)
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "error": str(e)}
 
-    with _BROWSER_LOCK:
+
+def reset_all_engines(clear_cookies: bool = False) -> dict:
+    """Полный сброс живой TLS-сессии и перезапуск контекста браузера."""
+    reset_http_session(clear_disk=clear_cookies)
+    if _BROWSER_WORKER._started:
         try:
-            with sync_playwright() as pw:
-                ctx, ch_name = _launch_browser_context(pw, headless=False, proxy=proxy)
-                try:
-                    page = ctx.pages[0] if ctx.pages else ctx.new_page()
-                    page.goto(f"{AVITO_BASE}/all/{AVITO_CATEGORY_ALL}", wait_until="domcontentloaded", timeout=30000)
-                    deadline = time.time() + timeout_sec
-                    unlocked = False
-                    while time.time() < deadline:
-                        try:
-                            html = page.content()
-                            if not is_blocked_html(html) and (
-                                'data-marker="item"' in html
-                                or 'iva-item-root' in html
-                                or 'data-marker="search-form' in html
-                            ):
-                                unlocked = True
-                                break
-                        except Exception:
-                            pass
-                        page.wait_for_timeout(1400)
-
-                    saved = _export_context_cookies(ctx)
-                    if unlocked:
-                        return {
-                            "ok": True,
-                            "browser": ch_name,
-                            "cookies_saved": saved,
-                            "message": f"Доступ подтверждён ({ch_name}), сохранено кук: {saved}.",
-                        }
-                    return {
-                        "ok": False,
-                        "browser": ch_name,
-                        "cookies_saved": saved,
-                        "error": "Окно закрыто до загрузки Avito или истекло время ожидания.",
-                    }
-                finally:
-                    try:
-                        ctx.close()
-                    except Exception:
-                        pass
-        except Exception as e:  # noqa: BLE001
-            return {
-                "ok": False,
-                "error": f"Не удалось открыть окно браузера ({e}). Доступно при локальном запуске на ПК.",
-            }
+            _BROWSER_WORKER.submit("reset", {"clear_profile_cookies": clear_cookies}, timeout=15.0)
+        except Exception:
+            pass
+    _clean_stale_profile_locks()
+    return {"ok": True, "cookies_cleared": clear_cookies}
 
 
+def _shutdown_browser_worker() -> None:
+    if _BROWSER_WORKER._started:
+        try:
+            _BROWSER_WORKER.submit("reset", {}, timeout=4.0)
+        except Exception:
+            pass
+
+
+atexit.register(_shutdown_browser_worker)
+
+
+# ---------------------------------------------------------------------------
+# Основной конвейер сканирования Avito
+# ---------------------------------------------------------------------------
 def scan_avito_pipeline(
     query: str = "",
     include_keywords: str = "",
@@ -611,9 +844,11 @@ def scan_avito_pipeline(
     blocked = False
     engine_used = "chrome_tls"
     total_steps = len(urls_plan)
+    remaining_for_browser: list[tuple[str, str]] = []
 
-    need_browser = engine_mode == "browser"
-    if not need_browser:
+    if engine_mode == "browser":
+        remaining_for_browser = list(urls_plan)
+    else:
         http_sess = AvitoHttpSession()
         try:
             http_sess.warmup()
@@ -621,34 +856,47 @@ def scan_avito_pipeline(
                 if on_progress:
                     on_progress(idx + 1, total_steps, f"Сканируем: {label}")
                 try:
-                    resp = http_sess.get(u, referer=AVITO_BASE + "/")
+                    resp = http_sess.get(u)
                     if resp.status_code == 200:
-                        raw_cards.extend(_parse_search_html(resp.text, resp.url))
+                        parsed_page = _parse_search_html(resp.text, resp.url)
+                        if not parsed_page and not is_genuine_empty_search_html(resp.text):
+                            # Avito отдал пустую JS-оболочку без карточек — переключаемся на реальный браузер!
+                            if engine_mode == "auto":
+                                log.info("Пустой ответ без карточек на %s — добираем через браузер...", label)
+                                remaining_for_browser = urls_plan[idx:]
+                            else:
+                                blocked = True
+                                warnings.append("Avito потребовал JS-проверку браузера. Переключите движок на «Авто».")
+                            break
+                        raw_cards.extend(parsed_page)
                     else:
-                        warnings.append(f"Avito вернул HTTP {resp.status_code}")
+                        if engine_mode == "auto":
+                            remaining_for_browser = urls_plan[idx:]
+                        else:
+                            warnings.append(f"Avito вернул HTTP {resp.status_code}")
                         break
                     if idx + 1 < total_steps:
                         fetcher.human_delay()
                 except BlockedError as be:
                     if engine_mode == "auto":
-                        log.info("Прямой TLS ограничен (%s) — переключаемся на браузер...", be)
-                        need_browser = True
+                        log.info("Прямой TLS ограничен (%s) — передаём оставшиеся запросы в браузер...", be)
+                        remaining_for_browser = urls_plan[idx:]
                     else:
                         blocked = True
-                        warnings.append(f"{be}. Включите режим «Авто / Браузер» или добавьте прокси.")
+                        warnings.append(f"{be}. Включите режим «Авто / Браузер» или нажмите «Капча / Куки».")
                     break
         finally:
             http_sess.close()
 
-    if need_browser and not raw_cards:
+    if remaining_for_browser:
         html_pages, browser_label, b_warns = _fetch_urls_via_browser(
-            urls_plan, headless=True, on_progress=on_progress
+            remaining_for_browser, headless=True, on_progress=on_progress
         )
-        engine_used = browser_label
+        engine_used = browser_label if not raw_cards else f"chrome_tls+{browser_label}"
         warnings.extend(b_warns)
         for h in html_pages:
             raw_cards.extend(_parse_search_html(h, AVITO_BASE))
-        if not html_pages and b_warns:
+        if not raw_cards and not html_pages and b_warns:
             blocked = True
 
     allow_kids = "детск" in (query or "").lower()
@@ -668,14 +916,31 @@ def scan_avito_pipeline(
             title = item.get("title", "")
             desc = item.get("description", "")
             params = item.get("params", "")
+            full_txt = f"{title} {desc} {params}"
+
             cat = classify_item_type(title, desc, params)
-            brand = detect_brand(f"{title} {desc}")
+            brand = detect_brand(full_txt) or infer_brand_from_query(full_txt, query)
+            # Если пользователь искал конкретный бренд (например, RAF Simons), а в заголовке нет слова «куртка»
+            # (например «Raf Simons Archive SS04»), не выбрасываем вещь как 'other'!
             if cat == "other" and brand:
-                cat = "clothing"
+                t_low = " " + title.lower().replace("ё", "е") + " "
+                from app.matcher import OTHER_ACCESSORY_KEYWORDS
+                if not any(ak.replace("ё", "е") in t_low for ak in OTHER_ACCESSORY_KEYWORDS):
+                    sz_hint = extract_size(title, desc, params)
+                    if re.match(r"^(?:3[6-9]|4[0-5])(?:\.5)?$", sz_hint):
+                        cat = "footwear"
+                    else:
+                        cat = "clothing"
+
+            nuances = detect_nuances(title, desc)
+            cond = assess_condition(title, desc, params, nuances=nuances)
+
             item["category"] = cat
             item["brand"] = brand
             item["size"] = extract_size(title, desc, params)
-            item["nuances"] = detect_nuances(title, desc)
+            item["nuances"] = nuances
+            item["condition_grade"] = cond["grade"]
+            item["condition_score"] = cond["score_10"]
 
             junk, _reason = is_junk_listing(
                 item,
@@ -721,14 +986,14 @@ def scan_avito_pipeline(
                 min_price=min_price, max_price=max_price, only_delivery=only_delivery,
             )
             supp_cards: list[dict] = []
-            if engine_used.startswith("browser"):
+            if "browser" in engine_used:
                 h_list, _, _ = _fetch_urls_via_browser([(supp_url, supp_q)], headless=True)
                 for h in h_list:
                     supp_cards.extend(_parse_search_html(h, AVITO_BASE))
             else:
                 s2 = AvitoHttpSession()
                 try:
-                    r2 = s2.get(supp_url, referer=AVITO_BASE + "/")
+                    r2 = s2.get(supp_url)
                     if r2.status_code == 200:
                         supp_cards.extend(_parse_search_html(r2.text, r2.url))
                 except Exception:
@@ -781,11 +1046,11 @@ def search_avito(
 
 
 def fetch_avito_item(url: str) -> Optional[dict]:
-    """Загружает карточку товара Avito целиком: все фото в высоком разрешении, полное описание, параметры и продавца."""
+    """Загружает карточку товара Avito целиком: все фото в высоком разрешении, полное описание, состояние и продавца."""
     sess = AvitoHttpSession()
     html = ""
     try:
-        resp = sess.get(url, referer=AVITO_BASE + "/")
+        resp = sess.get(url)
         if resp.status_code == 200:
             html = resp.text
     except BlockedError:
@@ -829,7 +1094,6 @@ def fetch_avito_item(url: str) -> Optional[dict]:
     params_node = soup.select_one('[data-marker="item-view/item-params"]')
     params = _clean_text(params_node)
 
-    # Собираем все фото галереи (бирки, швы, артикул)
     images: list[str] = []
     for sel in (
         '[data-marker="image-frame/image-wrapper"] img',
@@ -843,7 +1107,6 @@ def fetch_avito_item(url: str) -> Optional[dict]:
             if u.startswith("http") and u not in images:
                 images.append(u)
 
-    # Также ищем полноразмерные фото в JSON-скриптах страницы (1280x960)
     for m in re.finditer(r'"1280x960"\s*:\s*"(https?:[^"]+)"', html):
         clean_u = m.group(1).replace("\\u002F", "/").replace("\\/", "/")
         if clean_u not in images:
@@ -862,6 +1125,8 @@ def fetch_avito_item(url: str) -> Optional[dict]:
     brand = detect_brand(f"{title} {description} {params}")
     if cat == "other" and brand:
         cat = "clothing"
+    nuances = detect_nuances(title, description)
+    cond = assess_condition(title, description, params, nuances=nuances)
 
     return {
         "source": "avito",
@@ -872,7 +1137,9 @@ def fetch_avito_item(url: str) -> Optional[dict]:
         "category": cat,
         "size": extract_size(title, description, params),
         "brand": brand,
-        "nuances": detect_nuances(title, description),
+        "nuances": nuances,
+        "condition_grade": cond["grade"],
+        "condition_score": cond["score_10"],
         "price": price,
         "url": url.split("?")[0],
         "image_url": image_url,

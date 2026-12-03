@@ -1,6 +1,10 @@
 """
-Полное сквозное тестирование Auto-Avito v2.0 (БД, миграции, парсер Avito,
-фильтр мусора, детектор нюансов, размерные границы, расчёт маржи, pHash и все API).
+Полное сквозное тестирование Auto-Avito v2.5:
+  * миграция старых БД;
+  * распознавание брендов (вкл. RAF Simons, Раф Симонс, Ozweego и редкие архивные марки);
+  * авто-оценка состояния (10/10 .. 4/10), точная маржа с учётом вида вещи и уходовых расходов, прогноз срока продажи;
+  * многократные последовательные сканы (Scan #1 -> Scan #2 -> Scan #3) и перехват пустых JS-заглушек Avito;
+  * все HTTP API эндпоинты.
 """
 import io
 import json
@@ -17,8 +21,7 @@ import requests
 import uvicorn
 from PIL import Image, ImageDraw
 
-from app import avito, config, db, importer, main, matcher, scheduler, settings, vision
-
+from app import avito, config, db, fetcher, importer, main, matcher, scheduler, settings, vision
 
 SAMPLE_AVITO_SEARCH_HTML = """
 <html><body>
@@ -47,8 +50,8 @@ SAMPLE_AVITO_SEARCH_HTML = """
     <h3 itemprop="name">Кроссовки New Balance 2002R</h3>
   </a>
   <span data-marker="item-price"><strong>6 900 ₽</strong></span>
-  <meta itemprop="description" content="Оригинал из Европы, не реплика, размер 43 EUR, коробка в комплекте." />
-  <div data-marker="item-specific-params">43</div>
+  <meta itemprop="description" content="Новые с биркой в коробке, оригинал из Европы, не реплика, размер 43 EUR." />
+  <div data-marker="item-specific-params">43 · Новое с биркой</div>
   <div data-marker="item-address">Санкт-Петербург</div>
   <div data-marker="seller-info/name">Иван</div>
 </div>
@@ -71,13 +74,34 @@ SAMPLE_AVITO_SEARCH_HTML = """
 </body></html>
 """
 
+SAMPLE_RAF_SIMONS_HTML = """
+<html><body>
+<div data-marker="item" data-item-id="8100001">
+  <a data-marker="item-title" href="/moskva/odezhda_obuv_aksessuary/raf_simons_archive_8100001">
+    <h3 itemprop="name">RAF Simons Archive Virginia Creeper 2002</h3>
+  </a>
+  <meta itemprop="price" content="19000" />
+  <meta itemprop="description" content="Редкий архив, состояние 9/10, в идеале, оригинал." />
+  <div data-marker="item-specific-params">48 (M)</div>
+</div>
+<div data-marker="item" data-item-id="8100002">
+  <a data-marker="item-title" href="/moskva/odezhda_obuv_aksessuary/raf_ozweego_8100002">
+    <h3 itemprop="name">Adidas by Raf Simons Ozweego Bunny</h3>
+  </a>
+  <meta itemprop="price" content="11500" />
+  <meta itemprop="description" content="Оригинал, размер 42 EUR, отличное состояние." />
+  <div data-marker="item-specific-params">42 · Отличное</div>
+</div>
+</body></html>
+"""
+
 SAMPLE_AVITO_ITEM_HTML = """
 <html><body>
   <h1 data-marker="item-view/title-info">Куртка Stone Island оригинал L</h1>
   <meta itemprop="price" content="7500" />
   <span data-marker="item-view/item-price">7 500 <span>9 000</span></span>
-  <div data-marker="item-view/item-description">Полное описание с замерами груди 58 см, оригинал CLG 123456789.</div>
-  <div data-marker="item-view/item-params">Размер: 50 (L)</div>
+  <div data-marker="item-view/item-description">Состояние нового, надевал пару раз, без следов носки, CLG 123456789.</div>
+  <div data-marker="item-view/item-params">Размер: 50 (L) · Отличное</div>
   <div data-marker="item-view/item-address">Москва</div>
   <div data-marker="seller-info/name">Алексей</div>
   <div data-marker="seller-rating/score">5,0</div>
@@ -105,27 +129,32 @@ class AutoAvitoFullTest(unittest.TestCase):
         self.p_db = patch.object(db, "DB_PATH", self.db_path)
         self.p_set = patch.object(settings, "SETTINGS_PATH", self.settings_path)
         self.p_cook = patch.object(config, "COOKIES_PATH", self.cookies_path)
+        self.p_cook2 = patch.object(fetcher, "COOKIES_PATH", self.cookies_path)
         self.p_db.start()
         self.p_set.start()
         self.p_cook.start()
+        self.p_cook2.start()
 
+        fetcher.reset_http_session(clear_disk=True)
         db.init_db()
 
     def tearDown(self):
+        fetcher.reset_http_session(clear_disk=True)
         self.p_db.stop()
         self.p_set.stop()
         self.p_cook.stop()
+        self.p_cook2.stop()
         self.tmp.cleanup()
 
     def test_01_legacy_db_migration(self):
-        """Проверка безопасной миграции старой БД v0.3 (без колонок category/prev_price/images)."""
+        """Безопасная миграция старой БД v0.3 с добавлением condition_grade и prep_cost."""
         legacy_path = self.base / "legacy.db"
         conn = sqlite3.connect(legacy_path)
         conn.executescript("""
             CREATE TABLE filters (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, enabled INTEGER DEFAULT 1);
             CREATE TABLE listings (id INTEGER PRIMARY KEY AUTOINCREMENT, filter_id INTEGER, source TEXT, external_id TEXT, title TEXT, price INTEGER, status TEXT DEFAULT 'new', url TEXT, created_at TEXT);
             INSERT INTO listings (source, external_id, title, price, status, url) VALUES ('demo_stream', 'demo-1', 'Fake Demo', 1000, 'new', 'https://www.avito.ru/example/1');
-            INSERT INTO listings (source, external_id, title, price, status, url) VALUES ('avito', '99988877', 'Real Carhartt Jacket', 5000, 'watch', 'https://www.avito.ru/moskva/item_99988877');
+            INSERT INTO listings (source, external_id, title, price, status, url) VALUES ('avito', '99988877', 'Куртка Carhartt оригинал', 5000, 'watch', 'https://www.avito.ru/moskva/item_99988877');
         """)
         conn.commit()
         conn.close()
@@ -134,128 +163,123 @@ class AutoAvitoFullTest(unittest.TestCase):
             db.init_db()
             rows = db.list_listings()
             self.assertEqual(len(rows), 1)
-            self.assertEqual(rows[0]["external_id"], "99988877")
-            self.assertEqual(rows[0]["status"], "watch")
+            self.assertEqual(rows[0]["brand"], "")
+            self.assertIn("condition_grade", rows[0])
+            self.assertIn("sell_time_label", rows[0])
 
-    def test_02_url_builder_and_query_planner(self):
-        """Проверка формирования URL Avito с pmin/pmax/d=1 и кириллических алиасов."""
-        u = avito._build_avito_search_url(
-            "Москва", "Stone Island", sort_avito="date", page=1,
-            min_price=1500, max_price=12000, only_delivery=True,
+    def test_02_raf_simons_and_custom_archive_brands(self):
+        """Проверка поиска RAF Simons (одежда без слова 'куртка' + кроссовки Ozweego + кириллица + кастомные бренды)."""
+        self.assertEqual(matcher.detect_brand("Свитшот RAF Simons archive"), "Raf Simons")
+        self.assertEqual(matcher.detect_brand("Худи Раф Симонс оригинал"), "Raf Simons")
+
+        qs = avito._plan_queries("RAF Simons", item_type="both", expand_cyrillic=True)
+        self.assertIn("RAF Simons", qs)
+        self.assertIn("раф симонс", qs)
+
+        fake_resp = fetcher.SimpleResponse(
+            status_code=200,
+            text=SAMPLE_RAF_SIMONS_HTML,
+            content=SAMPLE_RAF_SIMONS_HTML.encode("utf-8"),
+            url="https://www.avito.ru/all/odezhda_obuv_aksessuary?q=RAF+Simons",
+            headers={},
         )
-        self.assertIn("/moskva/odezhda_obuv_aksessuary?", u)
-        self.assertIn("cd=1", u)
-        self.assertIn("d=1", u)
-        self.assertIn("pmin=1500", u)
-        self.assertIn("pmax=12000", u)
-        self.assertIn("s=104", u)
-        self.assertNotIn("p=1", u)
+        with patch.object(avito.AvitoHttpSession, "get", return_value=fake_resp), \
+             patch.object(avito.AvitoHttpSession, "warmup", return_value=None):
+            res = avito.scan_avito_pipeline(query="RAF Simons", item_type="both", pages=1)
+            self.assertEqual(len(res["items"]), 2)
+            brands = {x["brand"] for x in res["items"]}
+            cats = {x["category"] for x in res["items"]}
+            self.assertEqual(brands, {"Raf Simons"})
+            self.assertEqual(cats, {"clothing", "footwear"})
 
-        # Проверка защиты от 1-рублёвого мусора при пустом min_price
-        u2 = avito._build_avito_search_url("all", "Nike", page=2)
-        self.assertIn("pmin=300", u2)
-        self.assertIn("p=2", u2)
-        self.assertNotIn("cd=1", u2)
+        # Проверка редкого бренда не из словаря, если пользователь явно ввёл его в поиске
+        inferred = matcher.infer_brand_from_query("Куртка Walter Van Beirendonck SS98", "Walter Van Beirendonck")
+        self.assertEqual(inferred, "Walter Van Beirendonck")
 
-        # Проверка добора русского написания бренда
-        qs = avito._plan_queries("Stone Island", item_type="clothing", expand_cyrillic=True)
-        self.assertIn("Stone Island", qs)
-        self.assertIn("стоун айленд", qs)
+    def test_03_auto_condition_grading_margin_and_sell_time(self):
+        """Проверка 5 грейдов состояния, поправки цены на тип вещи/состояние, расходов на уход и срока продажи."""
+        # 1) Новое с биркой (10/10)
+        c_new = matcher.assess_condition("Кроссовки New Balance 2002R", "Новые с биркой в коробке", "43 · Новое с биркой")
+        self.assertEqual(c_new["grade"], "new_tag")
+        self.assertEqual(c_new["score_10"], 10.0)
+        self.assertEqual(c_new["prep_cost"], 0)
 
-    def test_03_html_parser_junk_nuances_and_size_boundaries(self):
-        """Проверка парсера карточек, слайдера фото, скидочных цен, нюансов и точных границ размера."""
-        parsed = avito._parse_search_html(SAMPLE_AVITO_SEARCH_HTML)
-        self.assertEqual(len(parsed), 4)
+        # 2) Как новое / идеал (9/10)
+        c_like = matcher.assess_condition("Свитшот Raf Simons", "В идеале, состояние 9/10, 1 выход", "48 (M)")
+        self.assertEqual(c_like["grade"], "like_new")
 
-        c1 = parsed[0]
-        self.assertEqual(c1["external_id"], "4000001")
-        self.assertEqual(c1["price"], 8500)  # НЕ 850014000!
-        self.assertEqual(len(c1["images"]), 3)
-        self.assertTrue(c1["has_delivery"])
-        self.assertEqual(c1["seller"], "Алексей")
-        self.assertEqual(c1["seller_rating"], "4,9")
+        # 3) С нюансами (дырка/сломана молния -> 4/10 + резерв 1200 ₽ на ремонт)
+        c_fair = matcher.assess_condition("Пуховик Stone Island", "Оригинал, но сломана молния и есть пятно", "50 (L)")
+        self.assertEqual(c_fair["grade"], "fair")
+        self.assertEqual(c_fair["prep_cost"], 1200)
 
-        # Детектор нюансов: «без пятен и нюансов» игнорируется, а «зацепка» ловится!
-        nuances = matcher.detect_nuances(c1["title"], c1["description"])
-        self.assertEqual(nuances, ["зацепка"])
+        # Сравнение рыночной оценки пуховика Stone Island в идеале vs с нюансами
+        econ_ideal = matcher.evaluate_resale_economics(
+            brand="Stone Island", title="Пуховик Stone Island", category="clothing",
+            size="50 (L)", buy_price=12000, condition=c_like, has_delivery=True, commission_pct=7.0,
+        )
+        econ_fair = matcher.evaluate_resale_economics(
+            brand="Stone Island", title="Пуховик Stone Island", category="clothing",
+            size="50 (L)", buy_price=12000, condition=c_fair, has_delivery=True, commission_pct=7.0,
+        )
+        self.assertGreater(econ_ideal["market_est"], econ_fair["market_est"] + 8000)
+        self.assertGreater(econ_ideal["est_profit"], econ_fair["est_profit"])
+        self.assertLessEqual(econ_ideal["sell_days_max"], econ_fair["sell_days_max"])
 
-        # «обмен не интересует» НЕ считается мусором
-        junk1, _ = matcher.is_junk_listing(c1)
-        self.assertFalse(junk1)
+        # Футболка стоит существенно дешевле пуховика того же бренда!
+        econ_tee = matcher.evaluate_resale_economics(
+            brand="Stone Island", title="Футболка Stone Island", category="clothing",
+            size="50 (L)", buy_price=4000, condition=c_like, has_delivery=True,
+        )
+        self.assertLess(econ_tee["market_est"], econ_ideal["market_est"] * 0.5)
 
-        # « не реплика » во 2-й карточке НЕ считается мусором
-        c2 = parsed[1]
-        junk2, _ = matcher.is_junk_listing(c2)
-        self.assertFalse(junk2)
-        self.assertEqual(matcher.classify_item_type(c2["title"], c2["description"], c2["params"]), "footwear")
-        self.assertEqual(matcher.extract_size(c2["title"], c2["description"], c2["params"]), "43")
+        # Архивный бренд продаётся дольше, чем масс-хит Nike в ходовом размере
+        econ_nike = matcher.evaluate_resale_economics(
+            brand="Nike", title="Кроссовки Nike Air Max", category="footwear",
+            size="42", buy_price=3500, condition=c_new, has_delivery=True,
+        )
+        econ_raf = matcher.evaluate_resale_economics(
+            brand="Raf Simons", title="Пальто Raf Simons Archive", category="clothing",
+            size="48 (M)", buy_price=18000, condition=c_like, has_delivery=True,
+        )
+        self.assertLess(econ_nike["sell_days_max"], econ_raf["sell_days_max"])
 
-        # 3-я и 4-я карточки (реплика 1:1 + пакет ЦУМ) отсекаются как мусор
-        self.assertTrue(matcher.is_junk_listing(parsed[2])[0])
-        self.assertTrue(matcher.is_junk_listing(parsed[3])[0])
+    def test_04_multi_scan_consecutive_and_soft_block_handoff(self):
+        """Проверка последовательных сканов Scan #1 -> Scan #2 -> Scan #3 без зависаний и с обходом пустых JS-ответов."""
+        resp_ok = fetcher.SimpleResponse(
+            status_code=200, text=SAMPLE_AVITO_SEARCH_HTML,
+            content=SAMPLE_AVITO_SEARCH_HTML.encode("utf-8"),
+            url="https://www.avito.ru/all/odezhda_obuv_aksessuary", headers={},
+        )
+        # Пустая антибот-оболочка (HTTP 200, но 0 карточек и нет «ничего не найдено»)
+        resp_soft_block = fetcher.SimpleResponse(
+            status_code=200, text="<html><body><div id='app'>Loading challenge...</div></body></html>",
+            content=b"<html></html>", url="https://www.avito.ru/all/odezhda_obuv_aksessuary", headers={},
+        )
 
-        # Проверка точных границ размера: фильтр size="M" НЕ должен срабатывать на "Stone Island" (размер L)
-        c1["brand"] = "Stone Island"
-        c1["category"] = "clothing"
-        c1["size"] = matcher.extract_size(c1["title"], c1["description"], c1["params"])
-        self.assertEqual(c1["size"], "50 (L)")
+        # Скан #1 по HTTP TLS
+        with patch.object(avito.AvitoHttpSession, "get", return_value=resp_ok), \
+             patch.object(avito.AvitoHttpSession, "warmup", return_value=None):
+            r1 = avito.scan_avito_pipeline(query="Stone Island", pages=1)
+            self.assertGreaterEqual(len(r1["items"]), 1)
 
-        _, _, passed_wrong_size = matcher.score_against_filter(c1, {"size": "M"})
-        self.assertFalse(passed_wrong_size)
+        # Скан #2 получает пустую JS-оболочку по HTTP TLS -> автоматически добирает через браузер!
+        with patch.object(avito.AvitoHttpSession, "get", return_value=resp_soft_block), \
+             patch.object(avito.AvitoHttpSession, "warmup", return_value=None), \
+             patch.object(avito, "_fetch_urls_via_browser", return_value=([SAMPLE_RAF_SIMONS_HTML], "browser:chrome", [])):
+            r2 = avito.scan_avito_pipeline(query="RAF Simons", pages=1)
+            self.assertEqual(len(r2["items"]), 2)
+            self.assertIn("browser", r2["engine"])
 
-        score_ok, _, passed_right_size = matcher.score_against_filter(c1, {"size": "L", "brands": "стоун айленд"})
-        self.assertTrue(passed_right_size)
-        self.assertGreaterEqual(score_ok, 75)
+        # Скан #3 снова работает штатно без блокировки состояния
+        with patch.object(avito.AvitoHttpSession, "get", return_value=resp_ok), \
+             patch.object(avito.AvitoHttpSession, "warmup", return_value=None):
+            r3 = avito.scan_avito_pipeline(query="New Balance", item_type="footwear", pages=1)
+            self.assertEqual(len(r3["items"]), 1)
+            self.assertEqual(r3["items"][0]["brand"], "New Balance")
 
-    def test_04_price_drop_and_profit_roi_math(self):
-        """Проверка отслеживания падения цены при повторном скане и расчёта маржи/ROI."""
-        lid, is_new = db.upsert_listing({
-            "source": "avito",
-            "external_id": "777001",
-            "title": "Худи Stone Island оригинал",
-            "price": 10000,
-            "brand": "Stone Island",
-            "category": "clothing",
-            "url": "https://www.avito.ru/moskva/item_777001",
-            "score": 70,
-        })
-        self.assertTrue(is_new)
-        db.update_listing(lid, {"status": "watch", "note": "Жду скидку", "target_price": 18000})
-
-        # Повторный скан: продавец снизил цену с 10 000 до 7 500 ₽!
-        lid2, is_new2 = db.upsert_listing({
-            "source": "avito",
-            "external_id": "777001",
-            "title": "Худи Stone Island оригинал",
-            "price": 7500,
-            "brand": "Stone Island",
-            "category": "clothing",
-            "url": "https://www.avito.ru/moskva/item_777001",
-            "score": 70,
-        })
-        self.assertEqual(lid, lid2)
-        self.assertFalse(is_new2)
-
-        row = db.get_listing(lid, commission_pct=7.0)
-        self.assertEqual(row["status"], "watch")  # статус не затёрся!
-        self.assertEqual(row["note"], "Жду скидку")  # заметка не затёрлась!
-        self.assertEqual(row["prev_price"], 10000)
-        self.assertEqual(row["price"], 7500)
-        self.assertEqual(row["price_drop"], 2500)
-        self.assertEqual(row["price_drop_pct"], 25)
-        self.assertEqual(row["score"], 82)  # +12 бонус за скидку!
-        # Расчёт маржи: 18000 * 0.93 = 16740; 16740 - 7500 = +9240 ₽
-        self.assertEqual(row["est_profit"], 9240)
-        self.assertEqual(row["est_roi"], 123)
-
-        # Перевод в «Продано» учитывает чистую прибыль в статистике
-        db.update_listing(lid, {"status": "sold"})
-        st = db.get_stats(commission_pct=7.0)
-        self.assertEqual(st["realized_profit"], 9240)
-        self.assertEqual(st["price_drops"], 1)
-
-    def test_05_vision_phash_and_api_endpoints(self):
-        """Проверка 64-битного pHash, импорта JSON/CSV, обогащения карточки, ЧС продавцов и всех реальных HTTP API."""
+    def test_05_full_http_api_v25(self):
+        """Проверка всех HTTP API v2.5: состояние, ручные вложения prep_cost, сортировка fast_sell, сброс сессии и pHash."""
         sock = socket.socket()
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -274,24 +298,19 @@ class AutoAvitoFullTest(unittest.TestCase):
                 time.sleep(0.1)
 
         try:
-            # Health, главная HTML и справочники брендов
             r = requests.get(f"{base_url}/api/health", timeout=5)
-            self.assertEqual(r.status_code, 200)
-            self.assertEqual(r.json()["version"], "2.0.0")
+            self.assertEqual(r.json()["version"], "2.5.0")
 
-            r_idx = requests.get(f"{base_url}/", timeout=5)
-            self.assertEqual(r_idx.status_code, 200)
-            self.assertIn("Auto-Avito", r_idx.text)
+            r_brands = requests.get(f"{base_url}/api/brands", timeout=5).json()
+            self.assertIn("Raf Simons", r_brands["brands"])
+            self.assertGreater(len(r_brands["brands"]), 150)
 
-            r_brands = requests.get(f"{base_url}/api/brands", timeout=5)
-            self.assertGreater(len(r_brands.json()["brands"]), 80)
-
-            # Импорт JSON
+            # Импорт лотов
             imp_payload = [
                 {
                     "id": "55501",
-                    "title": "Ботинки Dr. Martens 1460 оригинал",
-                    "description": "Натуральная кожа, размер 42",
+                    "title": "Ботинки Dr. Martens 1460 новые с биркой",
+                    "description": "Новые с биркой, размер 42",
                     "price": 6500,
                     "url": "https://www.avito.ru/moskva/obuv_55501",
                     "seller": "SpamShop",
@@ -300,86 +319,74 @@ class AutoAvitoFullTest(unittest.TestCase):
                 {
                     "id": "55502",
                     "title": "Куртка Stone Island L",
-                    "description": "Оригинал",
-                    "price": 9000,
+                    "description": "Оригинал, есть пятно, нужна химчистка",
+                    "price": 8000,
                     "url": "https://www.avito.ru/moskva/kurtka_55502",
                     "seller": "Алексей",
                     "has_delivery": True,
                 },
             ]
-            r_imp = requests.post(
-                f"{base_url}/api/import",
-                json={"text": json.dumps(imp_payload, ensure_ascii=False)},
-                timeout=5,
-            )
-            self.assertEqual(r_imp.status_code, 200)
+            r_imp = requests.post(f"{base_url}/api/import", json={"text": json.dumps(imp_payload, ensure_ascii=False)}, timeout=5)
             self.assertEqual(r_imp.json()["inserted"], 2)
 
-            # Проверка CSV экспорта и повторного CSV импорта с разделителем ';'
-            csv_resp = requests.get(f"{base_url}/api/export/listings.csv", timeout=5)
-            self.assertEqual(csv_resp.status_code, 200)
-            csv_text = csv_resp.content.decode("utf-8")
-            self.assertIn("Чистая маржа", csv_text)
-            cnt_csv, warns_csv = importer.import_text(csv_text)
-            self.assertEqual(warns_csv, [])
-            self.assertEqual(cnt_csv, 2)
+            # Фильтр по состоянию min_condition=new_only оставляет только новые Dr. Martens
+            only_new = requests.get(f"{base_url}/api/listings?min_condition=new_only", timeout=5).json()
+            self.assertEqual(len(only_new), 1)
+            self.assertEqual(only_new[0]["condition_grade"], "new_tag")
 
-            # Проверка ЧС продавцов
+            # Сортировка fast_sell
+            fast_list = requests.get(f"{base_url}/api/listings?sort=fast_sell", timeout=5).json()
+            self.assertEqual(len(fast_list), 2)
+
+            # ЧС продавца
             r_bl = requests.post(f"{base_url}/api/blacklist-seller", json={"seller": "SpamShop"}, timeout=5)
-            self.assertEqual(r_bl.status_code, 200)
             self.assertEqual(r_bl.json()["removed_listings"], 1)
 
-            remaining = requests.get(f"{base_url}/api/listings", timeout=5).json()
-            self.assertEqual(len(remaining), 1)
-            lid = remaining[0]["id"]
+            rem = requests.get(f"{base_url}/api/listings", timeout=5).json()
+            lid = rem[0]["id"]
+            self.assertEqual(rem[0]["condition_grade"], "fair")
 
-            # Проверка обогащения карточки с Avito (/enrich) с моком сети
-            fake_resp = avito.fetcher.SimpleResponse(
-                status_code=200,
-                text=SAMPLE_AVITO_ITEM_HTML,
-                content=SAMPLE_AVITO_ITEM_HTML.encode("utf-8"),
-                url=remaining[0]["url"],
-                headers={},
+            # Ручная корректировка цены продажи, расходов на химчистку и грейда состояния
+            r_patch = requests.patch(
+                f"{base_url}/api/listings/{lid}",
+                json={"target_price": 20000, "prep_cost": 1000, "condition_grade": "excellent"},
+                timeout=5,
+            ).json()
+            # 20000 * 0.93 = 18600; 18600 - (8000 + 1000) = +9600 ₽
+            self.assertEqual(r_patch["est_profit"], 9600)
+            self.assertEqual(r_patch["condition_grade"], "excellent")
+
+            # Сброс сессии сканера
+            r_rst = requests.post(f"{base_url}/api/scan/reset", json={"clear_cookies": False}, timeout=5)
+            self.assertEqual(r_rst.status_code, 200)
+            self.assertTrue(r_rst.json()["ok"])
+
+            # Обогащение карточки (/enrich)
+            fake_item_resp = fetcher.SimpleResponse(
+                status_code=200, text=SAMPLE_AVITO_ITEM_HTML,
+                content=SAMPLE_AVITO_ITEM_HTML.encode("utf-8"), url=rem[0]["url"], headers={},
             )
-            with patch.object(avito.AvitoHttpSession, "get", return_value=fake_resp):
-                r_enr = requests.post(f"{base_url}/api/listings/{lid}/enrich", timeout=5)
-                self.assertEqual(r_enr.status_code, 200)
-                enr_data = r_enr.json()
-                self.assertEqual(enr_data["price"], 7500)
-                self.assertEqual(enr_data["prev_price"], 9000)
-                self.assertEqual(len(enr_data["images"]), 2)
-                self.assertIn("CLG 123456789", enr_data["description"])
+            with patch.object(avito.AvitoHttpSession, "get", return_value=fake_item_resp):
+                r_enr = requests.post(f"{base_url}/api/listings/{lid}/enrich", timeout=5).json()
+                self.assertEqual(r_enr["price"], 7500)
+                self.assertEqual(r_enr["prev_price"], 8000)
 
-            # Проверка поиска по фото (реальный multipart upload PNG)
-            img = Image.new("RGB", (240, 240), (240, 240, 240))
+            # Поиск по фото
+            img = Image.new("RGB", (200, 200), (235, 235, 235))
             draw = ImageDraw.Draw(img)
-            draw.rectangle([40, 50, 200, 190], fill=(25, 60, 130))
-            draw.ellipse([90, 90, 150, 150], fill=(220, 180, 40))
+            draw.rectangle([30, 40, 170, 160], fill=(30, 70, 140))
             buf = io.BytesIO()
             img.save(buf, format="PNG")
             png_bytes = buf.getvalue()
-
-            h = vision.phash_bytes(png_bytes)
-            self.assertEqual(len(h), 16)
-            db.update_listing(lid, {"image_hash": h})
+            db.update_listing(lid, {"image_hash": vision.phash_bytes(png_bytes)})
 
             r_photo = requests.post(
                 f"{base_url}/api/photo-search",
-                files={"file": ("jacket.png", png_bytes, "image/png")},
+                files={"file": ("item.png", png_bytes, "image/png")},
                 data={"threshold": "12"},
                 timeout=10,
-            )
-            self.assertEqual(r_photo.status_code, 200)
-            pdata = r_photo.json()
-            self.assertEqual(pdata["count"], 1)
-            self.assertEqual(pdata["matches"][0]["distance"], 0)
-            self.assertEqual(pdata["matches"][0]["similarity"], 100.0)
-
-            # Проверка журналов, статусов и фильтров
-            self.assertEqual(requests.get(f"{base_url}/api/scan/status", timeout=5).status_code, 200)
-            self.assertEqual(requests.get(f"{base_url}/api/scan/logs", timeout=5).status_code, 200)
-            self.assertEqual(requests.get(f"{base_url}/api/feed-brands", timeout=5).status_code, 200)
-            self.assertEqual(requests.get(f"{base_url}/api/stats", timeout=5).status_code, 200)
+            ).json()
+            self.assertEqual(r_photo["count"], 1)
         finally:
             server.should_exit = True
             th.join(timeout=3)

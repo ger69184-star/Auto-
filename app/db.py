@@ -1,6 +1,7 @@
 """
 Слой работы с SQLite (WAL + busy_timeout).
-Хранит фильтры, объявления, историю изменения цены, галерею фото, расчёт маржи и журнал сканов.
+Хранит фильтры, объявления, историю изменения цены, авто-оценку состояния,
+точный расчёт чистой маржи с расходами на уход, прогноз срока продажи и журнал сканов.
 """
 import csv
 import io
@@ -9,7 +10,8 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
-from app.config import BRAND_EST_RESALE, DB_PATH
+from app.config import DB_PATH
+from app.matcher import CONDITION_GRADES, assess_condition, evaluate_resale_economics
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -47,6 +49,8 @@ CREATE TABLE IF NOT EXISTS listings (
     price           INTEGER,
     prev_price      INTEGER,
     target_price    INTEGER,
+    prep_cost       INTEGER,
+    condition_grade TEXT DEFAULT '',
     currency        TEXT DEFAULT 'RUB',
     brand           TEXT DEFAULT '',
     category        TEXT DEFAULT '',
@@ -118,6 +122,8 @@ def init_db() -> None:
             ("listings", "params", "TEXT DEFAULT ''"),
             ("listings", "prev_price", "INTEGER"),
             ("listings", "target_price", "INTEGER"),
+            ("listings", "prep_cost", "INTEGER"),
+            ("listings", "condition_grade", "TEXT DEFAULT ''"),
             ("listings", "currency", "TEXT DEFAULT 'RUB'"),
             ("listings", "brand", "TEXT DEFAULT ''"),
             ("listings", "category", "TEXT DEFAULT ''"),
@@ -156,7 +162,6 @@ def init_db() -> None:
 
         conn.executescript(_INDEXES)
 
-        # Удаляем любые старые демо-записи, если остались с ранних версий
         conn.execute(
             """
             DELETE FROM listings
@@ -168,7 +173,6 @@ def init_db() -> None:
             """
         )
 
-        # Стартовые реальные фильтры (Одежда + Обувь) для чистой базы
         seeded = conn.execute("SELECT value FROM meta WHERE key = 'starter_filters_v1'").fetchone()
         f_count = conn.execute("SELECT COUNT(*) AS c FROM filters").fetchone()["c"]
         if not seeded and f_count == 0:
@@ -342,7 +346,6 @@ def add_scan_log(entry: dict) -> None:
                 entry.get("warning_text", ""),
             ),
         )
-        # храним последние 100 записей журнала
         conn.execute("DELETE FROM scan_logs WHERE id NOT IN (SELECT id FROM scan_logs ORDER BY id DESC LIMIT 100)")
         conn.commit()
     finally:
@@ -359,12 +362,12 @@ def list_scan_logs(limit: int = 25) -> list[dict]:
 
 
 # ---------------------------------------------------------------------------
-# Listings
+# Listings + Авто-оценка состояния, точная маржа и срок продажи
 # ---------------------------------------------------------------------------
 def _find_existing(conn: sqlite3.Connection, source: str, external_id: str, url: str) -> sqlite3.Row | None:
     cols = (
-        "id, price, prev_price, target_price, image_hash, images, description, "
-        "params, size, brand, seller, seller_rating, has_delivery"
+        "id, price, prev_price, target_price, prep_cost, condition_grade, "
+        "image_hash, images, description, params, size, brand, seller, seller_rating, has_delivery"
     )
     if external_id:
         row = conn.execute(
@@ -383,13 +386,22 @@ def _find_existing(conn: sqlite3.Connection, source: str, external_id: str, url:
     return None
 
 
-def _estimate_target_price(brand: str, price: int | None) -> int | None:
-    if not price or price <= 0:
-        return None
-    est = BRAND_EST_RESALE.get(brand or "")
-    if est and est > price * 1.15:
-        return est
-    return None
+def _resolve_condition(d: dict) -> dict:
+    """Возвращает оценку состояния: ручную (если задана пользователем) или автоматическую."""
+    saved_grade = (d.get("condition_grade") or "").strip()
+    auto_cond = assess_condition(
+        d.get("title") or "",
+        d.get("description") or "",
+        d.get("params") or "",
+        nuances=d.get("nuances") if isinstance(d.get("nuances"), list) else None,
+    )
+    if saved_grade in CONDITION_GRADES:
+        info = dict(CONDITION_GRADES[saved_grade])
+        info["grade"] = saved_grade
+        if saved_grade == auto_cond["grade"]:
+            info["prep_cost"] = auto_cond["prep_cost"]
+        return info
+    return auto_cond
 
 
 def _hydrate_listing(row: sqlite3.Row | dict, commission_pct: float = 7.0) -> dict:
@@ -411,26 +423,32 @@ def _hydrate_listing(row: sqlite3.Row | dict, commission_pct: float = 7.0) -> di
         d["price_drop"] = 0
         d["price_drop_pct"] = 0
 
-    target = d.get("target_price") or _estimate_target_price(d.get("brand", ""), price)
-    d["estimated_target"] = d.get("target_price") is None and target is not None
-    if price and target and target > 0:
-        net_sell = round(target * (1.0 - commission_pct / 100.0))
-        profit = net_sell - price
-        roi = round(profit / price * 100) if price > 0 else 0
-        d["calc_target"] = target
-        d["est_profit"] = profit
-        d["est_roi"] = roi
-    else:
-        d["calc_target"] = target
-        d["est_profit"] = None
-        d["est_roi"] = None
+    cond = _resolve_condition(d)
+    d["condition_grade"] = cond["grade"]
+    d["condition_score"] = cond["score_10"]
+    d["condition_label"] = cond["label"]
+    d["condition_short"] = cond["short"]
+
+    econ = evaluate_resale_economics(
+        brand=d.get("brand") or "",
+        title=d.get("title") or "",
+        category=d.get("category") or "",
+        size=d.get("size") or "",
+        buy_price=price,
+        condition=cond,
+        has_delivery=d["has_delivery"],
+        user_target_price=d.get("target_price"),
+        user_prep_cost=d.get("prep_cost"),
+        commission_pct=commission_pct,
+    )
+    d.update(econ)
     return d
 
 
 def upsert_listing(data: dict) -> tuple[int, bool]:
     """
-    Вставляет объявление или обновляет его данные, сохраняя статус/заметку и фиксируя снижение цены!
-    Возвращает (listing_id, is_new).
+    Вставляет объявление или обновляет данные, бережно сохраняя статус, заметки,
+    ручную оценку/маржу и фиксируя снижение цены!
     """
     conn = _connect()
     try:
@@ -445,7 +463,6 @@ def upsert_listing(data: dict) -> tuple[int, bool]:
         if existing:
             old_price = existing["price"]
             prev_price = existing["prev_price"]
-            # Фиксируем предыдущую цену, если продавец изменил ценник
             if old_price and new_price and new_price != old_price:
                 prev_price = old_price
 
@@ -460,8 +477,9 @@ def upsert_listing(data: dict) -> tuple[int, bool]:
             seller_val = data.get("seller") or existing["seller"] or ""
             rating_val = data.get("seller_rating") or existing["seller_rating"] or ""
             deliv_val = 1 if (data.get("has_delivery") or existing["has_delivery"]) else 0
+            # Сохраняем пользовательский грейд состояния, если он уже был выставлен
+            cond_val = existing["condition_grade"] or data.get("condition_grade") or ""
 
-            # Бонус к оценке, если продавец снизил цену
             score = int(data.get("score") or 0)
             reasons = list(data.get("reasons") or [])
             if prev_price and new_price and new_price < prev_price:
@@ -474,10 +492,10 @@ def upsert_listing(data: dict) -> tuple[int, bool]:
             conn.execute(
                 """
                 UPDATE listings
-                SET title=?, description=?, params=?, price=?, prev_price=?, brand=?, category=?, size=?,
-                    url=?, image_url=?, images=?, image_hash=?, location=?, seller=?, seller_rating=?,
-                    has_delivery=?, posted_at=?, score=?, reasons=?, nuances=?,
-                    filter_id=COALESCE(?, filter_id), updated_at=?
+                SET title=?, description=?, params=?, price=?, prev_price=?, condition_grade=?,
+                    brand=?, category=?, size=?, url=?, image_url=?, images=?, image_hash=?,
+                    location=?, seller=?, seller_rating=?, has_delivery=?, posted_at=?,
+                    score=?, reasons=?, nuances=?, filter_id=COALESCE(?, filter_id), updated_at=?
                 WHERE id=?
                 """,
                 (
@@ -486,6 +504,7 @@ def upsert_listing(data: dict) -> tuple[int, bool]:
                     params_val,
                     new_price,
                     prev_price,
+                    cond_val,
                     brand_val,
                     data.get("category", ""),
                     size_val,
@@ -513,9 +532,10 @@ def upsert_listing(data: dict) -> tuple[int, bool]:
             """
             INSERT INTO listings
                 (filter_id, source, external_id, title, description, params, price, prev_price,
-                 target_price, currency, brand, category, size, url, image_url, images, image_hash,
-                 location, seller, seller_rating, has_delivery, posted_at, score, reasons, nuances, status, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?)
+                 target_price, prep_cost, condition_grade, currency, brand, category, size, url,
+                 image_url, images, image_hash, location, seller, seller_rating, has_delivery,
+                 posted_at, score, reasons, nuances, status, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?)
             """,
             (
                 data.get("filter_id"),
@@ -526,6 +546,8 @@ def upsert_listing(data: dict) -> tuple[int, bool]:
                 data.get("params", ""),
                 new_price,
                 data.get("target_price"),
+                data.get("prep_cost"),
+                data.get("condition_grade", ""),
                 data.get("currency", "RUB"),
                 data.get("brand", ""),
                 data.get("category", ""),
@@ -564,6 +586,7 @@ def list_listings(
     status: str | None = None,
     category: str | None = None,
     brand: str | None = None,
+    min_condition: str | None = None,
     filter_id: int | None = None,
     only_delivery: bool = False,
     only_price_drop: bool = False,
@@ -604,12 +627,24 @@ def list_listings(
             "new": "id DESC",
         }.get(sort, "score DESC, id DESC")
         sql += f" ORDER BY {order} LIMIT ?"
-        params.append(limit)
+        params.append(max(limit, 400) if min_condition or sort in ("profit", "fast_sell") else limit)
+
         rows = conn.execute(sql, params).fetchall()
         out = [_hydrate_listing(r, commission_pct) for r in rows]
+
+        if min_condition == "new_only":
+            out = [x for x in out if x.get("condition_grade") in ("new_tag", "like_new")]
+        elif min_condition == "excellent_plus":
+            out = [x for x in out if x.get("condition_grade") in ("new_tag", "like_new", "excellent")]
+        elif min_condition == "no_nuances":
+            out = [x for x in out if x.get("condition_grade") != "fair"]
+
         if sort == "profit":
             out.sort(key=lambda x: (x.get("est_profit") is not None, x.get("est_profit") or -999999), reverse=True)
-        return out
+        elif sort == "fast_sell":
+            out.sort(key=lambda x: (x.get("sell_days_max") or 99, -(x.get("est_profit") or -999999)))
+
+        return out[:limit]
     finally:
         conn.close()
 
@@ -629,9 +664,10 @@ def update_listing(lid: int, data: dict) -> bool:
     conn = _connect()
     try:
         allowed = {
-            "status", "note", "brand", "category", "size", "price", "prev_price", "target_price",
-            "title", "description", "params", "image_url", "images", "image_hash",
-            "seller", "seller_rating", "has_delivery", "nuances", "filter_id",
+            "status", "note", "brand", "category", "size", "price", "prev_price",
+            "target_price", "prep_cost", "condition_grade", "title", "description",
+            "params", "image_url", "images", "image_hash", "seller", "seller_rating",
+            "has_delivery", "nuances", "filter_id",
         }
         fields = {}
         for k, v in data.items():
@@ -640,7 +676,7 @@ def update_listing(lid: int, data: dict) -> bool:
                     fields[k] = json.dumps(v, ensure_ascii=False)
                 elif k == "has_delivery" and isinstance(v, bool):
                     fields[k] = 1 if v else 0
-                elif v is not None or k == "target_price":
+                elif v is not None or k in ("target_price", "prep_cost"):
                     fields[k] = v
         if not fields:
             return False
@@ -703,12 +739,12 @@ def count_listings_without_hash() -> int:
 def export_listings_csv(commission_pct: float = 7.0) -> str:
     rows = list_listings(limit=100000, commission_pct=commission_pct)
     buf = io.StringIO()
-    buf.write("\ufeff")  # UTF-8 BOM для русского Excel на Windows
+    buf.write("\ufeff")
     w = csv.writer(buf, delimiter=";")
     w.writerow([
-        "ID", "Дата", "Категория", "Бренд", "Размер", "Название",
-        "Цена (₽)", "Ожид. продажа (₽)", "Чистая маржа (₽)", "Доставка",
-        "Город", "Продавец", "Оценка", "Статус", "Заметка", "Ссылка Avito",
+        "ID", "Дата", "Категория", "Бренд", "Размер", "Состояние", "Название",
+        "Цена (₽)", "Ожид. продажа (₽)", "Вложения (₽)", "Чистая маржа (₽)", "ROI (%)",
+        "Прогноз продажи", "Доставка", "Город", "Продавец", "Оценка", "Статус", "Заметка", "Ссылка Avito",
     ])
     for r in rows:
         cat_label = "Одежда" if r.get("category") == "clothing" else ("Обувь" if r.get("category") == "footwear" else "")
@@ -718,10 +754,14 @@ def export_listings_csv(commission_pct: float = 7.0) -> str:
             cat_label,
             r["brand"],
             r.get("size", ""),
+            r.get("condition_label", ""),
             r["title"],
             r["price"],
             r.get("calc_target") or "",
+            r.get("prep_cost") or 0,
             r.get("est_profit") if r.get("est_profit") is not None else "",
+            r.get("est_roi") if r.get("est_roi") is not None else "",
+            r.get("sell_time_label", ""),
             "Да" if r.get("has_delivery") else "Нет",
             r["location"],
             r.get("seller", ""),
@@ -748,7 +788,7 @@ def get_stats(commission_pct: float = 7.0) -> dict:
         top_brands = [
             {"brand": row["brand"], "count": row["c"]}
             for row in conn.execute(
-                "SELECT brand, COUNT(*) AS c FROM listings WHERE brand <> '' GROUP BY brand ORDER BY c DESC LIMIT 8"
+                "SELECT brand, COUNT(*) AS c FROM listings WHERE brand <> '' GROUP BY brand ORDER BY c DESC LIMIT 10"
             )
         ]
         avg_score = conn.execute("SELECT AVG(score) AS s FROM listings").fetchone()["s"] or 0
@@ -756,19 +796,20 @@ def get_stats(commission_pct: float = 7.0) -> dict:
             "SELECT SUM(price) AS s FROM listings WHERE status IN ('bought', 'sold')"
         ).fetchone()["s"] or 0
 
-        # Считаем реализованную прибыль по проданным ('sold') и потенциальную по купленным ('bought')
-        sold_rows = conn.execute(
-            "SELECT price, target_price, brand FROM listings WHERE status = 'sold'"
+        deal_rows = conn.execute(
+            "SELECT * FROM listings WHERE status IN ('sold', 'bought')"
         ).fetchall()
         realized_profit = 0
         sold_revenue = 0
-        for sr in sold_rows:
-            buy_p = sr["price"] or 0
-            sell_p = sr["target_price"] or _estimate_target_price(sr["brand"] or "", buy_p) or 0
-            if sell_p > 0:
-                net = round(sell_p * (1.0 - commission_pct / 100.0))
-                sold_revenue += net
-                realized_profit += net - buy_p
+        potential_bought_profit = 0
+        for dr in deal_rows:
+            hyd = _hydrate_listing(dr, commission_pct)
+            prof = hyd.get("est_profit") or 0
+            if dr["status"] == "sold":
+                sold_revenue += hyd.get("net_payout") or 0
+                realized_profit += prof
+            elif dr["status"] == "bought":
+                potential_bought_profit += prof
 
         price_drops = conn.execute(
             "SELECT COUNT(*) AS c FROM listings WHERE prev_price IS NOT NULL AND price < prev_price"
@@ -788,6 +829,7 @@ def get_stats(commission_pct: float = 7.0) -> dict:
             "bought_sum": bought_sum,
             "sold_revenue": sold_revenue,
             "realized_profit": realized_profit,
+            "potential_bought_profit": potential_bought_profit,
             "filters": len(list_filters()),
             "enabled_filters": len(list_filters(only_enabled=True)),
         }

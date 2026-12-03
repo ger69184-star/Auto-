@@ -1,10 +1,10 @@
 """
-FastAPI-приложение Auto-Avito v2.0:
-  * ручной и автоматический скан одежды и обуви с живым прогрессом;
+FastAPI-приложение Auto-Avito v2.5:
+  * двухконтурный устойчивый скан (постоянная TLS-сессия + выделенный воркер браузера);
+  * авто-оценка состояния (4..10/10), точный расчёт чистой маржи с расходами на уход и прогноз срока продажи;
   * догрузка всех фото/описания с карточки Avito в один клик (/enrich);
   * поиск дублей по фото лота и параллельное pHash-сравнение;
-  * расчёт чистой маржи перекупа и ROI;
-  * ЧС спам-продавцов и журнал сканов.
+  * ЧС спам-продавцов, журнал сканов и мгновенный сброс сессии (/api/scan/reset).
 """
 import asyncio
 import logging
@@ -21,6 +21,7 @@ from app import db, fetcher, scheduler, settings, vision
 from app.avito import fetch_avito_item, search_avito, unlock_avito_interactive
 from app.config import AVITO_BASE, BRAND_ALIASES, BRAND_EST_RESALE, known_brands
 from app.importer import import_text
+from app.matcher import CONDITION_GRADES
 from app.models import (
     BlacklistSellerRequest,
     FilterCreate,
@@ -28,6 +29,7 @@ from app.models import (
     ImportRequest,
     ListingUpdate,
     ScanManual,
+    SessionResetRequest,
 )
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s", datefmt="%H:%M:%S")
@@ -48,7 +50,7 @@ async def lifespan(app: FastAPI):
         pass
 
 
-app = FastAPI(title="Auto-Avito — комбайн ресейлера одежды и обуви", version="2.0.0", lifespan=lifespan)
+app = FastAPI(title="Auto-Avito — комбайн ресейлера одежды и обуви", version="2.5.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -69,12 +71,16 @@ def _comm() -> float:
 # ---------------------------------------------------------------------------
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "version": "2.0.0"}
+    return {"status": "ok", "version": "2.5.0"}
 
 
 @app.get("/api/brands")
 def brands():
-    return {"brands": known_brands(), "est_resale": BRAND_EST_RESALE}
+    return {
+        "brands": known_brands(),
+        "est_resale": BRAND_EST_RESALE,
+        "condition_grades": CONDITION_GRADES,
+    }
 
 
 @app.get("/api/feed-brands")
@@ -88,7 +94,7 @@ def brand_aliases():
 
 
 # ---------------------------------------------------------------------------
-# Сканирование Avito и журнал
+# Сканирование Avito, сброс сессии и журнал
 # ---------------------------------------------------------------------------
 @app.post("/api/scan/manual")
 async def scan_manual(payload: ScanManual):
@@ -110,6 +116,13 @@ async def scan_manual(payload: ScanManual):
 async def scan_now():
     log.info("Запуск скана по всем включённым фильтрам...")
     return await scheduler.scan_all_filters()
+
+
+@app.post("/api/scan/reset")
+async def scan_reset(payload: SessionResetRequest | None = None):
+    clear = bool(payload.clear_cookies) if payload else False
+    log.info("Сброс сессий сканера (clear_cookies=%s)...", clear)
+    return await asyncio.to_thread(scheduler.force_reset, clear)
 
 
 @app.get("/api/scan/status")
@@ -223,6 +236,7 @@ def get_listings(
     status: str | None = None,
     category: str | None = None,
     brand: str | None = None,
+    min_condition: str | None = None,
     filter_id: int | None = None,
     only_delivery: bool = False,
     only_price_drop: bool = False,
@@ -234,6 +248,7 @@ def get_listings(
         status=status,
         category=category,
         brand=brand,
+        min_condition=min_condition,
         filter_id=filter_id,
         only_delivery=only_delivery,
         only_price_drop=only_price_drop,
@@ -262,7 +277,7 @@ def patch_listing(lid: int, payload: ListingUpdate):
 
 @app.post("/api/listings/{lid}/enrich")
 async def enrich_listing(lid: int):
-    """Подгружает полное описание, все фото бирок/швов в высоком разрешении и рейтинг продавца со страницы товара Avito."""
+    """Подгружает полное описание, все фото бирок/швов, состояние и рейтинг продавца со страницы товара Avito."""
     l = db.get_listing(lid, commission_pct=_comm())
     if not l:
         raise HTTPException(404, "Лот не найден")
@@ -391,10 +406,15 @@ async def test_proxies():
 # ---------------------------------------------------------------------------
 # Поиск похожих вещей по фото (параллельный pHash)
 # ---------------------------------------------------------------------------
-def _find_matches_by_hash(ref: str, threshold: int = 12, filter_id: int | None = None, exclude_id: int | None = None, limit: int = 500):
+def _find_matches_by_hash(
+    ref: str,
+    threshold: int = 12,
+    filter_id: int | None = None,
+    exclude_id: int | None = None,
+    limit: int = 500,
+):
     comm = _comm()
     items = db.list_listings(filter_id=filter_id, limit=limit, commission_pct=comm)
-    # Многопоточно досчитываем отсутствующие хеши (8 потоков)
     newly_hashed = vision.batch_compute_hashes(items, max_workers=8)
     for lid, h_val in newly_hashed.items():
         db.update_listing(lid, {"image_hash": h_val})
@@ -455,7 +475,6 @@ async def photo_search(
 
 @app.post("/api/listings/{lid}/similar-photos")
 async def similar_photos_for_listing(lid: int, threshold: int = 12):
-    """Ищет среди собранных лотов дубли или более дешёвые объявления с таким же фото."""
     l = db.get_listing(lid, commission_pct=_comm())
     if not l:
         raise HTTPException(404, "Лот не найден")
