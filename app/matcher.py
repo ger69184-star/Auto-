@@ -760,16 +760,115 @@ def _cross_check_new(info: dict, t_all: str, price: int | None) -> dict:
     return out
 
 
+_HEAVY_WEAR_RE = re.compile(
+    _B + r"(?:активн\w*\s+(?:носк\w*|носил\w*|ношен\w*)|в\s+активной\s+носке|носил\w*\s+(?:весь\s+)?(?:сезон|год|зиму|лето|осень|весну)|"
+    r"(?:сезон|год|зиму|лето)\s+носк\w*|(?:один|1|пару|два|2|несколько)\s+сезон\w*\s+(?:носк\w*|носил\w*)|"
+    r"(?:есть|видны|заметны|имеются|небольшие)\s+следы\s+(?:носки|эксплуатац\w*)|следы\s+(?:носки|эксплуатац\w*)\s+(?:есть|имеются|видны)|"
+    r"заломы|залом\w*\s+на\s+нос\w*|стерт\w*\s+стельк\w*|стельки\s+стерт\w*|рабочее\s+состояние|состояние\s+среднее|среднее\s+состояние|"
+    r"(?:носил\w*|ношен\w*)\s+(?:много|долго|часто|активно)|убитые|убитое|уставш\w*\s+состояни\w*)" + _E
+)
+_VERY_HEAVY_WEAR_RE = re.compile(
+    _B + r"(?:(?:несколько|пару|2|3|два|три)\s+(?:сезон\w*|год\w*|лет)\s+(?:носк\w*|носил\w*)|носил\w*\s+(?:несколько|пару|2|3|два|три)\s+(?:сезон\w*|год\w*|лет)|"
+    r"сильно\s+(?:ношен\w*|поношен\w*)|видавш\w*\s+виды|под\s+покраск\w*)" + _E
+)
+_GOOD_TEXT_RE = re.compile(_B + r"(?:хорошее\s+состояние|состояние\s+хорошее|в\s+хорошем\s+состоянии|хорошем\s+состоянии|состояние\s+норм\w*|нормальное\s+состояние)" + _E)
+_EXC_TEXT_RE = re.compile(
+    _B + r"(?:отличн\w*\s+состояни\w*|состояние\s+отличн\w*|бережн\w*\s+носк\w*|аккуратн\w*\s+носк\w*|носил\w*\s+(?:аккуратно|бережно)|"
+    r"очень\s+хорошее\s+состояние|состояние\s+очень\s+хорошее|почти\s+(?:новое|новая|новый|новые)|минимальн\w*\s+следы\s+носки)" + _E
+)
+_WEAK_NEW_RE = re.compile(_B + r"(?:нов(?:ое|ый|ая|ые|ую))" + _E + r"(?!\s+(?:коллекц\w*|модел\w*|сезон\w*|поступлен\w*|balance|баланс))")
+_WEAK_USED_RE = re.compile(_B + r"(?:б\s*/\s*у|бу(?![а-я])|б\.у\.?|ношен\w*|поношен\w*|носил\w*|в\s+носке)" + _E)
+_CLEAN_RE = re.compile(
+    _B + r"(?:без\s+(?:каких[-\s]*либо\s+|видимых\s+)?(?:нюансов|дефектов|изъянов|пятен|дыр|повреждений|потертостей)|"
+    r"(?:нюансов|дефектов|изъянов|пятен)\s+нет|состояние\s+идеал\w*|чистые|чистая|после\s+химчистки|постиран\w*)" + _E
+)
+_COMPLETE_SET_RE = re.compile(_B + r"(?:полный\s+комплект|оригинальн\w*\s+коробк\w*|родн\w*\s+коробк\w*|в\s+коробке|с\s+коробкой|с\s+чеком|запасн\w*\s+шнурк\w*|пыльник\w*)" + _E)
+_VINTAGE_RE = re.compile(_B + r"(?:винтаж\w*|vintage|архив\w*\s+(?:19|20)\d\d|(?:80|90)-?х|(?:80|90)s|y2k|ретро)" + _E)
+
+_PARAM_STATES = (
+    (re.compile(_B + r"(?:нов(?:ое|ый|ая|ые)\s+с\s+(?:бирк\w*|этикетк\w*|ярлык\w*))"), 10.0, True, "площадка: «Новое с биркой»"),
+    (re.compile(_B + r"удовлетворительн\w*"), 5.0, False, "площадка: «Удовлетворительное»"),
+    (re.compile(_B + r"отличн\w*"), 8.5, False, "площадка: «Отличное»"),
+    (re.compile(_B + r"хорош\w*"), 7.0, False, "площадка: «Хорошее»"),
+    (re.compile(_B + r"(?:нов(?:ое|ый|ая|ые))" + _E), 9.5, True, "площадка: «Новое»"),
+    (re.compile(_B + r"(?:б\s*/\s*у|бывш\w*\s+в\s+употреблении|used)" + _E), 7.0, False, "площадка: «Б/у»"),
+)
+
+_GRADE_NAMES = {
+    "new_tag": ("Новое с биркой", "🏷️ Новое"),
+    "like_new": ("Как новое", "✨ Идеал"),
+    "excellent": ("Отличное", "🟢 Отл."),
+    "good": ("Хорошее б/у", "🟡 Хор."),
+    "fair": ("С нюансами / под уход", "🟠 Нюанс"),
+}
+_MULT_ANCHORS = ((2.0, 0.40), (4.0, 0.58), (5.5, 0.72), (6.5, 0.82), (7.0, 0.87), (8.0, 1.00), (9.0, 1.12), (10.0, 1.28))
+
+
+def _mult_for_score(score: float) -> float:
+    pts = _MULT_ANCHORS
+    if score <= pts[0][0]:
+        return pts[0][1]
+    for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+        if score <= x1:
+            return round(y0 + (y1 - y0) * (score - x0) / (x1 - x0), 3)
+    return pts[-1][1]
+
+
+def _grade_for_score(score: float, claimed_new: bool) -> str:
+    if score >= 9.75 and claimed_new:
+        return "new_tag"
+    if score >= 8.75:
+        return "like_new"
+    if score >= 7.75:
+        return "excellent"
+    if score >= 5.5:
+        return "good"
+    return "fair"
+
+
+def _fmt_score(score: float) -> str:
+    return f"{score:g}"
+
+
+def _price_prior(title: str, description: str, params: str, price: int | None) -> tuple[float, str]:
+    """Нет ни слова о состоянии — оцениваем по тому, сколько просят относительно рынка бренда."""
+    if not price or price <= 0:
+        return 7.0, "нет данных о состоянии — типичное б/у"
+    brand = detect_brand(f"{title} {params}") or detect_brand(description[:300])
+    base = BRAND_EST_RESALE.get(brand) if brand else None
+    if not base:
+        return 7.0, "нет данных о состоянии — типичное б/у"
+    market = base * _item_subtype_multiplier(title, classify_item_type(title, description, params))
+    ratio = price / max(market, 1)
+    if ratio >= 1.0:
+        return 8.5, f"цена на уровне рынка {brand} — обычно вещь в отличном состоянии"
+    if ratio >= 0.6:
+        return 8.0, f"цена {int(ratio * 100)}% рынка {brand} — вероятно бережная носка"
+    # Ниже рынка НЕ понижаем оценку: дешёвая цена — это либо удачная сделка (незнающий продавец),
+    # либо риск подделки (его считает ИИ-антиреплика), а не доказательство износа.
+    return 7.0, f"цена {int(ratio * 100)}% рынка {brand} — без описания считаем обычным б/у"
+
+
 def assess_condition(
     title: str,
     description: str = "",
     params: str = "",
     nuances: list[str] | None = None,
     price: int | None = None,
+    photos: int | None = None,
+    seller_type: str = "",
 ) -> dict:
-    info = _assess_condition_raw(title, description, params, nuances)
-    t_all = _norm(f"{title} {params} {strip_boilerplate(description)}")
-    return _cross_check_new(info, t_all, price)
+    info = _assess_condition_raw(title, description, params, nuances, price=price, photos=photos, seller_type=seller_type)
+    if info.get("claimed_new"):
+        t_all = _norm(f"{title} {params} {strip_boilerplate(description)}")
+        checked = _cross_check_new({**info, "grade": "new_tag"}, t_all, price)
+        if checked.get("downgraded"):
+            checked["confidence"] = max(60, int(info.get("confidence") or 0))
+            checked["signals"] = [checked["downgraded"], *(info.get("signals") or [])][:6]
+            checked["estimated"] = False
+            checked["claimed_new"] = True
+            return checked
+    return info
 
 
 def _assess_condition_raw(
@@ -777,18 +876,27 @@ def _assess_condition_raw(
     description: str = "",
     params: str = "",
     nuances: list[str] | None = None,
+    price: int | None = None,
+    photos: int | None = None,
+    seller_type: str = "",
 ) -> dict:
     """
-    Автоматически определяет состояние вещи по параметрам площадки, тексту объявления и найденным нюансам.
-    Возвращает словарь с грейдом, оценкой из 10, коэффициентом рыночной цены и резервом на уход/ремонт.
+    v3.6: непрерывная оценка состояния 2..10 (шаг 0.5) вместо «у всех 6.5».
+    Сигналы (по убыванию веса): явная оценка «X/10» → статус площадки (Новое с биркой / Отличное / Хорошее /
+    Удовлетворительное / Б/у) → формулировки продавца (носил сезон, бережная носка, как новая…) → нюансы и дефекты →
+    детальность описания, комплект, винтаж → если про состояние нет ни слова — цена относительно рынка бренда.
+    Возвращает грейд, оценку, коэффициент цены, резерв на уход, уверенность 0..100 и список сигналов.
     """
     description = strip_boilerplate(description)
     if nuances is None:
         nuances = detect_nuances(title, description)
 
-    t_all = _norm(f"{title} {params} {description}")
-    t_all = re.sub(r"(?:не|далеко\s+не|уже\s+не)\s+нов\w*", " ", t_all)
+    text_raw = _norm(f"{title} {description}")
+    text = re.sub(r"(?:не|далеко\s+не|уже\s+не)\s+нов\w*", " ", text_raw)
     p_norm = _norm(params)
+    p_norm = re.sub(r"(?:не|далеко\s+не|уже\s+не)\s+нов\w*", " ", p_norm)
+    t_all = f"{text} {p_norm}"
+    signals: list[str] = []
 
     has_severe = any(n in SEVERE_NUANCES for n in nuances)
     nuance_cnt = len(nuances)
@@ -801,7 +909,6 @@ def _assess_condition_raw(
         except ValueError:
             num_score = None
 
-    # Расчёт примерного резерва на подготовку вещи к перепродаже (стирка / химчистка / ателье)
     extra_prep = 0
     if any(n in ("сломана молния", "проблема с молнией", "дырка", "без патча", "надрыв", "прожёг", "отклеилась подошва") for n in nuances):
         extra_prep = 1200
@@ -810,41 +917,159 @@ def _assess_condition_raw(
     elif nuance_cnt > 0:
         extra_prep = 300
 
-    def _grade(g: str, prep: int | None = None) -> dict:
-        info = dict(CONDITION_GRADES[g])
-        info["grade"] = g
-        if prep is not None:
-            info["prep_cost"] = prep
-        return info
+    claimed_new = False
+    confidence = 0
+    estimated = False
 
-    # 1) Серьёзные дефекты, >= 2 нюансов или явная оценка ≤ 6/10 — всегда 'fair'
-    if (
-        has_severe
-        or nuance_cnt >= 2
-        or "удовлетворительн" in p_norm
-        or (num_score is not None and num_score <= 6.0)
-        or any(w in t_all for w in ("под химчистку", "требует ремонта", "под ремонт"))
-    ):
-        return _grade("fair", max(CONDITION_GRADES["fair"]["prep_cost"], extra_prep))
+    # --- 1) статус площадки (параметры объявления) ---
+    param_score: float | None = None
+    for rx, val, is_new, label in _PARAM_STATES:
+        if rx.search(p_norm):
+            param_score = val
+            claimed_new = claimed_new or is_new
+            signals.append(label)
+            break
 
-    # 2) 1 мелкий косметический нюанс (катышки, потёртости, зацепка) — максимум 'good'
-    if nuance_cnt == 1:
-        return _grade("good", max(CONDITION_GRADES["good"]["prep_cost"], extra_prep))
+    # --- 2) формулировки продавца ---
+    text_no_negated_wear = _NOT_WORN_RE.sub(" ", text)
+    worn_candidates: list[tuple[float, str]] = []
+    pos_candidates: list[tuple[float, str]] = []
+    if _VERY_HEAVY_WEAR_RE.search(text_no_negated_wear):
+        worn_candidates.append((5.5, "в тексте: долгая носка"))
+    hw = _HEAVY_WEAR_RE.search(text_no_negated_wear)
+    if hw:
+        worn_candidates.append((6.0, f"в тексте: «{hw.group(0).strip()}»"))
+    if _GOOD_TEXT_RE.search(text):
+        worn_candidates.append((7.0, "в тексте: «хорошее состояние»"))
+    if _NEW_MARKERS_RE.search(text):
+        pos_candidates.append((10.0, "в тексте: новое с биркой / не носилось"))
+        claimed_new = True
+    lk = next((mk for mk in _LIKE_NEW_MARKERS if mk in text), "")
+    if lk:
+        pos_candidates.append((9.0, f"в тексте: «{lk}»"))
+    ex = _EXC_TEXT_RE.search(text_no_negated_wear)
+    if ex:
+        pos_candidates.append((8.5, f"в тексте: «{ex.group(0).strip()}»"))
+    if not pos_candidates and not worn_candidates:
+        if _WEAK_USED_RE.search(text_no_negated_wear):
+            worn_candidates.append((7.0, "в тексте: б/у"))
+        elif _WEAK_NEW_RE.search(text):
+            pos_candidates.append((9.0, "в тексте: «новое»"))
 
-    # 3) «Новое с биркой» (10/10)
-    if "новое с биркой" in p_norm or _NEW_MARKERS_RE.search(t_all):
-        return _grade("new_tag")
+    text_score: float | None = None
+    text_conf = 0
+    if worn_candidates:
+        sc, why = min(worn_candidates)
+        if pos_candidates and max(pos_candidates)[0] >= 9.0 and sc >= 7.0:
+            # «как новая, состояние хорошее» → между
+            sc = round((sc + max(pos_candidates)[0]) / 2 * 2) / 2
+            why = f"{why} + {max(pos_candidates)[1]}"
+        text_score, text_conf = sc, 60
+        signals.append(why)
+    elif pos_candidates:
+        sc, why = max(pos_candidates)
+        text_score, text_conf = sc, (70 if sc >= 9.0 else 60)
+        signals.append(why)
 
-    # 4) «Как новое / Идеал» (9/10)
-    if (num_score is not None and num_score >= 9.0) or any(mk in t_all for mk in _LIKE_NEW_MARKERS):
-        return _grade("like_new")
+    # --- 3) сводим сигналы ---
+    if num_score is not None:
+        score = num_score
+        confidence = 88
+        signals.insert(0, f"продавец указал {_fmt_score(num_score)}/10")
+        if param_score is not None and param_score < num_score - 2:
+            score = (num_score + param_score) / 2
+            signals.append("статус площадки ниже заявленной оценки — усреднили")
+    elif text_score is not None and param_score is not None:
+        if text_score < param_score:
+            score = text_score * 0.65 + param_score * 0.35  # продавцы завышают статус в параметрах
+        else:
+            score = (text_score + param_score) / 2
+            if text_score >= 9.5 and param_score >= 9.5:
+                score = max(text_score, param_score)
+        confidence = 78
+    elif text_score is not None:
+        score = text_score
+        confidence = text_conf
+    elif param_score is not None:
+        score = param_score
+        confidence = 55
+    elif seller_type == "shop":
+        score = 9.5
+        claimed_new = False
+        confidence = 35
+        estimated = True
+        signals.append("магазин — обычно продаёт новое")
+    else:
+        score, why = _price_prior(title, description, params, price)
+        confidence = 25 if "рынка" in why else 15
+        estimated = True
+        signals.append(why)
 
-    # 5) «Отличное» (8/10)
-    if (num_score is not None and num_score >= 8.0) or "отличное" in p_norm or kw_in(t_all, _EXC_MARKERS):
-        return _grade("excellent")
+    # --- 4) поправки по деталям (если нет явной оценки X/10) ---
+    if num_score is None:
+        if _CLEAN_RE.search(text) and nuance_cnt == 0 and score < 9.5:
+            score = min(9.5, score + 0.5)
+            confidence += 8
+            signals.append("продавец пишет «без дефектов / чистые»")
+        if _COMPLETE_SET_RE.search(text) and score >= 8.0 and nuance_cnt == 0:
+            score = min(10.0, score + 0.25)
+            signals.append("полный комплект / коробка")
+        if _VINTAGE_RE.search(text) and not claimed_new and score > 6.0:
+            score = max(6.0, score - 0.5)
+            signals.append("винтаж — естественная патина")
+        if len(description) >= 220 and nuance_cnt == 0 and not estimated:
+            confidence += 6
+    if photos and photos >= 6:
+        confidence += 5
+    if len(description) < 25:
+        confidence -= 10
 
-    # 6) По умолчанию для обычных б/у объявлений без дефектов — «Хорошее б/у» (6.5/10)
-    return _grade("good", 0)
+    # --- 5) нюансы и дефекты: всегда ограничивают оценку сверху ---
+    if has_severe:
+        score = min(score - 2.0, 5.0)
+        confidence = max(confidence, 70)
+        signals.insert(0, f"серьёзный дефект: {', '.join(n for n in nuances if n in SEVERE_NUANCES)[:60]}")
+    elif nuance_cnt >= 2:
+        score = min(score - 1.5, 5.0)
+        confidence = max(confidence, 65)
+        signals.insert(0, f"нюансы: {', '.join(nuances[:3])}")
+    elif nuance_cnt == 1:
+        score = min(score - 0.75, 7.5)
+        confidence = max(confidence, 55)
+        signals.insert(0, f"нюанс: {nuances[0]}")
+    if "удовлетворительн" in p_norm or any(w in t_all for w in ("под химчистку", "требует ремонта", "под ремонт")):
+        score = min(score, 5.0)
+        if "удовлетворительн" not in p_norm:
+            signals.append("нужен уход/ремонт")
+    if nuance_cnt or has_severe:
+        claimed_new = claimed_new and score >= 9.75
+
+    score = max(2.0, min(10.0, round(score * 2) / 2))
+    grade = _grade_for_score(score, claimed_new)
+    base = CONDITION_GRADES[grade]
+    prep = base["prep_cost"]
+    if grade == "good" and score >= 7.0 and not nuance_cnt:
+        prep = 150
+    if nuance_cnt or has_severe:
+        prep = max(prep, extra_prep)
+
+    name, short = _GRADE_NAMES[grade]
+    sc_txt = ("≈" if estimated else "") + _fmt_score(score)
+    label = f"{name} ({sc_txt}/10)"
+    if estimated:
+        label += " — оценка без описания состояния, нажмите «Догрузить»"
+    return {
+        "grade": grade,
+        "score_10": score,
+        "label": label,
+        "short": f"{short} {sc_txt}/10",
+        "mult": _mult_for_score(score),
+        "prep_cost": prep,
+        "confidence": int(max(5, min(97, confidence))),
+        "estimated": estimated,
+        "signals": signals[:6],
+        "claimed_new": claimed_new,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1434,7 +1659,11 @@ def full_assessment(
     desc = listing.get("description") or ""
     params = listing.get("params") or ""
     nuances = listing.get("nuances") if isinstance(listing.get("nuances"), list) else None
-    cond = condition or assess_condition(title, desc, params, nuances=nuances, price=listing.get("price"))
+    cond = condition or assess_condition(
+        title, desc, params, nuances=nuances, price=listing.get("price"),
+        photos=len(listing.get("images") or []) if isinstance(listing.get("images"), list) else None,
+        seller_type=listing.get("seller_type") or "",
+    )
     cat = listing.get("category") or classify_item_type(title, desc, params)
     brand = listing.get("brand") or detect_brand(f"{title} {desc}")
     src = listing.get("source") or "avito"
@@ -1469,6 +1698,25 @@ def full_assessment(
     auth = assess_authenticity(listing, econ, brand=brand, cond_grade=cond.get("grade", ""))
     fat = compute_fat({**listing, "brand": brand, "source": src}, econ, cond, auth, cfg)
     legit = legit_light(listing, auth, brand, cat)
+    # v3.6: 🤖 ИИ-антиреплика — многофакторный вердикт; светофор легитности синхронизируем с ним
+    from app import replica_ai
+
+    ai = replica_ai.analyze({**listing, "brand": brand, "category": cat}, auth, econ, brand, cat, cond, cfg)
+    if ai.get("enabled"):
+        light = {"replica": "red", "check": "yellow", "original": "green"}[ai["verdict"]]
+        if auth.get("red_flags"):
+            light = "red"  # жёсткие красные флаги v3.5 (каталожное фото на хайпе и т.п.) — всегда 🔴 в светофоре
+        legit = {
+            "light": light,
+            "label": {"red": "🔴 Высокий риск подделки", "yellow": "🟡 Проверьте оригинальность",
+                      "green": "🟢 Высокий шанс легита"}[light],
+            "reasons": [r["text"] for r in ai["reasons"] if (r["weight"] > 0) == (light != "green")][:3]
+            or legit.get("reasons") or [],
+            "tag_hint": ai.get("tag_hint") or legit.get("tag_hint") or "",
+        }
+        if ai["verdict"] == "replica" and not auth.get("red_flags"):
+            auth = {**auth, "red_flags": [f"🤖 ИИ: реплика {ai['prob']}%"], "level": "high", "risk": max(auth["risk"], 70)}
+        fat = compute_fat({**listing, "brand": brand, "source": src}, econ, cond, auth, cfg)
     verdict = build_verdict(
         listing, brand=brand, category=cat, size=size, cond=cond, econ=econ, auth=auth,
         legit=legit, season=season, nuances=nuances,
@@ -1483,6 +1731,7 @@ def full_assessment(
         "season": season,
         "legit": legit,
         "verdict": verdict,
+        "ai": ai,
     }
 
 
@@ -1723,12 +1972,15 @@ def score_against_filter(
     cleaned_text = _strip_safe_negations(text)
     src = (listing.get("source") or "avito").lower()
 
-    # Фильтр по площадкам (если у фильтра указан список)
+    # v3.6: площадки фильтра больше НЕ блокируют лот. Что сканировать, решает выбор площадок при запуске
+    # (resolve_scan_sources); раньше несовпадение «Юла»/«youla», старые фильтры без площадки или выбор
+    # в шапке, отличный от фильтра, давали пустую выдачу «объявления не ищутся».
+    src_note = ""
     f_sources = f.get("sources")
-    if f_sources:
-        allowed = [s.strip().lower() for s in str(f_sources).split(",") if s.strip()]
-        if allowed and "all" not in allowed and src in SOURCES and src not in allowed:
-            return 0, [f"Площадка {src} отключена в фильтре"], False
+    if f_sources and src in SOURCES:
+        from app.config import normalize_sources
+        if src not in normalize_sources(f_sources):
+            src_note = f"Площадка {SOURCES[src]['label']} не отмечена в фильтре — показываем, т.к. она выбрана для скана"
 
     for k in (k.strip() for k in (f.get("exclude_keywords") or "").split(",") if k.strip()):
         if exclude_hit(cleaned_text, k):
@@ -1739,6 +1991,8 @@ def score_against_filter(
 
     cat = listing.get("category") or classify_item_type(title, desc, params)
     wanted_type = (f.get("item_type") or "both").lower()
+    if listing.get("relaxed_match"):
+        wanted_type = "both"  # v3.6: строгий фильтр отсеял всё — показываем ближайшие совпадения
     if wanted_type == "clothing" and cat == "footwear":
         return 0, ["Нужна одежда"], False
     if wanted_type == "footwear" and cat == "clothing":
@@ -1894,9 +2148,17 @@ def score_against_filter(
             pat = _B + re.escape(ws.replace(",", ".")) + _E
             return bool(re.search(pat, size_haystack.replace(",", ".")))
 
+        desc_haystack = _norm(desc)
         if any(_has_exact_size(ws) for ws in wanted_parts):
             score += 9
             reasons.append(f"Размер: {item_size or (f.get('size') or '').upper()}")
+        elif not item_size and any(re.search(_B + re.escape(ws.replace(",", ".")) + _E, desc_haystack.replace(",", ".")) for ws in wanted_parts):
+            score += 4
+            reasons.append(f"Размер {(f.get('size') or '').upper()} упомянут в описании")
+        elif not item_size:
+            # v3.6: в выдаче размер часто не указан — не выбрасываем лот, а просим уточнить
+            score -= 6
+            reasons.append(f"Размер не указан — уточните (нужен {(f.get('size') or '').upper()})")
         else:
             return 0, [f"Не тот размер (нужен {(f.get('size') or '').upper()})"], False
 
@@ -1920,6 +2182,11 @@ def score_against_filter(
     listing["legit"] = legit.get("light") or ""
     listing["fat_score"] = fat["fat_score"]
     listing["seller_type"] = auth.get("seller_type") or listing.get("seller_type") or ""
+    ai = analysis.get("ai") or {}
+    listing["ai_verdict"] = ai.get("verdict") or ""
+    listing["ai_prob"] = ai.get("prob") or 0
+    if src_note:
+        reasons.append(src_note)
 
     return max(0, min(100, score)), reasons, True
 

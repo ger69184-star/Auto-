@@ -65,7 +65,7 @@ if __name__ == "__main__":
         sys.exit(0)
 
     print("=" * 60)
-    print(f"  Auto-Avito 3.5 Smart Analyst запущен -> {url}")
+    print(f"  Auto-Avito 3.6 AI Guard запущен -> {url}")
     print("  Не закрывайте это окно во время работы с приложением.")
     print("=" * 60)
 

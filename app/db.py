@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from app.config import ALL_SOURCES, DB_PATH, SOURCES
-from app.matcher import CONDITION_GRADES, assess_condition, full_assessment
+from app.matcher import CONDITION_GRADES, assess_condition, detect_nuances, full_assessment
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -122,6 +122,9 @@ def _connect() -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA busy_timeout=10000;")
+    # v3.6: регистронезависимый поиск по кириллице (встроенный LOWER/LIKE в SQLite понимает только ASCII)
+    conn.create_function("ulower", 1, lambda s: (s or "").lower().replace("ё", "е") if isinstance(s, str) else s,
+                         deterministic=True)
     return conn
 
 
@@ -419,7 +422,7 @@ def _find_existing(conn: sqlite3.Connection, source: str, external_id: str, url:
     cols = (
         "id, price, prev_price, target_price, prep_cost, condition_grade, "
         "image_hash, images, description, params, size, brand, seller, seller_rating, has_delivery, "
-        "condition_manual, seller_type, seller_since, seller_reviews, catalog_photo"
+        "condition_manual, seller_type, seller_since, seller_reviews, catalog_photo, title, location, posted_at, category"
     )
     if external_id:
         row = conn.execute(
@@ -451,12 +454,21 @@ def _resolve_condition(d: dict) -> dict:
         d.get("params") or "",
         nuances=d.get("nuances") if isinstance(d.get("nuances"), list) else None,
         price=d.get("price"),
+        photos=len(d.get("images") or []) if isinstance(d.get("images"), list) else None,
+        seller_type=d.get("seller_type") or "",
     )
     if saved_grade in CONDITION_GRADES and int(d.get("condition_manual") or 0):
         info = dict(CONDITION_GRADES[saved_grade])
         info["grade"] = saved_grade
+        info["confidence"] = 100
+        info["estimated"] = False
+        info["signals"] = ["оценка выставлена вручную"]
         if saved_grade == auto_cond["grade"]:
             info["prep_cost"] = auto_cond["prep_cost"]
+            info["score_10"] = auto_cond["score_10"]
+            info["mult"] = auto_cond["mult"]
+            info["label"] = auto_cond["label"].split(" — ")[0].replace("≈", "")
+            info["short"] = auto_cond["short"].replace("≈", "")
         return info
     return auto_cond
 
@@ -488,6 +500,9 @@ def _hydrate_listing(row: sqlite3.Row | dict, commission_pct: float = 7.0, cfg: 
     d["condition_score"] = cond["score_10"]
     d["condition_label"] = cond["label"]
     d["condition_short"] = cond["short"]
+    d["condition_confidence"] = cond.get("confidence", 50)
+    d["condition_estimated"] = bool(cond.get("estimated"))
+    d["condition_signals"] = cond.get("signals") or []
 
     analysis = full_assessment(d, commission_pct=commission_pct, cfg=cfg, condition=cond)
     d.update(analysis["econ"])
@@ -511,6 +526,12 @@ def _hydrate_listing(row: sqlite3.Row | dict, commission_pct: float = 7.0, cfg: 
     d["tag_hint"] = legit.get("tag_hint") or ""
     d["verdict"] = analysis["verdict"]
     d["account_months"] = auth.get("account_months")
+    # v3.6: 🤖 ИИ-антиреплика
+    ai = analysis.get("ai") or {}
+    d["ai"] = ai
+    d["ai_verdict"] = ai.get("verdict") or ""
+    d["ai_prob"] = ai.get("prob") or 0
+    d["ai_tags"] = ai.get("tags") or []
     return d
 
 
@@ -555,8 +576,13 @@ def upsert_listing(data: dict) -> tuple[int, bool]:
             keep_hash = data.get("image_hash") or existing["image_hash"] or ""
             old_imgs = _parse_json(existing["images"])
             merged_imgs = imgs if len(imgs) >= len(old_imgs) else old_imgs
-            merged_img_url = image_url or (merged_imgs[0] if merged_imgs else "")
-            desc = data.get("description") or existing["description"] or ""
+            # v3.6: главное фото = первое из оставленного набора (раньше могло не совпадать с галереей)
+            merged_img_url = (merged_imgs[0] if merged_imgs else "") or image_url
+            # v3.6: короткий сниппет из выдачи больше не затирает полное описание, догруженное со страницы
+            new_desc = data.get("description") or ""
+            old_desc = existing["description"] or ""
+            desc = old_desc if (old_desc and len(old_desc) > len(new_desc)) else (new_desc or old_desc)
+            nuances_val = detect_nuances(data.get("title") or existing["title"] or "", desc) if desc != new_desc else (data.get("nuances") or [])
             params_val = data.get("params") or existing["params"] or ""
             size_val = data.get("size") or existing["size"] or ""
             brand_val = data.get("brand") or existing["brand"] or ""
@@ -595,27 +621,27 @@ def upsert_listing(data: dict) -> tuple[int, bool]:
                 WHERE id=?
                 """,
                 (
-                    data.get("title", ""),
+                    data.get("title") or existing["title"] or "",
                     desc,
                     params_val,
                     new_price,
                     prev_price,
                     cond_val,
                     brand_val,
-                    data.get("category", ""),
+                    data.get("category") or existing["category"] or "",
                     size_val,
                     url,
                     merged_img_url,
                     json.dumps(merged_imgs, ensure_ascii=False),
                     keep_hash,
-                    data.get("location", ""),
+                    data.get("location") or existing["location"] or "",
                     seller_val,
                     rating_val,
                     deliv_val,
-                    data.get("posted_at", ""),
+                    data.get("posted_at") or existing["posted_at"] or "",
                     score,
                     json.dumps(reasons, ensure_ascii=False),
-                    json.dumps(data.get("nuances", []), ensure_ascii=False),
+                    json.dumps(nuances_val, ensure_ascii=False),
                     data.get("filter_id"),
                     data.get("deal_type") or "fixed",
                     int(data.get("bids") or 0),
@@ -715,6 +741,7 @@ def list_listings(
     fat_only: bool = False,
     deal_type: str | None = None,
     hide_fakes: bool = False,
+    ai_verdict: str | None = None,
 ) -> list[dict]:
     conn = _connect()
     try:
@@ -748,8 +775,10 @@ def list_listings(
             # Предфильтр по сохранённой при скане «жирности»; точная проверка — после гидратации
             sql += " AND fat_score >= 40 AND status NOT IN ('fake', 'skipped', 'sold')"
         if q:
-            sql += " AND (title LIKE ? OR description LIKE ? OR brand LIKE ? OR location LIKE ? OR size LIKE ? OR seller LIKE ?)"
-            like = f"%{q}%"
+            sql += (" AND (ulower(title) LIKE ? OR ulower(description) LIKE ? OR ulower(brand) LIKE ?"
+                    " OR ulower(location) LIKE ? OR ulower(size) LIKE ? OR ulower(seller) LIKE ?)")
+            q_esc = q.strip().lower().replace("ё", "е")
+            like = f"%{q_esc}%"
             params.extend([like] * 6)
 
         order = {
@@ -761,11 +790,13 @@ def list_listings(
         }.get(sort, "score DESC, id DESC")
         sql += f" ORDER BY {order} LIMIT ?"
         # Исправление v3.0: сортировки/фильтры, считаемые в Python, больше не обрезаются на 400 строках
-        needs_python = bool(min_condition) or fat_only or hide_fakes or sort in ("profit", "fast_sell", "fat", "roi")
+        cfg = _load_cfg()
+        # v3.6: при включённом «отсеивать реплики» явные реплики скрыты из ленты (видны только фильтром «🔴 ИИ»)
+        auto_hide_replicas = bool(cfg.get("replica_ai_enabled", True)) and bool(cfg.get("replica_ai_drop", True))
+        needs_python = bool(min_condition) or fat_only or hide_fakes or bool(ai_verdict) or auto_hide_replicas or sort in ("profit", "fast_sell", "fat", "roi")
         params.append(max(limit, 2000) if needs_python else limit)
 
         rows = conn.execute(sql, params).fetchall()
-        cfg = _load_cfg()
         out = [_hydrate_listing(r, commission_pct, cfg) for r in rows]
 
         if min_condition == "new_only":
@@ -777,8 +808,13 @@ def list_listings(
         if fat_only:
             out = [x for x in out if x.get("is_fat")]
         if hide_fakes:
-            # v3.5: при включённом фильтре прячем всё «красное» (стоп-фразы, каталожные фото, высокий риск)
-            out = [x for x in out if x.get("fake_level") != "high" and x.get("legit") != "red"]
+            # v3.5/3.6: прячем всё «красное»: вердикт ИИ «явная реплика», стоп-фразы, каталожные фото на хайпе
+            out = [x for x in out if x.get("legit") != "red" and x.get("ai_verdict") != "replica"
+                   and not (x.get("fake_level") == "high" and not x.get("ai_verdict"))]
+        if ai_verdict in ("replica", "check", "original"):
+            out = [x for x in out if x.get("ai_verdict") == ai_verdict]
+        elif auto_hide_replicas:
+            out = [x for x in out if x.get("ai_verdict") != "replica"]
 
         if sort == "profit":
             out.sort(key=lambda x: (x.get("est_profit") is not None, x.get("est_profit") or -999999), reverse=True)

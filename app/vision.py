@@ -197,7 +197,7 @@ def hamming(a: str, b: str) -> int | None:
         return bin(int(a, 16) ^ int(b, 16)).count("1")
     except ValueError:
         if len(a) == len(b):
-            return sum(x != y for x, y in zip(a, b))
+            return sum(x != y for x, y in zip(a, b, strict=True))
         return None
 
 

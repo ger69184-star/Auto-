@@ -1,0 +1,448 @@
+"""
+🤖 ИИ-антиреплика v3.6 — локальный многофакторный классификатор оригинальности.
+
+Работает полностью офлайн (без внешних API): взвешенная логистическая модель поверх ~30 признаков,
+которые реально отличают китайскую реплику от вещи из личного гардероба:
+
+  * текст: стоп-фразы перекупов («люкс качество», «1:1», «под заказ», «пиши размер в лс»), шифрование бренда
+    от модерации («бренд на фото», смешанные латиница/кириллица «Stоne», «N1ke», «S t o n e»), размерный и
+    цветовой ряд, доставка из Китая, крик «100% ОРИГИНАЛ» на подозрительно дешёвом хайпе;
+  * цена относительно рынка бренда (для часто подделываемых брендов — жёстче), «новое с биркой» за бесценок;
+  * продавец: возраст аккаунта, отзывы, рейтинг, магазин/перекуп, клоны лотов, много лотов одного бренда;
+  * фото: каталожное (белый студийный фон Poizon/1688) против живых домашних фото;
+  * доказательства оригинала: чек, Certilogo/NFC/QR, «куплено в ЦУМ / Brandshop / за границей», легит-чек,
+    артикул, личный гардероб, следы носки на хайп-бренде (реплики продают новыми).
+
+Результат — вероятность реплики, уверенность (насколько полны данные), вердикт 🔴/🟡/🟢, набор тегов
+и чек-лист «что запросить у продавца». Строгость «max» (по умолчанию) — максимальная осознанность:
+хайп-бренд без единого доказательства оригинала никогда не получает 🟢, а при нехватке данных ИИ
+честно ставит 🔍 «Мало данных» вместо уверенного вердикта.
+"""
+from __future__ import annotations
+
+import math
+import re
+
+from app.config import AUTH_TAG_HINTS, HIGH_FAKE_RISK_BRANDS, SNEAKER_AUTH_HINT
+from app.matcher import (
+    PRIVATE_WARDROBE_MARKERS,
+    SOFT_FAKE_MARKERS,
+    STRONG_AUTH_WORDS,
+    UNKNOWING_SELLER_WORDS,
+    _B,
+    _E,
+    _norm,
+    _parse_rating,
+    _strip_safe_negations,
+    _to_int_or_none,
+    detect_slang,
+    is_size_run,
+    replica_hit,
+    seller_account_months,
+    strip_boilerplate,
+)
+
+AI_VERSION = "3.6"
+
+STRICTNESS_LEVELS = {
+    # порог «🔴 явная реплика», порог «🟡 надо проверить» (вероятность реплики)
+    "max": (0.70, 0.22),
+    "high": (0.80, 0.30),
+    "normal": (0.88, 0.40),
+}
+DEFAULT_STRICTNESS = "max"
+
+# Стоп-фразы, после которых сомнений нет — вердикт 🔴 независимо от остальных признаков
+HARD_REPLICA_LABELS = {
+    "реплика", "копия", "люкс-качество", "«оригинальное качество»", "replica", "зеркальная копия",
+    "«не отличить от оригинала»", "1:1", "1 в 1", "AAA", "паль", "дубликат", "не оригинал", "фейк",
+    "фабричный Китай",
+}
+
+VERDICTS = {
+    "replica": {"label": "🔴 Явная реплика", "emoji": "🔴", "tone": "red"},
+    "check": {"label": "🟡 Надо проверить", "emoji": "🟡", "tone": "yellow"},
+    "original": {"label": "🟢 Похоже на оригинал", "emoji": "🟢", "tone": "green"},
+}
+
+TAGS = {
+    "catalog": ("📸", "Каталожное фото"),
+    "cheap": ("💸", "Подозрительно дёшево"),
+    "new_acc": ("🆕", "Новый аккаунт"),
+    "size_run": ("📏", "Все размеры"),
+    "colors": ("🎨", "Все цвета"),
+    "ask_tag": ("🏷️", "Запроси бирку"),
+    "obfuscated": ("🕵️", "Шифрует бренд"),
+    "stop": ("⛔", "Стоп-фраза"),
+    "lux": ("⚠️", "«Люкс / премиум»"),
+    "china": ("🇨🇳", "Под заказ из Китая"),
+    "shop": ("🏪", "Перекуп / магазин"),
+    "clones": ("👯", "Клоны лота"),
+    "many_lots": ("📦", "Много лотов бренда"),
+    "shouting": ("📢", "Кричит «100% оригинал»"),
+    "low_rating": ("👎", "Низкий рейтинг"),
+    "proof": ("🧾", "Чек / Certilogo"),
+    "store": ("🛍️", "Куплено в магазине"),
+    "legit_check": ("✅", "Легит-чек"),
+    "article": ("🔢", "Есть артикул"),
+    "wardrobe": ("🏠", "Личный гардероб"),
+    "home_photo": ("📷", "Живые фото"),
+    "trusted": ("⭐", "Проверенный продавец"),
+    "worn": ("👟", "Ношеная — реплики продают новыми"),
+    "unknowing": ("👵", "Продаёт не знаток (вещи родных)"),
+    "fair_price": ("💰", "Рыночная цена"),
+    "low_data": ("🔍", "Мало данных — догрузи"),
+    "hype": ("🔥", "Часто подделывают"),
+}
+_TAG_TONE = {
+    "catalog": "red", "cheap": "red", "new_acc": "yellow", "size_run": "red", "colors": "red", "ask_tag": "info",
+    "obfuscated": "red", "stop": "red", "lux": "yellow", "china": "red", "shop": "yellow", "clones": "yellow",
+    "many_lots": "yellow", "shouting": "yellow", "low_rating": "yellow", "proof": "green", "store": "green",
+    "legit_check": "green", "article": "green", "wardrobe": "green", "home_photo": "green", "trusted": "green",
+    "worn": "green", "unknowing": "green", "fair_price": "green", "low_data": "info", "hype": "info",
+}
+
+_OBFUSCATION_PHRASES_RE = re.compile(
+    _B + r"(?:бренд|фирм\w*|марк\w*|лого\w*|назван\w*(?:\s+бренда)?)\s+(?:на|в|по)\s+фото|"
+    r"(?:бренд|фирму|марку|название)\s+(?:не\s+)?(?:указываю|пишу|могу\s+(?:указать|написать)|скрыт\w*|не\s+указан\w*)|"
+    r"(?:не\s+могу|нельзя)\s+(?:указать|написать|назвать)\s+(?:бренд|фирму|марку|название)|"
+    r"из-за\s+(?:модерации|блокировки|авито)|(?:авито|модерация)\s+(?:блокирует|удаляет|банит|не\s+пропускает)|"
+    r"без\s+(?:указания|названия)\s+бренда|бренд\s+угадайте|кто\s+знает\s+(?:тот|—|-)\s+поймет"
+)
+_SPACED_WORD_RE = re.compile(r"(?<![a-zа-я0-9])(?:[a-zа-я][\s.\-*·]){4,}[a-zа-я](?![a-zа-я0-9])")
+_LEET_BRAND_RE = re.compile(
+    r"(?<![a-z])(?:n[1!|]ke|nik3|ad[1!|]das|adidaz|g[u*]cc[1!|]|bal[3]nc[i1!]aga|balenc[1!|]aga|pr[4@]da|"
+    r"d[1!|]or|ch[4@]nel|st[0]ne\s*[i1l!|]sland|stone\s*[1!|]sland|m[0]ncler|monc[1!|]er|supr[3]me|y[3]ezy|"
+    r"j[0]rdan|l[0]uis\s*v[u]itton|ve[r]sac[3]|of+-?wh[1!|]te|ess[3]ntials|tr[4@]pstar|cort[3]iz)(?![a-z])"
+)
+_COLORS_RE = re.compile(
+    _B + r"(?:(?:есть|в\s+наличии|доступны|имеются)\s+(?:и\s+)?(?:другие|все|разные|любые)\s+цвет\w*|"
+    r"(?:другие|все|разные|любые)\s+цвет\w*\s+(?:в\s+наличии|уточняйте|есть|под\s+заказ)|расцветк\w*\s+в\s+ассортименте)"
+)
+_CHINA_RE = re.compile(
+    _B + r"(?:(?:доставка|привоз|отправка|везу|привезу|заказ)\w*\s+(?:из|с)\s+(?:китая|кнр|гуанчжоу|путяна|china)|"
+    r"под\s+заказ|срок\s+(?:доставки|поставки)\s+\d|(?:\d{1,2}\s*[-–]\s*\d{1,2})\s+(?:дней|недел\w*)\s+(?:доставк\w*|ожидани\w*)|"
+    r"(?:poizon|пойзон|dewu|деву|taobao|таобао|1688|алиэкспресс|aliexpress)\b)"
+)
+_SHOUTING_RE = re.compile(r"(?:100\s*%\s*оригинал|оригинал\s*100\s*%|только\s+оригинал|строго\s+оригинал|гарантирую\s+оригинал|оригинал\s*!{2,})")
+_STORE_RE = re.compile(
+    _B + r"(?:куплен\w*|покупал\w*|брал\w*|заказывал\w*|приобретал\w*|приобретен\w*)\s+(?:в|на|из|с)\s+"
+    r"(?:цум\w*|tsum|длт|dlt|брендшоп\w*|brandshop|lamoda|ламод\w*|farfetch|фарфетч\w*|ssense|ссенс\w*|end\.?\s*clothing|"
+    r"mr\s*porter|mytheresa|yoox|асос\w*|asos|kixbox|киксбокс\w*|street\s*beat|стрит\s*бит\w*|sneakerhead|сникерхед\w*|"
+    r"rendez-?vous|рандеву|km20|bosco|боско|lyst|matches|nike\.com|adidas\.ru|официальн\w*\s+(?:магазин\w*|сайт\w*|бутик\w*)|"
+    r"фирменн\w*\s+(?:магазин\w*|бутик\w*)|бутик\w*|аутлет\w*\s+бренда|outlet\w*|за\s+границ\w*|европ\w*|итали\w*|сша|америк\w*|"
+    r"дуба\w*|оаэ|финлянди\w*|германи\w*|франци\w*|англи\w*|лондон\w*|париж\w*|милан\w*|японии|токио)"
+)
+_LEGIT_CHECK_RE = re.compile(
+    r"(?:legit\s*grails|legitgrails|check\s*check|checkcheck|legit\s*app|legitapp|проверен\w*\s+(?:на\s+)?легит|легит[-\s]?чек|"
+    r"прошл\w*\s+(?:легит|проверку)|проверку\s+(?:на\s+)?оригинальность\s+прош\w*|можно\s+(?:проверить|сверить)\s+в\s+магазине|"
+    r"любые\s+проверки|проверка\s+в\s+(?:магазине|бутике)|code\.moncler|certilogo\.com)"
+)
+_ARTICLE_RE = re.compile(
+    r"(?:(?<![a-z0-9])[a-z]{2}\d{4}-\d{3}(?![0-9])|(?<![0-9])\d{6}-\d{3}(?![0-9])|(?<![a-z0-9])[a-z]\d{5}(?![0-9])|"
+    r"артикул\s*[:#№]?\s*[a-z0-9-]{5,}|style\s*(?:code|#)\s*[:#]?\s*[a-z0-9-]{5,}|sku\s*[:#]?\s*[a-z0-9-]{5,})"
+)
+
+
+def _mixed_script_tokens(text: str) -> list[str]:
+    """Слова, где латиница перемешана с кириллицей («Stоne» с русской «о») — приём обхода модерации."""
+    out: list[str] = []
+    for tok in re.findall(r"[A-Za-zА-Яа-яЁё]{4,}", text or ""):
+        has_lat = bool(re.search(r"[A-Za-z]", tok))
+        has_cyr = bool(re.search(r"[А-Яа-яЁё]", tok))
+        if has_lat and has_cyr:
+            out.append(tok)
+    return out
+
+
+def normalize_strictness(v) -> str:
+    v = str(v or "").strip().lower()
+    return v if v in STRICTNESS_LEVELS else DEFAULT_STRICTNESS
+
+
+def _sigmoid(z: float) -> float:
+    if z >= 0:
+        return 1.0 / (1.0 + math.exp(-z))
+    ez = math.exp(z)
+    return ez / (1.0 + ez)
+
+
+def analyze(
+    listing: dict,
+    auth: dict | None = None,
+    econ: dict | None = None,
+    brand: str = "",
+    category: str = "",
+    cond: dict | None = None,
+    cfg: dict | None = None,
+) -> dict:
+    """Главная функция ИИ-антиреплики. Детерминирована: одинаковые данные → одинаковый вердикт."""
+    cfg = cfg or {}
+    auth = auth or {}
+    econ = econ or {}
+    cond = cond or {}
+    enabled = bool(cfg.get("replica_ai_enabled", True))
+    strictness = normalize_strictness(cfg.get("replica_ai_strictness"))
+    if not enabled:
+        return {"enabled": False, "verdict": "", "label": "", "prob": 0, "confidence": 0, "tags": [], "reasons": [],
+                "checklist": [], "summary": "", "strictness": strictness, "hard": False}
+
+    title = listing.get("title") or ""
+    desc_raw = listing.get("description") or ""
+    desc = strip_boilerplate(desc_raw)
+    raw_text = f"{title} {desc}"
+    text = _strip_safe_negations(_norm(raw_text))
+    brand = brand or listing.get("brand") or ""
+    category = category or listing.get("category") or ""
+    hype = brand in HIGH_FAKE_RISK_BRANDS
+    price = listing.get("price") or 0
+    market = econ.get("market_est")
+    ratio = (price / market) if (market and price) else None
+    grade = cond.get("grade") or ""
+
+    contrib: list[tuple[float, str, str]] = []  # (вес, тег, объяснение)
+
+    def add(w: float, tag: str, why: str) -> None:
+        contrib.append((w, tag, why))
+
+    # ---------------- априорная вероятность по бренду ----------------
+    prior = -1.1 if hype else (-2.3 if brand else -1.8)
+
+    # ---------------- текст ----------------
+    hard = False
+    stop = replica_hit(text)
+    if stop:
+        if stop in HARD_REPLICA_LABELS:
+            hard = True
+            add(4.5, "stop", f"стоп-фраза «{stop}» — продавец сам признаёт копию")
+        else:
+            add(2.4, "stop", f"стоп-фраза перекупа: {stop}")
+    if _OBFUSCATION_PHRASES_RE.search(text):
+        add(2.6 if hype or not brand else 1.8, "obfuscated", "прячет бренд от модерации («бренд на фото / не указываю»)")
+    mixed = _mixed_script_tokens(raw_text)
+    if mixed:
+        add(2.2, "obfuscated", f"латиница вперемешку с кириллицей в слове «{mixed[0]}» — обход модерации")
+    leet = _LEET_BRAND_RE.search(raw_text.lower())
+    if leet:
+        add(2.0, "obfuscated", f"бренд написан с подменой символов («{leet.group(0)}»)")
+    elif _SPACED_WORD_RE.search(_norm(title)):
+        add(1.2, "obfuscated", "бренд разбит пробелами/точками («S t o n e»)")
+    if is_size_run(raw_text):
+        add(2.3, "size_run", "в наличии сразу несколько размеров — так торгуют партией")
+    if _COLORS_RE.search(text):
+        add(1.5, "colors", "предлагает другие цвета — ассортимент магазина")
+    if _CHINA_RE.search(text) and stop not in ("под заказ", "выкуп с Poizon/Китая"):
+        add(1.6, "china", "доставка/заказ из Китая")
+    soft = [m for m in SOFT_FAKE_MARKERS if re.search(_B + re.escape(m) + _E, text)]
+    lux = [m for m in soft if m in ("lux", "люкс", "premium", "премиум", "vip", "турция", "турецк", "производство турция", "китай качество")]
+    if lux:
+        add(min(1.6, 0.8 * len(lux)), "lux", f"маркеры «{lux[0]}» в тексте")
+    elif soft and hype:
+        add(0.4, "shop", f"магазинная формулировка «{soft[0]}»")
+    if _SHOUTING_RE.search(text) and hype and ratio is not None and ratio < 0.45:
+        add(0.7, "shouting", "кричит «100% оригинал» при подозрительно низкой цене")
+
+    # ---------------- цена ----------------
+    if ratio is not None:
+        pct = int(ratio * 100)
+        if hype:
+            if ratio < 0.18:
+                add(2.7, "cheap", f"цена {pct}% рынка {brand} — оригинал так не продают")
+            elif ratio < 0.28:
+                add(1.8, "cheap", f"цена {pct}% рынка {brand} — подозрительно дёшево")
+            elif ratio < 0.40:
+                add(0.9, "cheap", f"цена {pct}% рынка — ниже обычного для оригинала")
+            elif ratio >= 0.55:
+                add(-0.6, "fair_price", f"цена {pct}% рынка — адекватна оригиналу")
+            if grade in ("new_tag", "like_new") and ratio < 0.33:
+                add(0.9, "cheap", "«новое» хайп-бренда за бесценок")
+        elif ratio < 0.15:
+            add(0.8, "cheap", f"цена {pct}% рынка — очень дёшево")
+
+    # ---------------- продавец ----------------
+    seller_type = auth.get("seller_type") or listing.get("seller_type") or ""
+    if seller_type == "shop":
+        add(0.9, "shop", "магазин / перекуп с ассортиментом")
+    clones = int(listing.get("clone_count") or 1)
+    if clones >= 2:
+        add(min(2.0, 0.7 * (clones - 1)), "clones", f"{clones} одинаковых лота у продавца")
+    lots = int(listing.get("seller_brand_lots") or 1)
+    if lots >= 4:
+        add(1.2, "many_lots", f"{lots} лотов {brand or 'одного бренда'} у одного продавца")
+    months = seller_account_months(listing.get("seller_since"))
+    reviews = _to_int_or_none(listing.get("seller_reviews"))
+    rating = _parse_rating(listing.get("seller_rating"))
+    if months is not None:
+        if months < 2:
+            add(1.0, "new_acc", "аккаунту меньше 2 месяцев")
+            if hype and (reviews or 0) == 0 and ratio is not None and ratio < 0.45:
+                add(1.2, "new_acc", "новый аккаунт без отзывов + дешёвый хайп — классика реплик")
+        elif months < 6:
+            add(0.4, "new_acc", f"аккаунту {months} мес.")
+        elif months >= 24:
+            add(-0.9, "trusted", f"аккаунту {months // 12} г.+")
+        elif months >= 12:
+            add(-0.6, "trusted", "аккаунту больше года")
+    if reviews is not None:
+        if reviews == 0 and (months is None or months < 12):
+            add(0.5, "new_acc", "нет отзывов")
+        elif reviews >= 20:
+            add(-0.8, "trusted", f"{reviews} отзывов")
+        elif reviews >= 5:
+            add(-0.4, "trusted", f"{reviews} отзывов")
+    if rating is not None:
+        if rating < 4.0:
+            add(0.6, "low_rating", f"рейтинг продавца {rating}")
+        elif rating >= 4.8 and (reviews is None or reviews >= 5):
+            add(-0.3, "trusted", f"рейтинг {rating}")
+
+    # ---------------- фото ----------------
+    catalog = _to_int_or_none(listing.get("catalog_photo"))
+    if catalog == 1:
+        add(1.6 if hype else 0.6, "catalog", "фото из каталога (белый студийный фон Poizon/1688)")
+    elif catalog == 0:
+        add(-0.8, "home_photo", "живые домашние фото")
+    imgs = listing.get("images") if isinstance(listing.get("images"), list) else []
+    if len(imgs) == 1 and hype and len(desc) >= 20:
+        add(0.3, "catalog", "всего одно фото")
+
+    # ---------------- доказательства оригинала ----------------
+    strong = [w for w in STRONG_AUTH_WORDS if w in text]
+    if strong:
+        add(-2.2, "proof", f"есть доказательство: {strong[0]}")
+    if _STORE_RE.search(text):
+        add(-1.4, "store", "указано, где куплено (магазин / за границей)")
+    if _LEGIT_CHECK_RE.search(text):
+        add(-1.6, "legit_check", "легит-чек / согласен на любые проверки")
+    if _ARTICLE_RE.search(text):
+        add(-0.5, "article", "указан артикул — можно сверить")
+    if any(m in text for m in PRIVATE_WARDROBE_MARKERS) or seller_type == "private":
+        add(-1.0, "wardrobe", "вещь из личного гардероба")
+    unk = next((w for w in UNKNOWING_SELLER_WORDS if w in text), "")
+    if unk and not stop:
+        add(-1.3, "unknowing", f"«{unk}» — продаёт вещь родственника / разбирает шкаф")
+    slang = [s for s in detect_slang(raw_text) if re.search(r"\sсо?\s", s[1])]  # описательные: «кофта с очками»
+    if slang and not stop:
+        add(-0.8, "unknowing", f"бренд не назван, описан как {slang[0][1]} — перекупы реплик всегда пишут бренд для поиска")
+    if hype and grade in ("good", "fair"):
+        add(-0.4, "worn", "ношеная вещь — реплики обычно продают новыми")
+    if len(desc) >= 250 and seller_type != "shop" and not stop:
+        add(-0.3, "wardrobe", "подробное «живое» описание")
+
+    # ---------------- итог ----------------
+    z = prior + sum(w for w, _, _ in contrib)
+    prob = _sigmoid(z)
+    if hard:
+        prob = max(prob, 0.97)
+    t_rep, t_chk = STRICTNESS_LEVELS[strictness]
+
+    # Насколько полны данные (уверенность ИИ в собственном вердикте)
+    coverage = 25
+    if len(desc) >= 40:
+        coverage += 15
+    if months is not None or reviews is not None:
+        coverage += 18
+    if catalog is not None:
+        coverage += 12
+    if ratio is not None:
+        coverage += 10
+    if rating is not None:
+        coverage += 5
+    if len(imgs) >= 3:
+        coverage += 5
+    decisive = abs(z)
+    confidence = min(97, coverage + int(min(20, decisive * 4)))
+    if hard:
+        confidence = max(confidence, 92)
+
+    positive_evidence = any(w < 0 and tag in ("proof", "store", "legit_check", "wardrobe", "home_photo", "trusted")
+                            for w, tag, _ in contrib)
+    # Осознанность: «явная реплика» без стоп-фразы — только когда сходятся минимум 2 независимых группы улик
+    red_groups = {tid for w, tid, _ in contrib if w >= 0.8}
+    # (поведенческие улики продавца — шифрование бренда, размерный/цветовой ряд, Китай — достаточно и одной при p ≥ 90%)
+    behavioral = red_groups & {"obfuscated", "size_run", "stop", "colors", "china"}
+    if hard or (prob >= t_rep and (len(red_groups) >= 2 or (behavioral and prob >= 0.9))):
+        verdict = "replica"
+    elif prob >= t_chk:
+        verdict = "check"
+    else:
+        verdict = "original"
+        # Максимальная осознанность: хайп без единого доказательства оригинала → только «проверить»
+        if hype and strictness == "max" and not positive_evidence:
+            verdict = "check"
+        elif strictness in ("max", "high") and confidence < 40 and hype:
+            verdict = "check"
+
+    # ---------------- теги ----------------
+    tags: list[dict] = []
+    seen: set[str] = set()
+
+    def tag(tid: str, why: str = "") -> None:
+        if tid in seen or tid not in TAGS:
+            return
+        seen.add(tid)
+        emoji, text_ = TAGS[tid]
+        tags.append({"id": tid, "emoji": emoji, "text": text_, "tone": _TAG_TONE.get(tid, "info"), "why": why})
+
+    v = VERDICTS[verdict]
+    tags.append({"id": verdict, "emoji": v["emoji"], "text": v["label"][2:].strip(), "tone": v["tone"],
+                 "why": f"вероятность реплики {int(round(prob * 100))}%"})
+    seen.add(verdict)
+    for w, tid, why in sorted(contrib, key=lambda x: -abs(x[0])):
+        if (verdict == "replica" and w > 0) or (verdict != "replica" and abs(w) >= 0.5):
+            tag(tid, why)
+    hint = ""
+    if hype or category == "footwear":
+        hint = AUTH_TAG_HINTS.get(brand) or (SNEAKER_AUTH_HINT if category == "footwear" else "")
+    if verdict == "check" or (hype and verdict == "original" and not any(t in seen for t in ("proof", "legit_check"))):
+        tag("ask_tag", hint or "фото внутренних бирок, изнанки и швов")
+    if hype and verdict != "replica":
+        tag("hype", f"{brand} входит в топ подделываемых брендов")
+    if confidence < 50 and verdict != "replica":
+        tag("low_data", "нет данных о продавце/фото — нажмите «Догрузить» и «Проверить фото»")
+
+    # ---------------- объяснение ----------------
+    reasons = [{"text": why, "weight": round(w, 1)} for w, _, why in sorted(contrib, key=lambda x: -abs(x[0]))][:8]
+    checklist: list[str] = []
+    if verdict != "original" or hype:
+        if hint:
+            checklist.append(f"Запроси фото: {hint}")
+        else:
+            checklist.append("Запроси фото внутренних бирок (состав, страна, код), изнанки и швов")
+        if catalog == 1 or (months is not None and months < 6) or catalog is None:
+            checklist.append("Попроси живое фото вещи рядом с листком: ник продавца + сегодняшняя дата")
+        if category == "footwear":
+            checklist.append("Фото стелек, подошвы и бирки на языке; сверь артикул с цветом пары в Google/StockX")
+        if catalog == 1:
+            checklist.append("Прогони фото через Google Lens / Яндекс — каталожные кадры находятся за секунды")
+        if _STORE_RE.search(text) and not strong:
+            checklist.append("Попроси фото чека / письма с заказом из магазина")
+        if months is None:
+            checklist.append("Открой профиль: возраст аккаунта, отзывы, другие лоты (кнопка «Догрузить»)")
+    pos_cnt = sum(1 for w, _, _ in contrib if w < 0)
+    neg_cnt = sum(1 for w, _, _ in contrib if w > 0)
+    if verdict == "replica":
+        summary = f"Реплика с вероятностью {int(round(prob * 100))}%: " + "; ".join(r["text"] for r in reasons if r["weight"] > 0)[:180]
+    elif verdict == "check":
+        summary = (f"Вероятность реплики {int(round(prob * 100))}% — {neg_cnt} тревожн. и {pos_cnt} подтвержд. признаков. "
+                   "Перед покупкой проверь по чек-листу.")
+    else:
+        summary = f"Похоже на оригинал: вероятность реплики {int(round(prob * 100))}%" + (
+            f", подтверждения — {', '.join(r['text'] for r in reasons if r['weight'] < 0)[:140]}" if pos_cnt else "")
+
+    return {
+        "enabled": True,
+        "version": AI_VERSION,
+        "verdict": verdict,
+        "label": v["label"],
+        "tone": v["tone"],
+        "prob": int(round(prob * 100)),
+        "confidence": int(confidence),
+        "strictness": strictness,
+        "hard": hard,
+        "tags": tags[:9],
+        "reasons": reasons,
+        "checklist": checklist[:5],
+        "summary": summary,
+        "tag_hint": hint,
+    }

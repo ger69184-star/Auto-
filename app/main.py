@@ -22,7 +22,7 @@ from app import db, fetcher, scheduler, settings, vision
 from app.avito import unlock_avito_interactive
 from app.config import AVITO_BASE, BRAND_ALIASES, BRAND_EST_RESALE, SOURCES, known_brands, normalize_sources, source_from_url
 from app.importer import fetch_item_any, import_text
-from app.matcher import CONDITION_GRADES
+from app.matcher import CONDITION_GRADES, detect_nuances
 from app.models import (
     BlacklistSellerRequest,
     FilterCreate,
@@ -51,7 +51,7 @@ async def lifespan(app: FastAPI):
         pass
 
 
-app = FastAPI(title="Auto-Avito — комбайн ресейлера одежды и обуви", version="3.5.0", lifespan=lifespan)
+app = FastAPI(title="Auto-Avito — комбайн ресейлера одежды и обуви", version="3.6.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -72,7 +72,7 @@ def _comm() -> float:
 # ---------------------------------------------------------------------------
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "version": "3.5.0"}
+    return {"status": "ok", "version": "3.6.0"}
 
 
 @app.get("/api/brands")
@@ -207,7 +207,9 @@ async def run_filter(fid: int):
 
     log.info("Запуск фильтра «%s» (%s)...", f["name"], f.get("sources") or "все площадки")
     try:
-        res = await scheduler.run_filter_scan(f)
+        res = await scheduler.run_single_filter_guarded(f)
+        if res.get("skipped"):
+            return {"filter": f["name"], **res}
     except asyncio.TimeoutError:
         res = {
             "items": [], "raw_found": 0, "junk_filtered": 0, "stored": 0, "newly_added": 0,
@@ -248,6 +250,8 @@ async def run_filter(fid: int):
         "blocked": res.get("blocked", False),
         "by_source": res.get("by_source") or {},
         "sources": res.get("sources") or [],
+        "replicas_filtered": res.get("replicas_filtered", 0),
+        "relaxed": bool(res.get("relaxed")),
         "warnings": warnings,
     }
 
@@ -271,6 +275,7 @@ def get_listings(
     fat_only: bool = False,
     deal_type: str | None = None,
     hide_fakes: bool = False,
+    ai: str | None = None,
 ):
     return db.list_listings(
         status=status,
@@ -288,6 +293,7 @@ def get_listings(
         fat_only=fat_only,
         deal_type=deal_type or None,
         hide_fakes=hide_fakes,
+        ai_verdict=ai or None,
     )
 
 
@@ -336,6 +342,9 @@ async def enrich_listing(lid: int):
         "has_delivery": bool(full.get("has_delivery") or l.get("has_delivery")),
         "nuances": full.get("nuances") or l.get("nuances") or [],
     }
+    # v3.6: по полному описанию заново ищем нюансы (раньше оставались нюансы из короткого сниппета выдачи)
+    if full.get("description"):
+        updates["nuances"] = detect_nuances(l.get("title") or "", updates["description"])
     if full.get("deal_type"):
         updates["deal_type"] = full["deal_type"]
     if full.get("bids") is not None:
@@ -362,6 +371,7 @@ async def enrich_listing(lid: int):
             updates["catalog_photo"] = res["catalog_photo"]
 
     db.update_listing(lid, updates)
+    # v3.6: состояние и ИИ-вердикт пересчитываются при гидратации по полному описанию, фото и данным продавца
     return db.get_listing(lid, commission_pct=_comm())
 
 
@@ -443,7 +453,7 @@ def post_settings(payload: dict):
     before = settings.load_settings()
     saved = settings.save_settings(payload)
     keys = ("commission_pct", "fat_min_profit", "fat_min_roi", "ship_cost_avito", "ship_cost_youla", "ship_cost_meshok",
-            "pvz_cost", "packaging_cost", "season_enabled")
+            "pvz_cost", "packaging_cost", "season_enabled", "replica_ai_enabled", "replica_ai_strictness")
     if any(before.get(k) != saved.get(k) for k in keys):
         # Пороги «Весь жир» / комиссия / пересылка изменились -> пересчитываем сохранённые оценки
         db.recompute_assessments(float(saved.get("commission_pct", 7.0)))

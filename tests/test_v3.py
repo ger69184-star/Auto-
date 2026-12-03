@@ -232,8 +232,14 @@ class ScannerV3Test(V3Base):
         mocks = self._mocks()
         called = []
         with patch.object(scanner, "_run_source", side_effect=lambda src, *a, **k: called.append(src) or mocks[src]):
-            scanner.scan_marketplaces({"query": "x"}, ["avito", "youla", "meshok"], "normal")
+            # v3.6: пустой выбор → площадки из настроек
+            scanner.scan_marketplaces({"query": "x"}, [], "normal")
         self.assertEqual(called, ["avito"])
+        called.clear()
+        with patch.object(scanner, "_run_source", side_effect=lambda src, *a, **k: called.append(src) or mocks[src]):
+            # v3.6: явный выбор пользователя главнее настроек (раньше пересечение давало не те площадки)
+            scanner.scan_marketplaces({"query": "x"}, ["youla", "meshok"], "normal")
+        self.assertEqual(sorted(called), ["meshok", "youla"])
 
     def test_12_fat_mode_end_to_end(self):
         mocks = self._mocks()

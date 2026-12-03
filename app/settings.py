@@ -48,6 +48,10 @@ def defaults() -> dict:
         "packaging_cost": DEFAULT_PACKAGING_COST,
         "season_enabled": True,
         "photo_check_scan": True,
+        # v3.6: 🤖 ИИ-антиреплика (локально, без внешних API); строгость max = максимальная осознанность
+        "replica_ai_enabled": True,
+        "replica_ai_strictness": "max",
+        "replica_ai_drop": True,
     }
 
 
@@ -103,6 +107,10 @@ def _normalize(s: dict) -> dict:
     s["packaging_cost"] = max(0, min(1000, _to_int(s.get("packaging_cost"), DEFAULT_PACKAGING_COST)))
     s["season_enabled"] = _to_bool(s.get("season_enabled", True))
     s["photo_check_scan"] = _to_bool(s.get("photo_check_scan", True))
+    s["replica_ai_enabled"] = _to_bool(s.get("replica_ai_enabled", True))
+    strict = str(s.get("replica_ai_strictness") or "max").strip().lower()
+    s["replica_ai_strictness"] = strict if strict in ("max", "high", "normal") else "max"
+    s["replica_ai_drop"] = _to_bool(s.get("replica_ai_drop", True))
 
     mode = str(s.get("engine_mode") or "auto").lower()
     if mode not in ("auto", "browser", "http"):
@@ -144,6 +152,7 @@ def save_settings(data: dict) -> dict:
         "blocked_sellers", "sources_enabled", "ship_cost_avito", "ship_cost_youla", "ship_cost_meshok",
         "fat_min_profit", "fat_min_roi", "hide_high_fake",
         "pvz_cost", "packaging_cost", "season_enabled", "photo_check_scan",
+        "replica_ai_enabled", "replica_ai_strictness", "replica_ai_drop",
     )
     for k in allowed_keys:
         if k in data:

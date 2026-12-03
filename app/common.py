@@ -188,7 +188,12 @@ def enrich_item(item: dict, query: str = "") -> dict:
                 cat = "clothing"
 
     nuances = detect_nuances(title, desc)
-    cond = assess_condition(title, desc, params, nuances=nuances, price=item.get("price"))
+    if not item.get("seller_type"):
+        item["seller_type"] = detect_seller_type(f"{title} {desc}", item.get("seller") or "")
+    cond = assess_condition(
+        title, desc, params, nuances=nuances, price=item.get("price"),
+        photos=len(item.get("images") or []), seller_type=item.get("seller_type") or "",
+    )
 
     item["category"] = cat
     item["brand"] = brand
@@ -196,8 +201,6 @@ def enrich_item(item: dict, query: str = "") -> dict:
     item["nuances"] = nuances
     item["condition_grade"] = cond["grade"]
     item["condition_score"] = cond["score_10"]
-    if not item.get("seller_type"):
-        item["seller_type"] = detect_seller_type(f"{title} {desc}", item.get("seller") or "")
     item.pop("category_hint", None)
     return item
 
@@ -254,6 +257,7 @@ def enrich_and_filter(
     allow_kids = "детск" in (query or "").lower()
     item_type = (item_type or "both").lower()
     clean_out: list[dict] = []
+    soft_rejects: list[dict] = []  # не тот тип / не одежда-обувь, но НЕ мусор и НЕ реплика
     junk_cnt = 0
     for item in cards_in:
         enrich_item(item, query)
@@ -268,17 +272,21 @@ def enrich_and_filter(
             junk_cnt += 1
             continue
         cat = item.get("category")
-        if item_type == "clothing" and cat != "clothing":
-            junk_cnt += 1
-            continue
-        if item_type == "footwear" and cat != "footwear":
-            junk_cnt += 1
-            continue
-        if item_type == "both" and cat not in ("clothing", "footwear"):
-            junk_cnt += 1
+        if (
+            (item_type == "clothing" and cat != "clothing")
+            or (item_type == "footwear" and cat != "footwear")
+            or (item_type == "both" and cat not in ("clothing", "footwear"))
+        ):
+            soft_rejects.append(item)
             continue
         clean_out.append(item)
-    return clean_out, junk_cnt
+    if not clean_out and soft_rejects:
+        # v3.6: по запросу не нашлось вещей нужного типа — раньше скан возвращал пустоту.
+        # Теперь отдаём ближайшие совпадения (без мусора и реплик) с пометкой relaxed_match.
+        for it in soft_rejects:
+            it["relaxed_match"] = True
+        return soft_rejects, junk_cnt
+    return clean_out, junk_cnt + len(soft_rejects)
 
 
 def dedup_by_id(cards: list[dict]) -> list[dict]:

@@ -283,6 +283,13 @@ def _parse_search_html(html: str, base_url: str = AVITO_BASE) -> list[dict]:
     return results
 
 
+def _category_name(cat) -> str:
+    """v3.6: категория во встроенном JSON — строка или {"name": ...} (раньше читался ключ " category" с пробелом)."""
+    if isinstance(cat, dict):
+        return str(cat.get("name") or cat.get("title") or "")
+    return str(cat or "")
+
+
 def _parse_embedded_json(html: str, base_url: str) -> list[dict]:
     found: list[dict] = []
     seen: set[str] = set()
@@ -324,7 +331,7 @@ def _parse_embedded_json(html: str, base_url: str) -> list[dict]:
                     "external_id": eid,
                     "title": str(obj.get("title") or "").strip(),
                     "description": str(obj.get("description") or "").strip(),
-                    "params": str(obj.get(" category") or ""),
+                    "params": _category_name(obj.get("category")),
                     "price": int(price_val) if isinstance(price_val, (int, float)) else None,
                     "url": urljoin(base_url, str(obj["urlPath"])).split("?")[0],
                     "image_url": images[0] if images else "",

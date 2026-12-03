@@ -17,11 +17,12 @@ const TYPE_LABEL = {
 };
 
 const COND_OPTIONS = [
+  { grade: "", label: "🤖 Авто-оценка (по тексту, параметрам и цене)" },
   { grade: "new_tag", label: "🏷️ Новое с биркой (10/10)" },
-  { grade: "like_new", label: "✨ Как новое / Идеал (9/10)" },
-  { grade: "excellent", label: "🟢 Отличное (8/10)" },
-  { grade: "good", label: "🟡 Хорошее б/у (6.5/10)" },
-  { grade: "fair", label: "🟠 С нюансами / под уход (4/10)" },
+  { grade: "like_new", label: "✨ Как новое / Идеал (9–9.5/10)" },
+  { grade: "excellent", label: "🟢 Отличное (8–8.5/10)" },
+  { grade: "good", label: "🟡 Хорошее б/у (5.5–7.5/10)" },
+  { grade: "fair", label: "🟠 С нюансами / под уход (2–5/10)" },
 ];
 
 const PRESETS = {
@@ -250,6 +251,54 @@ function legitBadgeHtml(l) {
   return `<span class="legit-badge ${m.cls}" title="${esc(tip)}">${m.icon} ${m.text}</span>`;
 }
 
+// v3.6: 🤖 ИИ-антиреплика — вердикт, теги, объяснение
+function aiEnabled(l) {
+  return !!(l && l.ai && l.ai.enabled && l.ai.verdict);
+}
+
+function aiBadgeHtml(l) {
+  if (!aiEnabled(l)) return "";
+  const a = l.ai;
+  const tip = [a.label, a.summary, `Уверенность ИИ: ${a.confidence}%`].filter(Boolean).join(" · ");
+  return `<span class="ai-badge ai-${esc(a.verdict)}" title="${esc(tip)}">🤖 ${esc(a.label)} <b>${a.prob}%</b></span>`;
+}
+
+function aiTagsHtml(l, limit) {
+  if (!aiEnabled(l)) return "";
+  const tags = (l.ai.tags || []).filter((t) => t.id !== l.ai.verdict).slice(0, limit || 99);
+  if (!tags.length) return "";
+  return `<div class="ai-tags">${tags.map((t) =>
+    `<span class="ai-tag tone-${esc(t.tone || "info")}" title="${esc(t.why || "")}">${esc(t.emoji)} ${esc(t.text)}</span>`).join("")}</div>`;
+}
+
+function aiBoxHtml(l) {
+  if (!aiEnabled(l)) return "";
+  const a = l.ai;
+  const reasons = (a.reasons || []).map((r) =>
+    `<li class="${r.weight > 0 ? "neg" : "pos"}"><span class="w">${r.weight > 0 ? "+" : ""}${r.weight}</span> ${esc(r.text)}</li>`).join("");
+  const checklist = (a.checklist || []).map((c) => `<li>${esc(c)}</li>`).join("");
+  const strictLbl = { max: "максимальная", high: "высокая", normal: "обычная" }[a.strictness] || a.strictness;
+  return `<div class="ai-box ai-${esc(a.verdict)}">
+    <div class="ai-head">
+      <b>🤖 ИИ-проверка оригинальности: ${esc(a.label)}</b>
+      <span class="muted">строгость: ${esc(strictLbl)}</span>
+    </div>
+    <div class="ai-meter" title="Вероятность реплики"><div class="ai-meter-fill" style="width:${Math.max(2, Math.min(100, a.prob))}%"></div></div>
+    <div class="muted">Вероятность реплики <b>${a.prob}%</b> · уверенность ИИ <b>${a.confidence}%</b>${a.hard ? " · продавец сам признал копию" : ""}</div>
+    ${aiTagsHtml(l)}
+    ${a.summary ? `<div class="ai-summary">${esc(a.summary)}</div>` : ""}
+    ${reasons ? `<details class="ai-details" open><summary>Почему так (вклад признаков)</summary><ul class="ai-reasons">${reasons}</ul></details>` : ""}
+    ${checklist ? `<div class="ai-check-h">📋 Что запросить у продавца перед покупкой:</div><ul class="ai-checklist">${checklist}</ul>` : ""}
+  </div>`;
+}
+
+function condDetailsHtml(l) {
+  const sig = (l.condition_signals || []).map(esc).join(" · ");
+  const conf = l.condition_confidence != null ? ` · уверенность ${l.condition_confidence}%` : "";
+  const manual = Number(l.condition_manual || 0) ? " · выставлено вручную" : "";
+  return `<div class="muted cond-details">🧠 ${esc(l.condition_label || "")}${conf}${manual}${sig ? `<br>Сигналы: ${sig}` : ""}</div>`;
+}
+
 function seasonBadgeHtml(l) {
   const s = l.season || {};
   if (!s.tag) return "";
@@ -315,7 +364,8 @@ function cardHtml(l) {
 
   const condGrade = l.condition_grade || "good";
   const condShort = l.condition_short || "🟡 Хор.";
-  const condBadge = `<span class="cond-pill cond-${esc(condGrade)}" title="Авто-оценка состояния: ${esc(l.condition_label || "")}">${esc(condShort)}</span>`;
+  const condTip = [l.condition_label, ...(l.condition_signals || [])].filter(Boolean).join(" · ");
+  const condBadge = `<span class="cond-pill cond-${esc(condGrade)} ${l.condition_estimated ? "is-estimated" : ""}" title="Авто-оценка состояния: ${esc(condTip)}">${esc(condShort)}</span>`;
 
   const drop = l.price_drop > 0
     ? `<span class="drop-badge" title="Старая цена: ${fmtPrice(l.prev_price)}">📉 −${l.price_drop_pct}%</span>`
@@ -349,7 +399,9 @@ function cardHtml(l) {
     ? `<span class="fake-badge ${esc(l.fake_level)}" title="${esc((l.fake_flags || []).join(" · "))}">${l.fake_level === "high" ? "🚩 Риск пали" : "⚠️ Проверить"} ${l.fake_risk}%</span>`
     : "";
   // v3.5: светофор легитности, сезон, «ЗА / ПРОТИВ», пробив фото
-  const legitBadge = legitBadgeHtml(l);
+  const hasAi = aiEnabled(l);
+  const legitBadge = hasAi ? aiBadgeHtml(l) : legitBadgeHtml(l);
+  const aiTags = aiTagsHtml(l, 4);
   const seasonBadge = seasonBadgeHtml(l);
   const verdictBlock = verdictHtml(l.verdict, 3);
   const lensMenu = lensMenuHtml(imgs[0] || "");
@@ -382,8 +434,9 @@ function cardHtml(l) {
         ${srcBadge}
         ${auctionBadge}
         ${legitBadge}
-        ${fakeBadge}
+        ${hasAi ? "" : fakeBadge}
       </div>
+      ${aiTags}
       ${titleEl}
       <div class="meta-row">
         <span class="price">${fmtPrice(l.price)}</span>
@@ -558,9 +611,12 @@ function renderInspectModal(l) {
   const targetVal = l.calc_target || "";
   const prepVal = l.prep_cost ?? 0;
 
-  const condSelectOpts = COND_OPTIONS.map((o) =>
-    `<option value="${o.grade}" ${l.condition_grade === o.grade ? "selected" : ""}>${o.label}</option>`
-  ).join("");
+  const isManualCond = Number(l.condition_manual || 0) === 1;
+  const condSelectOpts = COND_OPTIONS.map((o) => {
+    const sel = isManualCond ? l.condition_grade === o.grade : o.grade === "";
+    const lbl = o.grade === "" ? `${o.label}: ${l.condition_short || ""}` : o.label;
+    return `<option value="${o.grade}" ${sel ? "selected" : ""}>${esc(lbl)}</option>`;
+  }).join("");
 
   const statusButtons = ["new", "watch", "authentic", "bought", "sold", "fake", "skipped"]
     .map((st) =>
@@ -604,7 +660,8 @@ function renderInspectModal(l) {
       </div>
       ${l.auction_note ? `<div class="muted">🔨 ${esc(l.auction_note)}</div>` : ""}
       ${l.is_fat ? `<div class="fat-reasons"><b>🔥 Весь жир · ${l.fat_score}/100</b><br>${(l.fat_reasons || []).map(esc).join(" · ")}</div>` : ""}
-      ${["high", "medium"].includes(l.fake_level) ? `<div class="fat-reasons" style="border-color:rgba(239,68,68,.4);background:rgba(239,68,68,.06)"><b>${l.fake_level === "high" ? "🚩" : "⚠️"} Риск подделки ${l.fake_risk}%</b><br>${(l.fake_flags || []).map(esc).join(" · ") || "Проверьте бирки, швы и фото"}</div>` : ""}
+      ${aiBoxHtml(l)}
+      ${!aiEnabled(l) && ["high", "medium"].includes(l.fake_level) ? `<div class="fat-reasons" style="border-color:rgba(239,68,68,.4);background:rgba(239,68,68,.06)"><b>${l.fake_level === "high" ? "🚩" : "⚠️"} Риск подделки ${l.fake_risk}%</b><br>${(l.fake_flags || []).map(esc).join(" · ") || "Проверьте бирки, швы и фото"}</div>` : ""}
       ${l.legit ? `<div class="legit-box ${(LEGIT_META[l.legit] || {}).cls || ""}"><b>${esc(l.legit_label || "")}</b>${(l.legit_reasons || []).length ? `<br>${l.legit_reasons.map(esc).join(" · ")}` : ""}${l.tag_hint ? `<br>🏷️ Запроси у продавца: <b>${esc(l.tag_hint)}</b>` : ""}${l.catalog_photo === 1 ? "<br>🧪 Главное фото — каталожное (белый студийный фон)" : l.catalog_photo === 0 ? "<br>🏠 Главное фото — домашнее" : ""}${l.account_months != null ? `<br>👤 Аккаунту: ${l.account_months < 12 ? `${l.account_months} мес.` : `${Math.floor(l.account_months / 12)} г.`}${l.seller_reviews >= 0 ? ` · отзывов: ${l.seller_reviews}` : ""}` : ""}</div>` : ""}
       ${l.condition_downgraded ? `<div class="muted">🔁 ${esc(l.condition_downgraded)}</div>` : ""}
       ${verdictHtml(l.verdict)}
@@ -629,6 +686,7 @@ function renderInspectModal(l) {
         <div class="field">
           <label>Оценка состояния вещи (влияет на рыночную цену и срок продажи)</label>
           <select id="ins-cond-select">${condSelectOpts}</select>
+          ${condDetailsHtml(l)}
         </div>
 
         <div class="form-grid-2">
@@ -704,7 +762,8 @@ function renderInspectModal(l) {
       const updated = await api("PATCH", `/api/listings/${l.id}`, {
         target_price: tPrice,
         prep_cost: pCost,
-        condition_grade: document.getElementById("ins-cond-select").value,
+        // v3.6: «🤖 Авто» больше не превращается в ручную оценку при сохранении цены
+        condition_grade: document.getElementById("ins-cond-select").value || "",
       });
       listingsById.set(String(l.id), updated);
       toast("Точный расчёт маржи сохранён");
@@ -956,6 +1015,8 @@ function renderScanReport(r) {
       ${r.filters_run != null ? `<span class="metric-pill">Фильтров: <b>${r.filters_run}</b></span>` : ""}
       <span class="metric-pill">Найдено: <b>${r.raw_found ?? 0}</b></span>
       <span class="metric-pill">Отсеяно мусора: <b>${r.junk_filtered ?? 0}</b></span>
+      ${r.replicas_filtered ? `<span class="metric-pill" style="border-color:var(--red);color:var(--red)" title="🤖 ИИ-антиреплика отсеяла явные реплики ещё до записи в ленту (Настройки → ИИ)">🤖 ИИ отсеял реплик: <b>${r.replicas_filtered}</b></span>` : ""}
+      ${r.relaxed ? `<span class="metric-pill" title="Вещей выбранного типа не нашлось — показаны ближайшие совпадения">🧭 Ближайшие совпадения</span>` : ""}
       <span class="metric-pill">Годных: <b>${r.stored ?? 0}</b> (новых: <b>+${r.newly_added ?? r.stored ?? 0}</b>)</span>
       <span class="metric-pill">👕 <b>${r.clothing_count ?? 0}</b> · 👟 <b>${r.footwear_count ?? 0}</b></span>
       <span class="metric-pill" style="color:var(--fat)">🔥 Жир: <b>${r.fat_count ?? 0}</b></span>
@@ -1031,6 +1092,15 @@ function selectedSources() {
   return picked;
 }
 
+// v3.6: ни одна площадка не отмечена (или выбор разошёлся с Настройками) → просто отмечаем все и ищем
+function ensureSourcesSelected() {
+  const boxes = [...document.querySelectorAll('#source-pills input[data-src]')];
+  if (boxes.some((b) => b.checked)) return false;
+  boxes.forEach((b) => { b.checked = true; });
+  localStorage.setItem("auto_avito_sources", JSON.stringify(selectedSources()));
+  return true;
+}
+
 function buildScanPayload(mode) {
   return {
     query: document.getElementById("m-query").value.trim(),
@@ -1056,11 +1126,8 @@ async function runScan(mode) {
     toast("Скан уже идёт — дождитесь завершения");
     return;
   }
+  if (ensureSourcesSelected()) toast("Площадки не были выбраны — ищем на всех: Avito, Юла и Мешок");
   const payload = buildScanPayload(mode);
-  if (!payload.sources.length) {
-    toast("Отметьте хотя бы одну площадку: Avito, Юла или Мешок", true);
-    return;
-  }
   const btns = ["manual-scan-btn", "fat-scan-btn", "fat-scan-btn-2"].map((id) => document.getElementById(id));
   const oldTexts = btns.map((b) => b.textContent);
   scanInFlight = true;
@@ -1296,7 +1363,10 @@ async function loadFeed() {
   if (activeSource) params.set("source", activeSource);
   if (onlyFatFeed) params.set("fat_only", "true");
   if (onlyAuctionFeed) params.set("deal_type", "auction");
-  if (hideFakesFeed) params.set("hide_fakes", "true");
+  const aiSel = document.getElementById("filter-ai");
+  const aiVal = aiSel ? aiSel.value : "";
+  if (hideFakesFeed && aiVal !== "replica") params.set("hide_fakes", "true");
+  if (aiVal) params.set("ai", aiVal);
 
   const feed = document.getElementById("feed");
   try {
@@ -1321,6 +1391,7 @@ async function loadFeed() {
 document.getElementById("search").addEventListener("input", debounce(loadFeed, 250));
 document.getElementById("filter-brand").addEventListener("change", loadFeed);
 document.getElementById("filter-condition").addEventListener("change", loadFeed);
+document.getElementById("filter-ai").addEventListener("change", loadFeed);
 document.getElementById("filter-status").addEventListener("change", loadFeed);
 document.getElementById("sort").addEventListener("change", loadFeed);
 
@@ -1495,7 +1566,11 @@ function bindFilterActions(box) {
       b.textContent = "⏳ Скан…";
       try {
         const r = await api("POST", `/api/filters/${b.dataset.run}/run`);
-        toast(`«${r.filter}»: годных ${r.stored} (👕 ${r.clothing_count}, 👟 ${r.footwear_count}, 🔥 ${r.fat_count ?? 0})`);
+        if (r.skipped) {
+          toast(r.message || "Сканирование уже выполняется");
+          return;
+        }
+        toast(`«${r.filter}»: годных ${r.stored} (👕 ${r.clothing_count}, 👟 ${r.footwear_count}, 🔥 ${r.fat_count ?? 0})${r.replicas_filtered ? ` · 🤖 отсеяно реплик: ${r.replicas_filtered}` : ""}`);
         if (r.warnings && r.warnings.length) setTimeout(() => toast(r.warnings.join(" "), true), 2500);
         loadFilters();
         refreshCounters();
@@ -1806,13 +1881,18 @@ async function loadSettings() {
     ALL_SOURCES.forEach((k) => {
       document.getElementById(`set-src-${k}`).checked = enabled.includes(k);
       document.getElementById(`set-ship-${k}`).value = s[`ship_cost_${k}`] ?? 0;
+      // v3.6: площадки в Настройках — только выбор ПО УМОЛЧАНИЮ. Галочки над формой больше не блокируются
+      // и не снимаются (раньше несовпадение снимало все галочки, и скан не запускался).
       const pill = document.querySelector(`#source-pills input[data-src="${k}"]`);
       if (pill) {
-        pill.disabled = !enabled.includes(k);
-        pill.closest(".src-pill").title = enabled.includes(k) ? "" : "Площадка отключена в Настройках";
-        if (!enabled.includes(k)) pill.checked = false;
+        pill.disabled = false;
+        pill.closest(".src-pill").title = enabled.includes(k) ? "" : "Выключена по умолчанию в Настройках, но можно отметить для этого скана";
       }
     });
+    if (!localStorage.getItem("auto_avito_sources")) {
+      document.querySelectorAll('#source-pills input[data-src]').forEach((cb) => { cb.checked = enabled.includes(cb.dataset.src); });
+    }
+    ensureSourcesSelected();
     document.getElementById("set-fat-profit").value = s.fat_min_profit ?? 4000;
     document.getElementById("set-fat-roi").value = s.fat_min_roi ?? 40;
     document.getElementById("set-hide-fake").checked = !!s.hide_high_fake;
@@ -1820,6 +1900,9 @@ async function loadSettings() {
     document.getElementById("set-packaging-cost").value = s.packaging_cost ?? 30;
     document.getElementById("set-season").checked = s.season_enabled !== false;
     document.getElementById("set-photo-check").checked = s.photo_check_scan !== false;
+    document.getElementById("set-ai-enabled").checked = s.replica_ai_enabled !== false;
+    document.getElementById("set-ai-drop").checked = s.replica_ai_drop !== false;
+    document.getElementById("set-ai-strictness").value = s.replica_ai_strictness || "max";
     fatSettings = { fat_min_profit: s.fat_min_profit ?? 4000, fat_min_roi: s.fat_min_roi ?? 40 };
     if (s.hide_high_fake && !hideFakesFeed) {
       hideFakesFeed = true;
@@ -1855,8 +1938,8 @@ document.getElementById("save-settings").addEventListener("click", async () => {
     blocked_sellers: document.getElementById("set-blocked-sellers").value.split("\n").map((x) => x.trim()).filter(Boolean),
     sources_enabled: ALL_SOURCES.filter((k) => document.getElementById(`set-src-${k}`).checked),
     ship_cost_avito: numOr(document.getElementById("set-ship-avito").value, 0),
-    ship_cost_youla: Number(document.getElementById("set-ship-youla").value) || 0,
-    ship_cost_meshok: Number(document.getElementById("set-ship-meshok").value) || 0,
+    ship_cost_youla: numOr(document.getElementById("set-ship-youla").value, 0),
+    ship_cost_meshok: numOr(document.getElementById("set-ship-meshok").value, 0),
     fat_min_profit: Number(document.getElementById("set-fat-profit").value) || 4000,
     fat_min_roi: Number(document.getElementById("set-fat-roi").value) || 40,
     hide_high_fake: document.getElementById("set-hide-fake").checked,
@@ -1864,6 +1947,9 @@ document.getElementById("save-settings").addEventListener("click", async () => {
     packaging_cost: numOr(document.getElementById("set-packaging-cost").value, 30),
     season_enabled: document.getElementById("set-season").checked,
     photo_check_scan: document.getElementById("set-photo-check").checked,
+    replica_ai_enabled: document.getElementById("set-ai-enabled").checked,
+    replica_ai_drop: document.getElementById("set-ai-drop").checked,
+    replica_ai_strictness: document.getElementById("set-ai-strictness").value || "max",
   };
   if (!payload.sources_enabled.length) {
     toast("Оставьте включённой хотя бы одну площадку", true);
@@ -1950,10 +2036,16 @@ async function loadStats() {
 (function restoreSourcePills() {
   try {
     const saved = JSON.parse(localStorage.getItem("auto_avito_sources") || "null");
-    if (Array.isArray(saved) && saved.length) {
-      document.querySelectorAll('#source-pills input[data-src]').forEach((cb) => { cb.checked = saved.includes(cb.dataset.src); });
+    const valid = Array.isArray(saved) ? saved.filter((x) => ALL_SOURCES.includes(x)) : [];
+    if (valid.length) {
+      document.querySelectorAll('#source-pills input[data-src]').forEach((cb) => { cb.checked = valid.includes(cb.dataset.src); });
+    } else {
+      localStorage.removeItem("auto_avito_sources");
     }
-  } catch (_) {}
+  } catch (_) {
+    localStorage.removeItem("auto_avito_sources");
+  }
+  ensureSourcesSelected();
 })();
 initBrandsAutocomplete();
 loadSettings();

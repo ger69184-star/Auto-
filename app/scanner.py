@@ -15,7 +15,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, wait
 
 from app import settings
-from app.config import FAT_DEFAULT_QUERIES, SOURCES, normalize_sources
+from app.config import FAT_DEFAULT_QUERIES, SOURCES, resolve_scan_sources
 from app.matcher import normalize_title_for_clone
 
 log = logging.getLogger("scanner")
@@ -142,8 +142,7 @@ def scan_marketplaces(
     Возвращает общий словарь + by_source со статистикой каждой площадки.
     """
     cfg = settings.load_settings()
-    enabled = normalize_sources(cfg.get("sources_enabled"))
-    srcs = [s for s in normalize_sources(sources) if s in enabled] or enabled
+    srcs = resolve_scan_sources(sources, cfg.get("sources_enabled"))
     mode = mode if mode in ("normal", "fat") else "normal"
 
     progress: dict[str, float] = {s: 0.0 for s in srcs}
@@ -213,6 +212,9 @@ def scan_marketplaces(
 
     merged, cross = _collapse_cross_posts(all_items)
     junk_total += cross
+    relaxed = any(it.get("relaxed_match") for it in merged)
+    if relaxed:
+        warnings.append("По запросу не нашлось вещей выбранного типа — показаны ближайшие совпадения (без мусора и реплик)")
 
     return {
         "items": merged,
@@ -226,6 +228,7 @@ def scan_marketplaces(
         "warnings": warnings,
         "by_source": by_source,
         "sources": srcs,
+        "relaxed": relaxed,
         "mode": mode,
         "query_used": effective_query(params, mode),
         "elapsed_sec": round(time.time() - started, 1),

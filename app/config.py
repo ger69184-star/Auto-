@@ -59,6 +59,40 @@ def normalize_sources(raw) -> list[str]:
     return out or list(ALL_SOURCES)
 
 
+def _explicit_sources(raw) -> list[str]:
+    """Только реально выбранные известные площадки (без подстановки «все» для пустого ввода)."""
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        parts = [p.strip().lower() for p in raw.replace(";", ",").split(",")]
+    else:
+        try:
+            parts = [str(p).strip().lower() for p in raw]
+        except TypeError:
+            return []
+    if "all" in parts:
+        return list(ALL_SOURCES)
+    aliases = {"юла": "youla", "мешок": "meshok", "авито": "avito", "meshok.net": "meshok", "youla.ru": "youla"}
+    out: list[str] = []
+    for p in parts:
+        p = aliases.get(p, p)
+        if p in SOURCES and p not in out:
+            out.append(p)
+    return out
+
+
+def resolve_scan_sources(requested, enabled=None) -> list[str]:
+    """
+    v3.6: какие площадки сканировать. Явный выбор пользователя (галочки над формой / площадки фильтра)
+    всегда главнее настроек; пусто или мусор → площадки из Настроек → если и там пусто — ВСЕ площадки.
+    Раньше выбор пересекался с настройками, и при несовпадении скан молча шёл не туда (или никуда).
+    """
+    picked = _explicit_sources(requested)
+    if picked:
+        return picked
+    return normalize_sources(enabled)
+
+
 def source_from_url(url: str) -> str:
     low = (url or "").lower()
     if "avito.ru" in low:

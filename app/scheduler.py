@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 
 from app import db, settings, vision
 from app.avito import reset_all_engines
-from app.config import HIGH_FAKE_RISK_BRANDS, SOURCES, normalize_sources
+from app.config import HIGH_FAKE_RISK_BRANDS, SOURCES, resolve_scan_sources
 from app.matcher import score_against_filter
 from app.scanner import filter_to_params, scan_marketplaces
 
@@ -38,6 +38,7 @@ STATE = {
     "last_blocked": False,
     "last_warnings": [],
     "last_by_source": {},
+    "last_replicas": 0,
 }
 
 
@@ -73,10 +74,11 @@ def force_reset(clear_cookies: bool = False) -> dict:
     return {"ok": True, **res}
 
 
-def store_items_for_filter(items: list[dict], f: dict | None = None) -> tuple[int, int, int, int, int, dict]:
+def store_items_for_filter(items: list[dict], f: dict | None = None) -> tuple[int, int, int, int, int, dict, int]:
     """
     Оценивает и сохраняет объявления в БД.
-    Возвращает (stored, newly_inserted, clothing, footwear, fat_count, stored_by_source).
+    Возвращает (stored, newly_inserted, clothing, footwear, fat_count, stored_by_source, replicas_dropped).
+    v3.6: 🤖 ИИ-антиреплика отсеивает «явные реплики» ещё до записи в базу (настройка replica_ai_drop).
     """
     stored = 0
     newly_inserted = 0
@@ -86,6 +88,8 @@ def store_items_for_filter(items: list[dict], f: dict | None = None) -> tuple[in
     by_src: dict[str, int] = {}
     fid = f["id"] if f and f.get("id") else None
     cfg = settings.load_settings()
+    drop_replicas = bool(cfg.get("replica_ai_enabled", True)) and bool(cfg.get("replica_ai_drop", True))
+    replicas = 0
     comm = float(cfg.get("commission_pct", 7.0) or 7.0)
 
     # v3.5: проверяем главное фото хайп-брендов на «каталожность» (белый студийный фон Poizon/1688)
@@ -98,6 +102,9 @@ def store_items_for_filter(items: list[dict], f: dict | None = None) -> tuple[in
     for raw in items:
         score, reasons, passed = score_against_filter(raw, f, commission_pct=comm, cfg=cfg)
         if not passed:
+            continue
+        if drop_replicas and raw.get("ai_verdict") == "replica":
+            replicas += 1
             continue
         raw["score"] = score
         raw["reasons"] = reasons
@@ -118,7 +125,7 @@ def store_items_for_filter(items: list[dict], f: dict | None = None) -> tuple[in
     if fid is not None:
         db.update_filter_run(fid, stored)
 
-    return stored, newly_inserted, c_cnt, fw_cnt, fat_cnt, by_src
+    return stored, newly_inserted, c_cnt, fw_cnt, fat_cnt, by_src, replicas
 
 
 def _merge_by_source(scan_by_src: dict, stored_by_src: dict) -> dict:
@@ -153,7 +160,7 @@ async def run_manual_scan(params: dict) -> dict:
 
     mode = params.get("mode") or "normal"
     cfg = settings.load_settings()
-    sources = normalize_sources(params.get("sources") or cfg.get("sources_enabled"))
+    sources = resolve_scan_sources(params.get("sources"), cfg.get("sources_enabled"))
     STATE["running"] = True
     STATE["started_ts"] = time.time()
     names = ", ".join(SOURCES[s]["label"] for s in sources)
@@ -176,10 +183,10 @@ async def run_manual_scan(params: dict) -> dict:
             "only_delivery": bool(params.get("only_delivery", False)),
             "condition": params.get("condition") or "any",
         }
-        stored, newly_added, c_cnt, fw_cnt, fat_cnt, stored_by_src = await asyncio.to_thread(
+        stored, newly_added, c_cnt, fw_cnt, fat_cnt, stored_by_src, replicas = await asyncio.to_thread(
             store_items_for_filter, res["items"], virtual_filter
         )
-        filtered_by_conds = max(0, len(res["items"]) - stored)
+        filtered_by_conds = max(0, len(res["items"]) - stored - replicas)
         total_junk = res["junk_filtered"] + filtered_by_conds
         by_source = _merge_by_source(res.get("by_source") or {}, stored_by_src)
 
@@ -211,6 +218,7 @@ async def run_manual_scan(params: dict) -> dict:
             "last_blocked": res["blocked"],
             "last_warnings": res["warnings"],
             "last_by_source": by_source,
+            "last_replicas": replicas,
         })
 
         await asyncio.to_thread(
@@ -242,6 +250,8 @@ async def run_manual_scan(params: dict) -> dict:
             "footwear_count": fw_cnt,
             "fat_count": fat_cnt,
             "top_fat": top_fat,
+            "replicas_filtered": replicas,
+            "relaxed": bool(res.get("relaxed")),
             "engine": res["engine"],
             "blocked": res["blocked"],
             "warnings": res["warnings"],
@@ -259,21 +269,37 @@ async def run_manual_scan(params: dict) -> dict:
 async def run_filter_scan(f: dict) -> dict:
     """Скан одного сохранённого фильтра по его площадкам."""
     cfg = settings.load_settings()
-    enabled = normalize_sources(cfg.get("sources_enabled"))
-    srcs = [s for s in normalize_sources(f.get("sources")) if s in enabled] or enabled
+    srcs = resolve_scan_sources(f.get("sources"), cfg.get("sources_enabled"))
     res = await asyncio.wait_for(
         asyncio.to_thread(scan_marketplaces, filter_to_params(f), srcs, "normal", None),
         timeout=SCAN_TIMEOUT_SEC,
     )
-    stored, new_cnt, c_cnt, fw_cnt, fat_cnt, by_src = await asyncio.to_thread(store_items_for_filter, res["items"], f)
+    stored, new_cnt, c_cnt, fw_cnt, fat_cnt, by_src, replicas = await asyncio.to_thread(store_items_for_filter, res["items"], f)
+    res["replicas_filtered"] = replicas
     res["stored"] = stored
     res["newly_added"] = new_cnt
     res["clothing_stored"] = c_cnt
     res["footwear_stored"] = fw_cnt
     res["fat_count"] = fat_cnt
-    res["junk_filtered"] = res["junk_filtered"] + max(0, len(res["items"]) - stored)
+    res["junk_filtered"] = res["junk_filtered"] + max(0, len(res["items"]) - stored - replicas)
     res["by_source"] = _merge_by_source(res.get("by_source") or {}, by_src)
     return res
+
+
+async def run_single_filter_guarded(f: dict) -> dict:
+    """v3.6: запуск одного фильтра из UI с той же блокировкой, что и ручной скан (раньше два скана шли параллельно
+    и делили один браузер/сессию — отсюда капчи и «зависания»)."""
+    if _check_stuck_running():
+        return {"skipped": True, "message": "Сканирование уже выполняется, подождите пару секунд."}
+    STATE["running"] = True
+    STATE["started_ts"] = time.time()
+    _set_progress(0, 1, f"Фильтр «{f.get('name') or ''}»…")
+    try:
+        return await run_filter_scan(f)
+    finally:
+        STATE["running"] = False
+        STATE["progress_pct"] = 100
+        STATE["progress_label"] = "Готово"
 
 
 async def scan_all_filters() -> dict:
@@ -301,7 +327,7 @@ async def scan_all_filters() -> dict:
     STATE["started_ts"] = time.time()
     _set_progress(0, len(enabled), "Запуск сохранённых фильтров…")
     try:
-        total_raw = total_junk = total_stored = total_new = total_c = total_fw = total_fat = 0
+        total_raw = total_junk = total_stored = total_new = total_c = total_fw = total_fat = total_rep = 0
         all_warnings: list[str] = []
         blocked_all = True
         engines: list[str] = []
@@ -324,6 +350,7 @@ async def scan_all_filters() -> dict:
             total_c += res["clothing_stored"]
             total_fw += res["footwear_stored"]
             total_fat += res["fat_count"]
+            total_rep += int(res.get("replicas_filtered") or 0)
             if not res.get("blocked"):
                 blocked_all = False
             for src, st in (res.get("by_source") or {}).items():
@@ -378,6 +405,7 @@ async def scan_all_filters() -> dict:
         return {
             "skipped": False,
             "filters_run": len(enabled),
+            "replicas_filtered": total_rep,
             "raw_found": total_raw,
             "junk_filtered": total_junk,
             "stored": total_stored,

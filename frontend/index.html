@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Auto-Avito 3.5 Smart Analyst — Avito · Юла · Мешок · комбайн ресейлера</title>
+  <title>Auto-Avito 3.6 AI Guard — Avito · Юла · Мешок · комбайн ресейлера</title>
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
@@ -14,7 +14,7 @@
         <div class="brand-left">
           <div class="logo-mark">A</div>
           <div class="logo-texts">
-            <div class="logo-title">Auto-Avito <span class="ver-tag">3.5</span></div>
+            <div class="logo-title">Auto-Avito <span class="ver-tag">3.6</span></div>
             <div class="logo-sub">Avito · Юла · Мешок</div>
           </div>
         </div>
@@ -257,6 +257,12 @@
                 <option value="new_only">✨ Только Новое / Идеал (9–10)</option>
                 <option value="no_nuances">Без серьёзных нюансов</option>
               </select>
+              <select id="filter-ai" title="🤖 Фильтр по вердикту ИИ-антиреплики">
+                <option value="">🤖 ИИ: все вердикты</option>
+                <option value="original">🟢 Похоже на оригинал</option>
+                <option value="check">🟡 Надо проверить</option>
+                <option value="replica">🔴 Явные реплики (скрытые)</option>
+              </select>
               <select id="filter-status" title="Статус лота">
                 <option value="">Все статусы</option>
                 <option value="new">Новые</option>
@@ -485,6 +491,30 @@
                   <div class="muted">Стоп-фразы перекупов (1:1, фабричный Китай, «пиши размер в лс»), новый аккаунт + дешёвый хайп-бренд, «новое с биркой» дешевле 15% ритейла, каталожные фото</div>
                 </div>
               </label>
+
+              <h3 class="section-title">🤖 ИИ-антиреплика (v3.6)</h3>
+              <label class="check-card">
+                <input type="checkbox" id="set-ai-enabled" />
+                <div>
+                  <div class="check-title">Включить ИИ-проверку оригинальности и теги 🔴 / 🟡 / 🟢</div>
+                  <div class="muted">Локальная модель (без интернета и внешних API): ~30 признаков — стоп-фразы, шифрование бренда, размерный ряд, цена к рынку, возраст аккаунта, отзывы, каталожное фото, чек / Certilogo, личный гардероб. Ставит теги 📸 💸 🆕 📏 🕵️ 🏷️ и чек-лист «что запросить у продавца».</div>
+                </div>
+              </label>
+              <label class="check-card">
+                <input type="checkbox" id="set-ai-drop" />
+                <div>
+                  <div class="check-title">Отсеивать 🔴 «явные реплики» при скане и скрывать их в ленте</div>
+                  <div class="muted">Посмотреть отсеянное можно фильтром «🤖 ИИ → 🔴 Явные реплики»</div>
+                </div>
+              </label>
+              <div class="field">
+                <label for="set-ai-strictness">Строгость ИИ (осознанность)</label>
+                <select id="set-ai-strictness">
+                  <option value="max">🧠 Максимальная — хайп-бренд без доказательств оригинала всегда «🟡 Надо проверить» (рекомендуется)</option>
+                  <option value="high">Высокая — меньше 🟡, реплика от 80%</option>
+                  <option value="normal">Обычная — только самые очевидные реплики (от 88%)</option>
+                </select>
+              </div>
 
               <h3 class="section-title">💸 Полная экономика сделки и сезонность (v3.5)</h3>
               <div class="form-grid-2">
