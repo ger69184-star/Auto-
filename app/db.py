@@ -13,6 +13,7 @@ from pathlib import Path
 
 from app.config import ALL_SOURCES, DB_PATH, SOURCES
 from app.matcher import CONDITION_GRADES, assess_condition, detect_nuances, full_assessment
+from app.sizes import normalize_size, size_matches
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -113,6 +114,8 @@ CREATE INDEX IF NOT EXISTS idx_listings_created ON listings(created_at);
 CREATE INDEX IF NOT EXISTS idx_listings_source ON listings(source);
 CREATE INDEX IF NOT EXISTS idx_listings_source_ext ON listings(source, external_id);
 CREATE INDEX IF NOT EXISTS idx_listings_fat ON listings(fat_score);
+CREATE INDEX IF NOT EXISTS idx_listings_fav ON listings(favorite);
+CREATE INDEX IF NOT EXISTS idx_listings_hash ON listings(image_hash);
 """
 
 
@@ -186,6 +189,19 @@ def init_db() -> None:
             ("listings", "seller_since", "TEXT DEFAULT ''"),
             ("listings", "seller_reviews", "INTEGER DEFAULT -1"),
             ("listings", "catalog_photo", "INTEGER DEFAULT -1"),
+            # v4.0: продавец (ступень 2), фото (ступень 3), избранное/корзина, Telegram
+            ("listings", "seller_id", "TEXT DEFAULT ''"),
+            ("listings", "seller_url", "TEXT DEFAULT ''"),
+            ("listings", "seller_active_ads", "INTEGER DEFAULT -1"),
+            ("listings", "seller_new_ads", "INTEGER DEFAULT -1"),
+            ("listings", "seller_household", "INTEGER DEFAULT -1"),
+            ("listings", "image_sig", "TEXT DEFAULT ''"),
+            ("listings", "photo_dupes", "INTEGER DEFAULT 0"),
+            ("listings", "dup_of", "INTEGER"),
+            ("listings", "favorite", "INTEGER DEFAULT 0"),
+            ("listings", "fav_at", "TEXT DEFAULT ''"),
+            ("listings", "notified_at", "TEXT DEFAULT ''"),
+            ("listings", "deep_fetched", "INTEGER DEFAULT 0"),
             ("scan_logs", "fat_count", "INTEGER DEFAULT 0"),
             ("scan_logs", "sources", "TEXT DEFAULT ''"),
         )
@@ -423,7 +439,7 @@ def _find_existing(conn: sqlite3.Connection, source: str, external_id: str, url:
         "id, price, prev_price, target_price, prep_cost, condition_grade, "
         "image_hash, images, description, params, size, brand, seller, seller_rating, has_delivery, "
         "condition_manual, seller_type, seller_since, seller_reviews, catalog_photo, title, location, posted_at, category"
-    )
+    )  # v4-поля добираются отдельно в _apply_v4_fields
     if external_id:
         row = conn.execute(
             f"SELECT {cols} FROM listings WHERE source = ? AND external_id = ? LIMIT 1",
@@ -532,6 +548,19 @@ def _hydrate_listing(row: sqlite3.Row | dict, commission_pct: float = 7.0, cfg: 
     d["ai_verdict"] = ai.get("verdict") or ""
     d["ai_prob"] = ai.get("prob") or 0
     d["ai_tags"] = ai.get("tags") or []
+    # v4.0: ступень 1 конвейера, траст продавца, единая размерная сетка, избранное
+    d["stage1"] = ai.get("stage1") or {"hit": False, "rule": "", "text": ""}
+    trust = ai.get("trust") or {}
+    d["trust"] = trust
+    d["trust_score"] = trust.get("score")
+    d["trust_level"] = trust.get("level") or "unknown"
+    try:
+        d["size_norm"] = normalize_size(d.get("size") or "", d.get("category") or "", d.get("brand") or "", d.get("title") or "")
+    except Exception:  # noqa: BLE001
+        d["size_norm"] = None
+    d["favorite"] = bool(d.get("favorite"))
+    d["photo_dupes"] = int(d.get("photo_dupes") or 0)
+    d.pop("image_sig", None)
     return d
 
 
@@ -656,6 +685,7 @@ def upsert_listing(data: dict) -> tuple[int, bool]:
                     existing["id"],
                 ),
             )
+            _apply_v4_fields(conn, int(existing["id"]), data)
             conn.commit()
             return int(existing["id"]), False
 
@@ -710,10 +740,37 @@ def upsert_listing(data: dict) -> tuple[int, bool]:
                 _now(),
             ),
         )
+        _apply_v4_fields(conn, int(cur.lastrowid), data)
         conn.commit()
         return int(cur.lastrowid), True
     finally:
         conn.close()
+
+
+_V4_INT_FIELDS = ("seller_active_ads", "seller_new_ads", "seller_household")
+_V4_TEXT_FIELDS = ("seller_id", "seller_url", "image_sig")
+
+
+def _apply_v4_fields(conn: sqlite3.Connection, lid: int, data: dict) -> None:
+    """v4.0: дописывает новые поля (продавец, сигнатура фото, дубли) — только если они пришли в data."""
+    sets, vals = [], []
+    for k in _V4_INT_FIELDS:
+        v = _int_or(data.get(k), -1)
+        if v >= 0:
+            sets.append(f"{k}=?")
+            vals.append(v)
+    for k in _V4_TEXT_FIELDS:
+        v = str(data.get(k) or "").strip()
+        if v:
+            sets.append(f"{k}=?")
+            vals.append(v)
+    if _int_or(data.get("photo_dupes"), 0) > 0:
+        sets.append("photo_dupes=MAX(COALESCE(photo_dupes,0), ?)")
+        vals.append(int(data["photo_dupes"]))
+    if data.get("deep_fetched"):
+        sets.append("deep_fetched=1")
+    if sets:
+        conn.execute(f"UPDATE listings SET {', '.join(sets)} WHERE id=?", (*vals, lid))
 
 
 def get_listing(lid: int, commission_pct: float = 7.0) -> dict | None:
@@ -742,11 +799,19 @@ def list_listings(
     deal_type: str | None = None,
     hide_fakes: bool = False,
     ai_verdict: str | None = None,
+    size: str | None = None,
+    favorite: bool = False,
+    trust: str | None = None,
+    include_banned: bool = False,
 ) -> list[dict]:
+    from app import blacklist
+
     conn = _connect()
     try:
         sql = "SELECT * FROM listings WHERE 1=1"
         params: list = []
+        if favorite:
+            sql += " AND COALESCE(favorite, 0) = 1"
         if status:
             sql += " AND status = ?"
             params.append(status)
@@ -787,17 +852,32 @@ def list_listings(
             "price_desc": "CASE WHEN price IS NULL THEN 1 ELSE 0 END, price DESC, id DESC",
             "new": "id DESC",
             "fat": "fat_score DESC, score DESC, id DESC",
+            "fav": "fav_at DESC, id DESC",
         }.get(sort, "score DESC, id DESC")
         sql += f" ORDER BY {order} LIMIT ?"
         # Исправление v3.0: сортировки/фильтры, считаемые в Python, больше не обрезаются на 400 строках
         cfg = _load_cfg()
         # v3.6: при включённом «отсеивать реплики» явные реплики скрыты из ленты (видны только фильтром «🔴 ИИ»)
         auto_hide_replicas = bool(cfg.get("replica_ai_enabled", True)) and bool(cfg.get("replica_ai_drop", True))
-        needs_python = bool(min_condition) or fat_only or hide_fakes or bool(ai_verdict) or auto_hide_replicas or sort in ("profit", "fast_sell", "fat", "roi")
+        size = (size or "").strip()
+        banned_any = bool(blacklist.list_entries()) and not include_banned
+        needs_python = (bool(min_condition) or fat_only or hide_fakes or bool(ai_verdict) or auto_hide_replicas
+                        or bool(size) or bool(trust) or banned_any or sort in ("profit", "fast_sell", "fat", "roi"))
         params.append(max(limit, 2000) if needs_python else limit)
 
         rows = conn.execute(sql, params).fetchall()
+        if banned_any:
+            rows = [r for r in rows if not blacklist.is_blocked(dict(r))]
         out = [_hydrate_listing(r, commission_pct, cfg) for r in rows]
+
+        # v4.0: фильтр «мой размер» в единой сетке (48 = M, Lacoste 4 = M, 24.5 см = EU 39 …).
+        # Лоты без распознанного размера остаются (size_matches → None) — их размер уточняют у продавца.
+        if size:
+            out = [x for x in out if size_matches(size, x.get("size_norm")) is not False]
+        if trust in ("green", "yellow", "red", "unknown"):
+            out = [x for x in out if x.get("trust_level") == trust]
+        elif trust == "not_red":
+            out = [x for x in out if x.get("trust_level") != "red"]
 
         if min_condition == "new_only":
             out = [x for x in out if x.get("condition_grade") in ("new_tag", "like_new")]
@@ -813,8 +893,9 @@ def list_listings(
                    and not (x.get("fake_level") == "high" and not x.get("ai_verdict"))]
         if ai_verdict in ("replica", "check", "original"):
             out = [x for x in out if x.get("ai_verdict") == ai_verdict]
-        elif auto_hide_replicas:
-            out = [x for x in out if x.get("ai_verdict") != "replica"]
+        elif auto_hide_replicas and not favorite:
+            # v4.0: копии одного снимка у других продавцов (dup_of) тоже скрыты — в ленте остаётся самый ранний
+            out = [x for x in out if x.get("ai_verdict") != "replica" and not x.get("dup_of")]
 
         if sort == "profit":
             out.sort(key=lambda x: (x.get("est_profit") is not None, x.get("est_profit") or -999999), reverse=True)
@@ -851,6 +932,114 @@ def recompute_assessments(commission_pct: float | None = None) -> int:
         conn.close()
 
 
+def refresh_photo_dupes(max_distance: int = 4) -> dict:
+    """
+    v4.0 (ступень 3): одно и то же фото у РАЗНЫХ продавцов/объявлений по всей базе.
+    Каждому лоту пишется photo_dupes = число других продавцов с тем же снимком; у копий (не самой ранней)
+    — dup_of = id «оригинала» группы. Копии скрываются из ленты, если включено «отсеивать реплики».
+    """
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            "SELECT id, image_hash, seller, source FROM listings WHERE image_hash <> '' AND image_hash IS NOT NULL ORDER BY id"
+        ).fetchall()
+        items = [(int(r["id"]), int(r["image_hash"], 16) if _is_hex(r["image_hash"]) else None,
+                  ((r["source"] or "") + ":" + (r["seller"] or "").strip().lower())) for r in rows]
+        items = [x for x in items if x[1] is not None]
+        parent = {lid: lid for lid, _, _ in items}
+
+        def find(a: int) -> int:
+            while parent[a] != a:
+                parent[a] = parent[parent[a]]
+                a = parent[a]
+            return a
+
+        # O(n²) по 64-битным хешам — на базах до ~20 тыс. лотов это доли секунды/секунды
+        for i in range(len(items)):
+            ai, ah, _ = items[i]
+            for j in range(i + 1, len(items)):
+                bj, bh, _ = items[j]
+                if (ah ^ bh).bit_count() <= max_distance:
+                    ra, rb = find(ai), find(bj)
+                    if ra != rb:
+                        parent[max(ra, rb)] = min(ra, rb)
+        groups: dict[int, list[tuple[int, str]]] = {}
+        for lid, _, seller in items:
+            groups.setdefault(find(lid), []).append((lid, seller))
+        updates = []
+        hidden = 0
+        for root, members in groups.items():
+            sellers = {s for _, s in members}
+            n_other = len(sellers) - 1
+            if n_other <= 0:
+                updates.extend((0, None, lid) for lid, _ in members)
+                continue
+            for lid, _s in members:
+                is_root = lid == root
+                updates.append((n_other, None if is_root else root, lid))
+                hidden += 0 if is_root else 1
+        conn.execute("UPDATE listings SET photo_dupes = 0, dup_of = NULL WHERE image_hash = '' OR image_hash IS NULL")
+        conn.executemany("UPDATE listings SET photo_dupes = ?, dup_of = ? WHERE id = ?", updates)
+        conn.commit()
+        return {"checked": len(items), "groups": sum(1 for m in groups.values() if len({s for _, s in m}) > 1), "copies": hidden}
+    finally:
+        conn.close()
+
+
+def _is_hex(s: str) -> bool:
+    try:
+        int(s, 16)
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
+def visual_candidates(limit: int = 5000) -> list[dict]:
+    """Лоты с pHash/цветовой сигнатурой — для «Подбора по фото»."""
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            "SELECT * FROM listings WHERE (image_hash <> '' AND image_hash IS NOT NULL) "
+            "OR (image_sig <> '' AND image_sig IS NOT NULL) ORDER BY id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def deep_fetched_keys(items: list[dict]) -> set[tuple[str, str]]:
+    """Какие из лотов уже догружались со страницы (повторно не ходим — экономим запросы и капчи)."""
+    keys = [((it.get("source") or "avito"), str(it.get("external_id") or "")) for it in items if it.get("external_id")]
+    if not keys:
+        return set()
+    conn = _connect()
+    try:
+        out: set[tuple[str, str]] = set()
+        for i in range(0, len(keys), 400):
+            chunk = keys[i:i + 400]
+            ids = [k[1] for k in chunk]
+            rows = conn.execute(
+                f"SELECT source, external_id FROM listings WHERE COALESCE(deep_fetched,0)=1 AND external_id IN ({','.join('?' * len(ids))})",
+                ids,
+            ).fetchall()
+            out.update(((r["source"] or "avito"), r["external_id"]) for r in rows)
+        return out
+    finally:
+        conn.close()
+
+
+def mark_notified(ids: list[int]) -> None:
+    if not ids:
+        return
+    conn = _connect()
+    try:
+        conn.executemany("UPDATE listings SET notified_at = ? WHERE id = ?", [(_now(), i) for i in ids])
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def distinct_feed_brands() -> list[str]:
     conn = _connect()
     try:
@@ -871,6 +1060,9 @@ def update_listing(lid: int, data: dict) -> bool:
             "params", "image_url", "images", "image_hash", "seller", "seller_rating",
             "has_delivery", "nuances", "filter_id", "deal_type", "bids", "location",
             "fake_risk", "fat_score", "seller_type", "seller_since", "seller_reviews", "catalog_photo",
+            # v4.0
+            "seller_id", "seller_url", "seller_active_ads", "seller_new_ads", "seller_household",
+            "image_sig", "photo_dupes", "dup_of", "favorite", "deep_fetched", "notified_at",
         }
         fields = {}
         for k, v in data.items():
@@ -883,6 +1075,9 @@ def update_listing(lid: int, data: dict) -> bool:
                     fields[k] = v
         if not fields:
             return False
+        if "favorite" in fields:
+            fields["favorite"] = 1 if fields["favorite"] else 0
+            fields["fav_at"] = _now() if fields["favorite"] else ""
         if "condition_grade" in data and data.get("condition_grade") is not None:
             # Пользователь сам выставил грейд -> фиксируем как ручной; пустая строка -> снова авто
             fields["condition_manual"] = 1 if (data.get("condition_grade") or "") in CONDITION_GRADES else 0
@@ -906,14 +1101,24 @@ def delete_listing(lid: int) -> bool:
         conn.close()
 
 
-def delete_listings_by_seller(seller: str) -> int:
-    if not seller.strip():
+def delete_listings_by_seller(seller: str, seller_id: str = "") -> int:
+    """Удаляет лоты продавца (кроме ⭐ избранного). Ник сравнивается без учёта регистра, в т.ч. кириллица."""
+    seller = (seller or "").strip()
+    seller_id = (seller_id or "").strip()
+    if not seller and not seller_id:
         return 0
     conn = _connect()
     try:
-        cur = conn.execute("DELETE FROM listings WHERE LOWER(seller) = LOWER(?)", (seller.strip(),))
+        n = 0
+        if seller:
+            n += conn.execute(
+                "DELETE FROM listings WHERE ulower(TRIM(seller)) = ? AND COALESCE(favorite,0)=0",
+                (seller.lower().replace("ё", "е"),),
+            ).rowcount
+        if seller_id:
+            n += conn.execute("DELETE FROM listings WHERE seller_id = ? AND COALESCE(favorite,0)=0", (seller_id,)).rowcount
         conn.commit()
-        return cur.rowcount
+        return n
     finally:
         conn.close()
 
@@ -1053,7 +1258,8 @@ def get_stats(commission_pct: float = 7.0) -> dict:
             "clothing": by_category.get("clothing", 0),
             "footwear": by_category.get("footwear", 0),
             "new_to_review": by_status.get("new", 0),
-            "watch_count": by_status.get("watch", 0),
+            "watch_count": by_status.get("watch", 0) + by_status.get("authentic", 0),
+            "favorite_count": conn.execute("SELECT COUNT(*) AS c FROM listings WHERE COALESCE(favorite,0)=1").fetchone()["c"],
             "price_drops": price_drops,
             "avg_score": round(avg_score, 1),
             "bought_sum": bought_sum,

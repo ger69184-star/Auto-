@@ -37,6 +37,7 @@ from app.config import (
     DEFAULT_CLOTHING_QUERIES,
     DEFAULT_FOOTWEAR_QUERIES,
     USER_AGENT,
+    folk_queries_for,
     normalize_region,
 )
 from app.fetcher import (
@@ -48,6 +49,7 @@ from app.fetcher import (
     reset_http_session,
 )
 from app.common import collapse_clones, enrich_and_filter, enrich_item, parse_seller_meta, price_from_text
+from app.seller_trust import classify_profile_titles, parse_profile_counters
 from app.fetcher import looks_hard_blocked
 from app.matcher import (
     CLOTHING_KEYWORDS,
@@ -399,7 +401,14 @@ def _plan_queries(
     item_type: str,
     include_keywords: str = "",
     expand_cyrillic: bool = False,
+    folk: bool | None = None,
+    max_queries: int = 6,
 ) -> list[str]:
+    if folk is None:
+        try:
+            folk = bool(settings.load_settings().get("folk_queries", True))
+        except Exception:  # noqa: BLE001
+            folk = True
     brands_or_parts = [p.strip() for p in (raw_query or "").split(",") if p.strip()]
     inc_parts = [k.strip() for k in (include_keywords or "").split(",") if k.strip()]
 
@@ -442,7 +451,18 @@ def _plan_queries(
     else:
         queries.extend(inc_parts[:4])
 
-    return queries[:6]
+    # v4.0: «народные» запросы для незнающих продавцов (C.P. Company → «кофта с очками»). Ставим их ПОСЛЕ
+    # основных и не больше 3 — чтобы не раздувать число запросов к площадке.
+    if folk and brands_or_parts and not inc_parts and item_type != "footwear":
+        extra: list[str] = []
+        for b in brands_or_parts[:3]:
+            for fq in folk_queries_for(b):
+                if fq.lower() not in [x.lower() for x in queries + extra]:
+                    extra.append(fq)
+        n_main = min(len(queries), max(1, max_queries - 3))
+        queries = queries[:n_main] + extra[: max_queries - n_main]
+
+    return queries[:max_queries]
 
 
 def _clean_stale_profile_locks() -> None:
@@ -845,6 +865,7 @@ def scan_avito_pipeline(
     only_delivery: bool = False,
     expand_cyrillic: bool | None = None,
     on_progress: Callable[[int, int, str], None] | None = None,
+    folk: bool | None = None,
 ) -> dict:
     cfg = settings.load_settings()
     engine_mode = cfg.get("engine_mode", "auto")
@@ -856,20 +877,22 @@ def scan_avito_pipeline(
     item_type = (item_type or "both").lower()
 
     queries = _plan_queries(
-        query, item_type=item_type, include_keywords=include_keywords, expand_cyrillic=use_cyr
+        query, item_type=item_type, include_keywords=include_keywords, expand_cyrillic=use_cyr, folk=folk
     )
     urls_plan: list[tuple[str, str]] = []
-    for q in queries:
-        per_q_pages = pages if len(queries) == 1 else min(pages, 2)
+    max_urls = 8 if len(queries) > 2 else 6
+    for qi, q in enumerate(queries):
+        # v4.0: основной запрос — глубже, «народные»/дополнительные — по одной странице
+        per_q_pages = pages if len(queries) == 1 else (min(pages, 2) if qi == 0 else 1)
         for pg in range(1, per_q_pages + 1):
             u = _build_avito_search_url(
                 reg, q, sort_avito=sort_avito, page=pg,
                 min_price=min_price, max_price=max_price, only_delivery=only_delivery,
             )
             urls_plan.append((u, f"{q} (стр. {pg})"))
-            if len(urls_plan) >= 6:
+            if len(urls_plan) >= max_urls:
                 break
-        if len(urls_plan) >= 6:
+        if len(urls_plan) >= max_urls:
             break
 
     raw_cards: list[dict] = []
@@ -1119,6 +1142,9 @@ def fetch_avito_item(url: str) -> Optional[dict]:
     meta = parse_seller_meta(seller_box.get_text(" ", strip=True) if seller_box else "")
     if not meta:
         meta = parse_seller_meta(soup.get_text(" ", strip=True)[:20000])
+    # v4.0: ID/ссылка продавца (для «В бан» и траст-скора) + счётчики объявлений из блока продавца
+    seller_url, seller_id = _seller_link(soup)
+    meta.update(parse_profile_counters(seller_box.get_text(" ", strip=True) if seller_box else ""))
 
     item = {
         "source": "avito",
@@ -1136,9 +1162,57 @@ def fetch_avito_item(url: str) -> Optional[dict]:
         "has_delivery": has_delivery,
         "posted_at": "",
         "image_hash": "",
+        "seller_url": seller_url,
+        "seller_id": seller_id,
+        "deep_fetched": 1,
         **meta,
     }
     return enrich_item(item)
+
+
+_SELLER_HREF_RE = re.compile(r"/(?:user|brands)/([A-Za-z0-9_\-]{4,64})(?:/profile)?")
+
+
+def _seller_link(soup) -> tuple[str, str]:
+    for sel in ('a[data-marker="seller-link/link"]', '[data-marker="seller-info/name"] a', 'a[href*="/user/"]', 'a[href*="/brands/"]'):
+        a = soup.select_one(sel)
+        href = (a.get("href") or "") if a else ""
+        m = _SELLER_HREF_RE.search(href)
+        if m:
+            url = href if href.startswith("http") else AVITO_BASE + href.split("?")[0]
+            return url.split("?")[0], m.group(1)
+    return "", ""
+
+
+def fetch_avito_seller_profile(seller_url: str) -> dict:
+    """
+    v4.0 (ступень 2 траст-скора): открывает профиль продавца и считает активные объявления, сколько из них —
+    «новая» одежда/обувь, есть ли бытовые категории (признак живого человека). Пустой dict, если не загрузилось.
+    """
+    if not seller_url:
+        return {}
+    sess = AvitoHttpSession()
+    try:
+        resp = sess.get(seller_url)
+        if resp.status_code != 200:
+            return {}
+        html = resp.text
+    except Exception as e:  # noqa: BLE001
+        log.info("Профиль продавца не загрузился %s: %s", seller_url, e)
+        return {}
+    finally:
+        sess.close()
+    soup = _make_soup(html)
+    titles = [_clean_text(n) for n in soup.select('[data-marker="item-title"], [itemprop="name"], h3')][:120]
+    cls = classify_profile_titles(titles)
+    out = parse_profile_counters(soup.get_text(" ", strip=True)[:30000])
+    meta = parse_seller_meta(soup.get_text(" ", strip=True)[:20000])
+    out.update({k: v for k, v in meta.items() if v not in (None, "", -1)})
+    if cls["profile_ads"]:
+        out.setdefault("seller_active_ads", cls["profile_ads"])
+        out["seller_new_ads"] = cls["apparel_new_ads"]
+        out["seller_household"] = cls["household_ads"]
+    return out
 
 
 def is_avito_url(url: str) -> bool:

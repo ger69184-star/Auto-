@@ -42,7 +42,7 @@ from app.matcher import (
     strip_boilerplate,
 )
 
-AI_VERSION = "3.6"
+AI_VERSION = "4.0"
 
 STRICTNESS_LEVELS = {
     # порог «🔴 явная реплика», порог «🟡 надо проверить» (вероятность реплики)
@@ -93,6 +93,15 @@ TAGS = {
     "fair_price": ("💰", "Рыночная цена"),
     "low_data": ("🔍", "Мало данных — догрузи"),
     "hype": ("🔥", "Часто подделывают"),
+    # v4.0: антифейк-конвейер
+    "bait": ("🪤", "Цена-приманка"),
+    "stuffing": ("🧲", "Спам брендами"),
+    "new_cheap": ("🏷️", "«Новое» за копейки"),
+    "photo_dup": ("🧬", "Фото в других объявлениях"),
+    "nick": ("🏪", "Ник байера"),
+    "new_ads": ("📦", "Магазин «новых» вещей"),
+    "household": ("🛋️", "Обычный человек (бытовые лоты)"),
+    "low_trust": ("⛔", "Низкое доверие к продавцу"),
 }
 _TAG_TONE = {
     "catalog": "red", "cheap": "red", "new_acc": "yellow", "size_run": "red", "colors": "red", "ask_tag": "info",
@@ -100,7 +109,119 @@ _TAG_TONE = {
     "many_lots": "yellow", "shouting": "yellow", "low_rating": "yellow", "proof": "green", "store": "green",
     "legit_check": "green", "article": "green", "wardrobe": "green", "home_photo": "green", "trusted": "green",
     "worn": "green", "unknowing": "green", "fair_price": "green", "low_data": "info", "hype": "info",
+    "bait": "red", "stuffing": "red", "new_cheap": "red", "photo_dup": "red", "nick": "red", "new_ads": "red",
+    "household": "green", "low_trust": "red",
 }
+
+# ---------------------------------------------------------------------------
+# v4.0 · Ступень 1: жёсткий текстовый и паттерн-фильтр (≈0.001 с на лот, до глубокого добора и записи в базу)
+# ---------------------------------------------------------------------------
+STAGE1_LUX_BRANDS = {
+    "Stone Island", "BAPE", "Rick Owens", "Rick Owens DRKSHDW", "Raf Simons", "CP Company", "Arc'teryx", "Miu Miu",
+}
+NEW_CHEAP_RATIO = 0.25  # «Новое» люкса/хайпа дешевле 25% медианы — оригинал с бирками так не сливают
+_NEG = r"(?<!не\s)(?<!нет\s)(?<!без\s)"
+_STAGE1_SIZE_RES = (
+    (re.compile(r"(?<![\d.,])(3[5-9])\s*[-–]\s*(4[0-5])(?![\d.,])(?!\s*(?:см|cm|кг|лет|год|мм|%|₽|р\b|руб))"), "ряд размеров обуви"),
+    (re.compile(r"размер\w*[^\d\n]{0,14}(?<![\d.,])(4[2-9]|5\d|6[0-4])\s*[-–]\s*(4[4-9]|5\d|6[0-8])(?![\d.,])"), "ряд размеров одежды"),
+    (re.compile(r"(?<![a-z0-9])(?:xs|s)\s*[,/]\s*m\s*[,/]\s*l(?![a-z0-9])"), "буквенный ряд размеров"),
+    (re.compile(_B + r"все\s+размеры(?!\s+(?:указан\w*|на\s+фото|в\s+описани\w*|смотрите|см\b|замер\w*|по\s+бирке|вещи))" + _E), "«все размеры»"),
+    (re.compile(_B + r"любой\s+размер" + _E), "«любой размер»"),
+    (re.compile(_B + _NEG + r"под\s+заказ" + _E), "«под заказ»"),
+    (re.compile(_B + _NEG + r"из\s+китая" + _E), "«из Китая»"),
+    (re.compile(_B + _NEG + r"с\s+фабрики" + _E), "«с фабрики»"),
+)
+_BAIT_RE = re.compile(
+    _B + r"(?:цен\w*\s+для\s+привлечени\w*|настоящ\w*\s+цен\w*|реальн\w*\s+цен\w*|"
+    r"услови\w*\s+и\s+стоимост\w*\s+уточн\w*|стоимост\w*\s+уточня\w*\s+в\s+(?:лс|личк\w*|сообщени\w*)|москва\s+охват|"
+    r"цена\s+(?:указана\s+)?(?:не\s+)?(?:за\s+(?:предоплату|бронь)|условн\w*|символическ\w*))" + _E
+)
+_COLLAB_RE = re.compile(r"(?:\sx\s|\s×\s|\s\*\s|collab|коллаб\w*|совместн\w*|feat\.?|при\s+участии)", re.IGNORECASE)
+_BUNDLE_RE = re.compile(_B + r"(?:лот(?:ом)?|пакет\w*|набор\w*|комплект\w*|вещи|вещей)" + _E)
+_BRAND_FAMILY = {
+    "jordan": "nike", "nike acg": "nike", "yeezy": "adidas", "y-3": "yohji", "yohji yamamoto": "yohji",
+    "rick owens drkshdw": "rick owens", "mm6 maison margiela": "maison margiela", "carhartt wip": "carhartt",
+    "fear of god essentials": "fear of god", "homme plisse issey miyake": "issey miyake", "rrl": "ralph lauren",
+    "polo ralph lauren": "ralph lauren", "junya watanabe": "comme des garcons", "comme des garcons homme": "comme des garcons",
+    "comme des garcons play": "comme des garcons", "stone island shadow project": "stone island",
+}
+
+
+# Бренды-«платформы» коллабораций: пара с ними без «x» — почти всегда коллаб (Converse CDG Play, Nike Sacai)
+COLLAB_PLATFORMS = {
+    "nike", "adidas", "converse", "new balance", "salomon", "asics", "vans", "puma", "reebok", "the north face",
+    "supreme", "stussy", "moncler", "clarks", "dr. martens", "birkenstock", "crocs", "ugg", "timberland", "levi's",
+    "uniqlo", "h&m", "palace", "kith", "fila", "oakley", "arc'teryx", "carhartt", "dickies", "champion", "fragment",
+    "porter", "rimowa", "eastpak", "jordan", "air jordan", "undercover", "sacai", "hoka", "on", "mizuno", "saucony",
+}
+
+
+def title_brands(title: str) -> list[str]:
+    """Все разные бренды в заголовке (без пересечений: длинный алиас важнее короткого), по семействам."""
+    from app.matcher import _PRIORITY_BRAND_RULES, _SORTED_BRAND_PATTERNS
+
+    t = " " + _norm(title) + " "
+    taken: list[tuple[int, int]] = []
+    fams: list[str] = []
+    for pat, canonical in list(_PRIORITY_BRAND_RULES) + list(_SORTED_BRAND_PATTERNS):
+        for m in pat.finditer(t):
+            a, b = m.span()
+            if any(not (b <= x or a >= y) for x, y in taken):
+                continue
+            taken.append((a, b))
+            fam = _BRAND_FAMILY.get(canonical.lower(), canonical.lower())
+            if fam not in fams:
+                fams.append(fam)
+    return fams
+
+
+def _new_claim(text: str, cond: dict | None) -> bool:
+    if (cond or {}).get("grade") in ("new_tag", "like_new") or (cond or {}).get("downgraded"):
+        return True
+    return bool(re.search(_B + r"(?<!не\s)(?:нов(?:ое|ый|ая|ые)|с\s+бирк\w*|nwt|bnwt|deadstock)" + _E, text))
+
+
+def stage1_check(listing: dict, market: int | None = None, cond: dict | None = None) -> dict:
+    """
+    Ступень 1 конвейера. Возвращает {"hit": bool, "rule": id, "text": объяснение}.
+    Срабатывает только на однозначные паттерны перекупов реплик — без цены рынка работают все правила,
+    кроме «Новое за копейки» (его добавляет analyze(), где цена рынка уже посчитана).
+    """
+    title = listing.get("title") or ""
+    desc = strip_boilerplate(listing.get("description") or "")
+    params = listing.get("params") or ""
+    text = _norm(f"{title} {desc} {params}")
+    for rx, label in _STAGE1_SIZE_RES:
+        m = rx.search(text)
+        if not m:
+            continue
+        if label == "ряд размеров обуви" and int(m.group(2)) - int(m.group(1)) < 3:
+            continue  # «39-40» / «40-41» — один размер «между», а не ряд
+        if label == "ряд размеров одежды" and int(m.group(2)) - int(m.group(1)) < 4:
+            continue  # «размер 48-50» — вещь «на 48-50», а не ряд 46–52
+        if label in ("«под заказ»", "«из Китая»", "«с фабрики»"):
+            return {"hit": True, "rule": "china", "text": f"поставка партией: {label}"}
+        return {"hit": True, "rule": "size_run", "text": f"размерный ряд: {label}"}
+    m = _BAIT_RE.search(text)
+    if m:
+        return {"hit": True, "rule": "bait", "text": f"цена-приманка: «{m.group(0).strip()}»"}
+    brands = title_brands(title)
+    tnorm = " " + _norm(title) + " "
+    collab = bool(_COLLAB_RE.search(tnorm)) or "/" in title
+    platform = [b for b in brands if b in COLLAB_PLATFORMS]
+    stuffing = False
+    if len(brands) >= 4 or (len(brands) == 3 and not (collab and platform)):
+        stuffing = True
+    elif len(brands) == 2 and not collab and not platform and not _BUNDLE_RE.search(tnorm):
+        stuffing = True  # два «несвязанных» дизайнерских бренда без коллаб-маркера (Rick Owens Margiela…)
+    if stuffing:
+        return {"hit": True, "rule": "stuffing", "text": f"спам брендами в заголовке: {', '.join(b.title() for b in brands[:4])}"}
+    brand = listing.get("brand") or ""
+    price = listing.get("price") or 0
+    if market and price and brand in STAGE1_LUX_BRANDS and price < market * NEW_CHEAP_RATIO and _new_claim(text, cond):
+        return {"hit": True, "rule": "new_cheap",
+                "text": f"«Новое» {brand} за {int(price / market * 100)}% медианы — оригинал с бирками так не сливают"}
+    return {"hit": False, "rule": "", "text": ""}
 
 _OBFUSCATION_PHRASES_RE = re.compile(
     _B + r"(?:бренд|фирм\w*|марк\w*|лого\w*|назван\w*(?:\s+бренда)?)\s+(?:на|в|по)\s+фото|"
@@ -217,6 +338,11 @@ def analyze(
             add(4.5, "stop", f"стоп-фраза «{stop}» — продавец сам признаёт копию")
         else:
             add(2.4, "stop", f"стоп-фраза перекупа: {stop}")
+    s1 = stage1_check(listing, market=econ.get("market_est"), cond=cond)
+    if s1["hit"]:
+        hard = True
+        add(4.0, {"size_run": "size_run", "china": "china", "bait": "bait", "stuffing": "stuffing", "new_cheap": "new_cheap"}[s1["rule"]],
+            s1["text"] + " (ступень 1 конвейера)")
     if _OBFUSCATION_PHRASES_RE.search(text):
         add(2.6 if hype or not brand else 1.8, "obfuscated", "прячет бренд от модерации («бренд на фото / не указываю»)")
     mixed = _mixed_script_tokens(raw_text)
@@ -227,7 +353,7 @@ def analyze(
         add(2.0, "obfuscated", f"бренд написан с подменой символов («{leet.group(0)}»)")
     elif _SPACED_WORD_RE.search(_norm(title)):
         add(1.2, "obfuscated", "бренд разбит пробелами/точками («S t o n e»)")
-    if is_size_run(raw_text):
+    if is_size_run(raw_text) and not (s1["hit"] and s1["rule"] == "size_run"):
         add(2.3, "size_run", "в наличии сразу несколько размеров — так торгуют партией")
     if _COLORS_RE.search(text):
         add(1.5, "colors", "предлагает другие цвета — ассортимент магазина")
@@ -296,6 +422,26 @@ def analyze(
         elif rating >= 4.8 and (reviews is None or reviews >= 5):
             add(-0.3, "trusted", f"рейтинг {rating}")
 
+    # ---------------- v4.0: Seller Trust Score (ступень 2) ----------------
+    from app.seller_trust import compute_trust
+
+    trust = compute_trust(listing, is_new_item=_new_claim(text, cond), branded=bool(brand))
+    for fl in trust["flags"]:
+        pts, why = fl["points"], fl["text"]
+        if pts <= -50:
+            tid = "nick" if "нике" in why else ("new_ads" if "«Новое»" in why else "new_acc")
+            if tid == "new_acc" and months is not None and months < 2:
+                add(0.8, "low_trust", why)  # возраст уже учтён выше — добавляем только связку «новый + новая вещь»
+            else:
+                add(1.6 if tid == "nick" else 1.8, tid, why)
+        elif pts >= 40 and "бытов" in why:
+            add(-1.5, "household", why)
+    photo_dups = int(listing.get("photo_dupes") or 0)
+    if photo_dups >= 2:
+        add(min(2.2, 0.8 + 0.35 * photo_dups), "photo_dup", f"это же фото в {photo_dups + 1} объявлениях (дубли по pHash)")
+    elif photo_dups == 1:
+        add(0.7, "photo_dup", "это же фото найдено в другом объявлении")
+
     # ---------------- фото ----------------
     catalog = _to_int_or_none(listing.get("catalog_photo"))
     if catalog == 1:
@@ -360,7 +506,7 @@ def analyze(
     # Осознанность: «явная реплика» без стоп-фразы — только когда сходятся минимум 2 независимых группы улик
     red_groups = {tid for w, tid, _ in contrib if w >= 0.8}
     # (поведенческие улики продавца — шифрование бренда, размерный/цветовой ряд, Китай — достаточно и одной при p ≥ 90%)
-    behavioral = red_groups & {"obfuscated", "size_run", "stop", "colors", "china"}
+    behavioral = red_groups & {"obfuscated", "size_run", "stop", "colors", "china", "nick", "new_ads", "photo_dup"}
     if hard or (prob >= t_rep and (len(red_groups) >= 2 or (behavioral and prob >= 0.9))):
         verdict = "replica"
     elif prob >= t_chk:
@@ -445,4 +591,6 @@ def analyze(
         "checklist": checklist[:5],
         "summary": summary,
         "tag_hint": hint,
+        "stage1": s1,
+        "trust": trust,
     }

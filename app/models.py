@@ -48,6 +48,7 @@ class ListingUpdate(BaseModel):
     condition_grade: Optional[str] = None  # new_tag | like_new | excellent | good | fair | ""
     title: Optional[str] = None
     filter_id: Optional[int] = None
+    favorite: Optional[bool] = None  # v4.0: «⭐ Избранное / На выкуп»
 
 
 class ImportRequest(BaseModel):
@@ -73,7 +74,12 @@ class ScanManual(BaseModel):
 
 
 class BlacklistSellerRequest(BaseModel):
-    seller: str
+    seller: str = ""
+    seller_id: str = ""
+    source: str = ""
+    listing_id: Optional[int] = None  # v4.0: банить продавца конкретного лота (берём его ник/ID/площадку)
+    reason: str = ""
+    delete_listings: bool = True
 
 
 class SessionResetRequest(BaseModel):

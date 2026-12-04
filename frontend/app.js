@@ -58,6 +58,9 @@ let activeDealStatus = "watch";
 let inspectState = { id: null, imgIdx: 0, images: [] };
 let commissionPct = 7.0;
 let progressTimer = null;
+// v4.0
+let appSettings = {};
+let sizeOptions = { clothing: ["XS", "S", "M", "L", "XL", "XXL", "3XL"], footwear: ["38", "39", "40", "41", "42", "42.5", "43", "44", "45", "46"] };
 
 // ---------- Тема оформления ----------
 (function initTheme() {
@@ -167,6 +170,8 @@ function switchTab(tab) {
     loadReview();
   } else if (tab === "deals") {
     loadDeals();
+  } else if (tab === "cart") {
+    loadCart();
   } else if (tab === "filters") {
     loadFilters();
   } else if (tab === "photo") {
@@ -208,16 +213,22 @@ async function refreshCounters() {
     ]);
     document.getElementById("badge-total").textContent = st.total ?? 0;
     document.getElementById("badge-review").textContent = st.new_to_review ?? 0;
+    // v4.0: бейдж совпадает с вкладками раздела (⭐ контроль + ✓ подлинные + 🛒 куплено + 💰 продано)
     const dealsCount =
       (st.by_status?.watch || 0) +
+      (st.by_status?.authentic || 0) +
       (st.by_status?.bought || 0) +
       (st.by_status?.sold || 0);
     document.getElementById("badge-watch").textContent = dealsCount;
     document.getElementById("badge-fat").textContent = st.fat_count ?? 0;
+    const cartBadge = document.getElementById("badge-cart");
+    if (cartBadge) cartBadge.textContent = st.favorite_count ?? 0;
 
     const side = document.getElementById("side-status");
     if (sc.running) {
       side.textContent = `⏳ ${sc.progress_label || "Сканирование…"}`;
+    } else if (appSettings.sniper_enabled && sc.sniper_last_at) {
+      side.textContent = `🎯 Снайпер: ${sc.sniper_last_at.slice(11, 19)} · новых +${sc.sniper_last_new || 0}${sc.sniper_last_error ? " · ⚠️ " + sc.sniper_last_error : ""}`;
     } else if (sc.last_scan_at) {
       const eng = sc.last_engine && sc.last_engine.includes("browser") ? "Браузер" : "Chrome TLS";
       const fatTxt = sc.last_fat ? ` · 🔥 ${sc.last_fat}` : "";
@@ -326,7 +337,7 @@ function lensLinks(imgUrl) {
   };
 }
 
-function lensMenuHtml(imgUrl) {
+function lensMenuHtml(imgUrl, lid) {
   const links = lensLinks(imgUrl);
   if (!links) return "";
   return `<details class="lens-menu">
@@ -334,8 +345,65 @@ function lensMenuHtml(imgUrl) {
     <div class="lens-pop">
       <a href="${esc(links.google)}" target="_blank" rel="noopener">Google Lens ↗</a>
       <a href="${esc(links.yandex)}" target="_blank" rel="noopener">Яндекс Картинки ↗</a>
+      ${lid != null ? `<a href="#" data-similar="${lid}">📷 Похожие и тот же снимок в базе</a>` : ""}
     </div>
   </details>`;
+}
+
+// ---------------------------------------------------------------------------
+// v4.0: траст продавца, единая размерная сетка, дубли фото, ступень 1
+// ---------------------------------------------------------------------------
+const TRUST_META = {
+  red: { icon: "🔴", cls: "trust-red" },
+  yellow: { icon: "🟡", cls: "trust-yellow" },
+  green: { icon: "🟢", cls: "trust-green" },
+};
+
+function trustBadgeHtml(l) {
+  const t = l.trust || {};
+  const m = TRUST_META[t.level];
+  if (!m || !t.known) return "";
+  const tip = [t.label, ...(t.flags || []).map((f) => `${f.points > 0 ? "+" : ""}${f.points} ${f.text}`)].join(" · ");
+  return `<span class="trust-badge ${m.cls}" title="${esc(tip)}">👤 ${m.icon} ${t.score}</span>`;
+}
+
+function trustBoxHtml(l) {
+  const t = l.trust || {};
+  if (!t.level || t.level === "unknown") {
+    return `<div class="trust-box trust-unknown"><b>👤 Траст продавца: нет данных</b><br><span class="muted">Нажмите «🔎 Догрузить…» — подтянем возраст аккаунта, отзывы и профиль продавца.</span></div>`;
+  }
+  const flags = (t.flags || []).map((f) => `<li class="${f.points < 0 ? "neg" : "pos"}"><span class="w">${f.points > 0 ? "+" : ""}${f.points}</span> ${esc(f.text)}</li>`).join("");
+  return `<div class="trust-box ${(TRUST_META[t.level] || {}).cls || ""}">
+    <div class="ai-head"><b>👤 Траст продавца: ${t.score}/100</b><span class="muted">${esc(t.label || "")}</span></div>
+    <div class="ai-meter trust-meter"><div class="ai-meter-fill" style="width:${Math.max(2, Math.min(100, t.score || 0))}%"></div></div>
+    ${flags ? `<ul class="ai-reasons">${flags}</ul>` : `<div class="muted">Особых признаков нет (база 50).</div>`}
+  </div>`;
+}
+
+function sizeBadgeHtml(l, long) {
+  const n = l.size_norm || {};
+  if (!l.size && !n.label) return "";
+  const raw = l.size ? String(l.size) : "";
+  const label = n.label || raw;
+  const tip = n.label ? `Размер в объявлении: ${raw || "—"} → единая сетка: ${n.label}` : `Размер: ${raw}`;
+  const mine = sizeIsMine(l);
+  return `<span class="size-badge ${mine ? "size-mine" : ""}" title="${esc(tip)}">${mine ? "✅ " : ""}${long ? "Размер: " : ""}${esc(label)}${n.label && raw && n.label !== raw && long ? ` <span class="muted">(${esc(raw)})</span>` : ""}</span>`;
+}
+
+function sizeIsMine(l) {
+  const n = l.size_norm || {};
+  const mySize = appSettings.my_size || "";
+  const myShoe = appSettings.my_shoe_size || "";
+  if (n.kind === "shoe" && myShoe && n.eu_num) return Math.abs(Number(n.eu_num) - Number(myShoe)) <= 0.5;
+  if (n.kind === "clothing" && mySize && (n.letters || []).length) return n.letters.includes(mySize);
+  return false;
+}
+
+function stageBadgesHtml(l) {
+  const out = [];
+  if (l.stage1 && l.stage1.hit) out.push(`<span class="nuance-badge stage1" title="Ступень 1 антифейка (текст): ${esc(l.stage1.text)}">⛔ ${esc(l.stage1.text)}</span>`);
+  if (l.photo_dupes > 0) out.push(`<span class="nuance-badge dup" title="Этот же снимок найден у других продавцов (pHash) — фото украдено или партия реплик">🪞 Фото у ${l.photo_dupes} др. продавц.</span>`);
+  return out.join("");
 }
 
 function cardHtml(l) {
@@ -360,7 +428,7 @@ function cardHtml(l) {
   const photoCnt = imgs.length > 1 ? `<span class="photo-count-pill">📷 ${imgs.length}</span>` : "";
   const deliv = l.has_delivery ? `<span class="deliv-pill">📦 Доставка</span>` : "";
   const brand = l.brand ? `<span class="brand-badge">${esc(l.brand)}</span>` : "";
-  const size = l.size ? `<span class="size-badge">${esc(l.size)}</span>` : "";
+  const size = sizeBadgeHtml(l, false);
 
   const condGrade = l.condition_grade || "good";
   const condShort = l.condition_short || "🟡 Хор.";
@@ -404,7 +472,7 @@ function cardHtml(l) {
   const aiTags = aiTagsHtml(l, 4);
   const seasonBadge = seasonBadgeHtml(l);
   const verdictBlock = verdictHtml(l.verdict, 3);
-  const lensMenu = lensMenuHtml(imgs[0] || "");
+  const lensMenu = lensMenuHtml(imgs[0] || "", l.id);
   const valueTags = (l.value_tags || []).slice(0, 1)
     .map((t) => `<span class="value-badge" title="Поправка цены за линейку / материал (×${l.value_mult || 1})">💎 ${esc(t)}</span>`).join("");
   const fatRibbon = l.is_fat ? `<span class="fat-ribbon" title="${esc((l.fat_reasons || []).join(" · "))}">🔥 ЖИР ${l.fat_score}</span>` : "";
@@ -419,7 +487,7 @@ function cardHtml(l) {
     : `<div class="title-link">${esc(l.title || "(без названия)")}</div>`;
 
   return `
-  <article class="card ${l.is_fat ? "is-fat" : ""}" data-id="${l.id}">
+  <article class="card ${l.is_fat ? "is-fat" : ""} ${l.favorite ? "is-fav" : ""}" data-id="${l.id}">
     <div class="thumb" data-inspect="${l.id}" title="Наведите для листания фото · Кликните для осмотра и расчёта маржи">
       ${img}
       ${catBadge}
@@ -435,6 +503,7 @@ function cardHtml(l) {
         ${auctionBadge}
         ${legitBadge}
         ${hasAi ? "" : fakeBadge}
+        ${trustBadgeHtml(l)}
       </div>
       ${aiTags}
       ${titleEl}
@@ -453,6 +522,7 @@ function cardHtml(l) {
         ${size}
         ${valueTags}
         ${nuances}
+        ${stageBadgesHtml(l)}
       </div>
       <div class="meta-row">
         <span class="status-pill status-${status}">${STATUS_LABEL[status] || status}</span>
@@ -467,7 +537,9 @@ function cardHtml(l) {
         <button type="button" class="btn sm amber ${status === "watch" ? "is-active" : ""}" data-act="watch">⭐ Торг</button>
         <button type="button" class="btn sm purple ${status === "bought" ? "is-active" : ""}" data-act="bought" title="Отметить как выкупленное">🛒 Закуп</button>
         <button type="button" class="btn sm red ${status === "fake" ? "is-active" : ""}" data-act="fake">✕ Паль</button>
+        <button type="button" class="btn sm fav-btn ${l.favorite ? "is-active" : ""}" data-fav="${l.id}" title="${l.favorite ? "Убрать из «На выкуп»" : "В избранное / на выкуп (калькулятор бюджета)"}">${l.favorite ? "★" : "☆"} Выкуп</button>
         ${lensMenu}
+        <button type="button" class="btn sm danger-outline" data-ban="${l.id}" title="Забанить продавца${l.seller ? ` «${esc(l.seller)}»` : ""}: его лоты больше не появятся">🚫 В бан</button>
       </div>
     </div>
   </article>`;
@@ -509,6 +581,18 @@ function bindCardActions(root) {
         await changeListingStatus(id, btn.dataset.act);
       });
     });
+    card.querySelectorAll("[data-fav]").forEach((btn) => {
+      btn.addEventListener("click", () => toggleFavorite(id));
+    });
+    card.querySelectorAll("[data-ban]").forEach((btn) => {
+      btn.addEventListener("click", () => banSellerOfListing(id));
+    });
+    card.querySelectorAll("[data-similar]").forEach((a) => {
+      a.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        findSimilarForListing(id);
+      });
+    });
 
     const note = card.querySelector("[data-note]");
     if (note) {
@@ -525,17 +609,66 @@ function bindCardActions(root) {
   });
 }
 
+function activeTabName() {
+  const sec = document.querySelector(".tab.active");
+  return sec ? sec.id.replace(/^tab-/, "") : "feed";
+}
+
+// v4.0: после любого действия с лотом перерисовываем ТЕКУЩУЮ вкладку (раньше «🔥 Весь жир», «⭐ На выкуп»
+// и «Подбор по фото» не обновлялись — казалось, что кнопка «✕ Паль» не работает)
+function reloadActiveTab() {
+  const tab = activeTabName();
+  if (tab === "review") loadReview();
+  else if (tab === "deals") loadDeals();
+  else if (tab === "feed") loadFeed();
+  else if (tab === "fat") loadFat();
+  else if (tab === "cart") loadCart();
+  else if (tab === "stats") loadStats();
+  else if (tab === "photo") refreshPhotoCards();
+}
+
 async function changeListingStatus(id, newStatus) {
   try {
     const updated = await api("PATCH", `/api/listings/${id}`, { status: newStatus });
+    if (!updated || updated.status !== newStatus) throw new Error("Сервер не сохранил статус — обновите страницу");
     listingsById.set(String(id), updated);
-    toast(`Статус: ${STATUS_LABEL[newStatus] || newStatus}`);
+    const hint = newStatus === "fake" && activeTabName() === "fat" ? " — убран из «Весь жир»" : "";
+    toast(`Статус: ${STATUS_LABEL[newStatus] || newStatus}${hint}`);
     refreshCounters();
-    if (document.getElementById("tab-review").classList.contains("active")) loadReview();
-    else if (document.getElementById("tab-deals").classList.contains("active")) loadDeals();
-    else if (document.getElementById("tab-feed").classList.contains("active")) loadFeed();
+    reloadActiveTab();
   } catch (e) {
     toast(e.message, true);
+  }
+}
+
+async function toggleFavorite(id) {
+  try {
+    const updated = await api("POST", `/api/listings/${id}/favorite`);
+    listingsById.set(String(id), updated);
+    toast(updated.favorite ? "⭐ Добавлено на выкуп" : "Убрано из «На выкуп»");
+    refreshCounters();
+    reloadActiveTab();
+    return updated;
+  } catch (e) {
+    toast(e.message, true);
+    return null;
+  }
+}
+
+async function banSellerOfListing(id) {
+  const l = listingsById.get(String(id)) || {};
+  const who = l.seller ? `«${l.seller}»` : "этого лота";
+  if (!confirm(`🚫 Забанить продавца ${who}? Его лоты удалятся из базы (кроме ⭐ избранного) и больше не появятся в скане.`)) return false;
+  try {
+    const res = await api("POST", "/api/blacklist-seller", { listing_id: Number(id), reason: "кнопка «В бан»" });
+    toast(`🚫 Продавец ${res.seller || res.seller_id} в бане · удалено лотов: ${res.removed_listings}`);
+    document.getElementById("inspect-modal").classList.add("hidden");
+    refreshCounters();
+    reloadActiveTab();
+    return true;
+  } catch (e) {
+    toast(e.message, true);
+    return false;
   }
 }
 
@@ -633,7 +766,9 @@ function renderInspectModal(l) {
       ${thumbsHtml}
       <div class="header-actions" style="margin-top:12px">
         <button type="button" class="btn sm primary" id="ins-enrich-btn">🔎 Догрузить все фото и описание с ${esc(l.source_label || "площадки")}</button>
-        <button type="button" class="btn sm" id="ins-find-dups">📷 Искать дубли по этому фото</button>
+        <button type="button" class="btn sm ${l.favorite ? "primary" : ""}" id="ins-fav">${l.favorite ? "★ На выкупе" : "☆ На выкуп"}</button>
+        <button type="button" class="btn sm" id="ins-find-dups">📷 Похожие и тот же снимок в базе</button>
+        ${appSettings.tg_enabled ? `<button type="button" class="btn sm" id="ins-tg">📲 В Telegram</button>` : ""}
         <button type="button" class="btn sm" id="ins-photo-check" title="Белый студийный фон по краям = фото из каталога Poizon/1688/Weidian">🧪 Каталожное фото?</button>
         ${lensLinks(curImg) ? `<a class="btn sm" href="${esc(lensLinks(curImg).google)}" target="_blank" rel="noopener">🔍 Пробить: Google Lens ↗</a>
         <a class="btn sm" href="${esc(lensLinks(curImg).yandex)}" target="_blank" rel="noopener">🔍 Пробить: Яндекс ↗</a>` : ""}
@@ -646,8 +781,9 @@ function renderInspectModal(l) {
         <span class="price" style="font-size:22px">${fmtPrice(l.price)}</span>
         ${l.price_drop > 0 ? `<span class="drop-badge">📉 Скидка −${l.price_drop_pct}% (было ${fmtPrice(l.prev_price)})</span>` : ""}
         ${l.brand ? `<span class="brand-badge">${esc(l.brand)}</span>` : ""}
-        ${l.size ? `<span class="size-badge">Размер: ${esc(l.size)}</span>` : ""}
+        ${sizeBadgeHtml(l, true)}
         ${l.has_delivery ? `<span class="tag">📦 Доставка</span>` : ""}
+        ${l.favorite ? `<span class="tag fav-tag">⭐ На выкуп</span>` : ""}
       </div>
 
       <div class="meta-row">
@@ -661,6 +797,8 @@ function renderInspectModal(l) {
       ${l.auction_note ? `<div class="muted">🔨 ${esc(l.auction_note)}</div>` : ""}
       ${l.is_fat ? `<div class="fat-reasons"><b>🔥 Весь жир · ${l.fat_score}/100</b><br>${(l.fat_reasons || []).map(esc).join(" · ")}</div>` : ""}
       ${aiBoxHtml(l)}
+      ${trustBoxHtml(l)}
+      ${stageBadgesHtml(l) ? `<div class="meta-row">${stageBadgesHtml(l)}</div>` : ""}
       ${!aiEnabled(l) && ["high", "medium"].includes(l.fake_level) ? `<div class="fat-reasons" style="border-color:rgba(239,68,68,.4);background:rgba(239,68,68,.06)"><b>${l.fake_level === "high" ? "🚩" : "⚠️"} Риск подделки ${l.fake_risk}%</b><br>${(l.fake_flags || []).map(esc).join(" · ") || "Проверьте бирки, швы и фото"}</div>` : ""}
       ${l.legit ? `<div class="legit-box ${(LEGIT_META[l.legit] || {}).cls || ""}"><b>${esc(l.legit_label || "")}</b>${(l.legit_reasons || []).length ? `<br>${l.legit_reasons.map(esc).join(" · ")}` : ""}${l.tag_hint ? `<br>🏷️ Запроси у продавца: <b>${esc(l.tag_hint)}</b>` : ""}${l.catalog_photo === 1 ? "<br>🧪 Главное фото — каталожное (белый студийный фон)" : l.catalog_photo === 0 ? "<br>🏠 Главное фото — домашнее" : ""}${l.account_months != null ? `<br>👤 Аккаунту: ${l.account_months < 12 ? `${l.account_months} мес.` : `${Math.floor(l.account_months / 12)} г.`}${l.seller_reviews >= 0 ? ` · отзывов: ${l.seller_reviews}` : ""}` : ""}</div>` : ""}
       ${l.condition_downgraded ? `<div class="muted">🔁 ${esc(l.condition_downgraded)}</div>` : ""}
@@ -668,11 +806,10 @@ function renderInspectModal(l) {
 
       ${l.location ? `<div class="muted">📍 ${esc(l.location)} ${l.posted_at ? "· " + esc(l.posted_at) : ""}</div>` : ""}
 
-      ${sellerLine ? `
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
-          <span class="muted">👤 Продавец: <b>${esc(sellerLine)}</b></span>
-          ${l.seller ? `<button type="button" class="btn sm danger-outline" id="ins-block-seller">🚫 В ЧС продавца</button>` : ""}
-        </div>` : ""}
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+        <span class="muted">👤 Продавец: <b>${esc(sellerLine || "не указан — нажмите «Догрузить»")}</b>${l.seller_url ? ` · <a href="${esc(l.seller_url)}" target="_blank" rel="noopener">профиль ↗</a>` : ""}</span>
+        ${l.seller || l.seller_id ? `<button type="button" class="btn sm danger-outline" id="ins-block-seller">🚫 В бан</button>` : ""}
+      </div>
 
       ${(l.nuances || []).length ? `<div class="meta-row">${l.nuances.map((n) => `<span class="nuance-badge">⚠️ Нюанс в тексте: ${esc(n)}</span>`).join("")}</div>` : ""}
 
@@ -850,33 +987,30 @@ function renderInspectModal(l) {
     }
   });
 
-  document.getElementById("ins-find-dups").addEventListener("click", async () => {
+  document.getElementById("ins-find-dups").addEventListener("click", () => {
     document.getElementById("inspect-modal").classList.add("hidden");
-    switchTab("photo");
-    document.getElementById("photo-result").innerHTML = `<span class="muted">Ищем дубли объявления #${l.id}…</span>`;
-    try {
-      const data = await api("POST", `/api/listings/${l.id}/similar-photos`);
-      renderPhotoMatches(data);
-    } catch (err) {
-      toast(err.message, true);
-    }
+    findSimilarForListing(l.id);
   });
 
-  const blockBtn = document.getElementById("ins-block-seller");
-  if (blockBtn && l.seller) {
-    blockBtn.addEventListener("click", async () => {
-      if (!confirm(`Добавить продавца «${l.seller}» в ЧС и удалить все его объявления?`)) return;
+  document.getElementById("ins-fav").addEventListener("click", async () => {
+    const upd = await toggleFavorite(l.id);
+    if (upd) renderInspectModal(upd);
+  });
+
+  const tgBtn = document.getElementById("ins-tg");
+  if (tgBtn) {
+    tgBtn.addEventListener("click", async () => {
       try {
-        const res = await api("POST", "/api/blacklist-seller", { seller: l.seller });
-        toast(`Продавец скрыт, удалено лотов: ${res.removed_listings}`);
-        document.getElementById("inspect-modal").classList.add("hidden");
-        loadFeed();
-        refreshCounters();
+        await api("POST", `/api/telegram/send/${l.id}`);
+        toast("📲 Отправлено в Telegram");
       } catch (err) {
         toast(err.message, true);
       }
     });
   }
+
+  const blockBtn = document.getElementById("ins-block-seller");
+  if (blockBtn) blockBtn.addEventListener("click", () => banSellerOfListing(l.id));
 }
 
 function updateCalcPreview(l, sellPrice, prepCost) {
@@ -1003,6 +1137,23 @@ function engineLabel(engRaw) {
   return e.includes("browser") ? `Браузер (${e.replace("chrome_tls+", "").replace("browser:", "")})` : "Chrome TLS";
 }
 
+// v4.0: отчёт антифейк-конвейера (3 ступени + двухступенчатый парсинг)
+const STAGE1_RULE_LABEL = { size_run: "размерные ряды", china: "«под заказ / из Китая»", bait: "цены-приманки", stuffing: "спам брендами", new_cheap: "«новое» за копейки", replica_words: "слова «реплика/копия/люкс»" };
+
+function pipelineHtml(p, replicas) {
+  if (!p) return "";
+  const rules = Object.entries(p.stage1_rules || {}).map(([k, v]) => `${STAGE1_RULE_LABEL[k] || k}: ${v}`).join(", ");
+  const ex = (p.stage1_examples || []).slice(0, 4).map((x) => `<li>${esc(x)}</li>`).join("");
+  return `<div class="pipeline-row">
+    <span class="metric-pill pipe-1" title="${esc(rules || "Текстовые паттерны: размерные ряды, «цена для привлечения», спам брендами, «новое» люкс за <25% рынка")}">⛔ Ступень 1 (текст): <b>${p.stage1 || 0}</b></span>
+    <span class="metric-pill pipe-2" title="ИИ-антиреплика с учётом траста продавца">🤖 Ступень 2 (ИИ + продавец): <b>${replicas || p.stage2_ai || 0}</b></span>
+    <span class="metric-pill pipe-3" title="Одинаковые снимки у разных объявлений — оставлен самый дешёвый">🪞 Ступень 3 (дубли фото): <b>${p.stage3_photo_dupes || 0}</b></span>
+    ${p.deep_fetched ? `<span class="metric-pill" title="Страницы открыты только у кандидатов (из ${p.candidates})">🔎 Догружено: <b>${p.deep_fetched}</b> из ${p.candidates}</span>` : ""}
+    ${p.banned ? `<span class="metric-pill">🚫 Забаненные продавцы: <b>${p.banned}</b></span>` : ""}
+    ${p.notified ? `<span class="metric-pill">📲 В Telegram: <b>${p.notified}</b></span>` : ""}
+  </div>${ex ? `<details class="pipe-ex"><summary class="muted">Что отсеяла ступень 1</summary><ul>${ex}</ul></details>` : ""}`;
+}
+
 function renderScanReport(r) {
   const box = document.getElementById("scan-report");
   box.classList.remove("hidden", "blocked");
@@ -1062,7 +1213,7 @@ function renderScanReport(r) {
     `;
   }
 
-  box.innerHTML = metrics + breakdown + topFat + warnHtml;
+  box.innerHTML = metrics + pipelineHtml(r.pipeline, r.replicas_filtered) + breakdown + topFat + warnHtml;
   const unlockBtn = document.getElementById("report-unlock-btn");
   if (unlockBtn) unlockBtn.addEventListener("click", triggerBrowserUnlock);
   box.querySelectorAll("[data-open-id]").forEach((el) => el.addEventListener("click", () => openInspectModal(el.dataset.openId)));
@@ -1367,6 +1518,10 @@ async function loadFeed() {
   const aiVal = aiSel ? aiSel.value : "";
   if (hideFakesFeed && aiVal !== "replica") params.set("hide_fakes", "true");
   if (aiVal) params.set("ai", aiVal);
+  const sizeVal = resolveSizeFilter(document.getElementById("filter-size").value);
+  if (sizeVal) params.set("size", sizeVal);
+  const trustVal = document.getElementById("filter-trust").value;
+  if (trustVal) params.set("trust", trustVal);
 
   const feed = document.getElementById("feed");
   try {
@@ -1393,7 +1548,46 @@ document.getElementById("filter-brand").addEventListener("change", loadFeed);
 document.getElementById("filter-condition").addEventListener("change", loadFeed);
 document.getElementById("filter-ai").addEventListener("change", loadFeed);
 document.getElementById("filter-status").addEventListener("change", loadFeed);
+document.getElementById("filter-size").addEventListener("change", loadFeed);
+document.getElementById("filter-trust").addEventListener("change", loadFeed);
 document.getElementById("sort").addEventListener("change", loadFeed);
+
+// v4.0: «мой размер» — берём из Настроек (одежда или обувь — по выбранной категории ленты)
+function resolveSizeFilter(v) {
+  if (v !== "__mine__") return v;
+  if (activeCategory === "footwear") return appSettings.my_shoe_size || "";
+  if (activeCategory === "clothing") return appSettings.my_size || "";
+  return appSettings.my_size || appSettings.my_shoe_size || "";
+}
+
+function fillSizeSelects() {
+  const sel = document.getElementById("filter-size");
+  const cur = sel.value;
+  const mine = [appSettings.my_size, appSettings.my_shoe_size].filter(Boolean).join(" / ");
+  sel.innerHTML = `<option value="">📏 Любой размер</option>` +
+    (mine ? `<option value="__mine__">✅ Мой размер (${esc(mine)})</option>` : "") +
+    `<optgroup label="👕 Одежда">${(sizeOptions.clothing || []).map((x) => `<option value="${esc(x)}">${esc(x)}</option>`).join("")}</optgroup>` +
+    `<optgroup label="👟 Обувь, EU">${(sizeOptions.footwear || []).map((x) => `<option value="${esc(x)}">EU ${esc(x)}</option>`).join("")}</optgroup>`;
+  if ([...sel.options].some((o) => o.value === cur)) sel.value = cur;
+  const my = document.getElementById("set-my-size");
+  const myShoe = document.getElementById("set-my-shoe");
+  if (my) {
+    my.innerHTML = `<option value="">—</option>` + (sizeOptions.clothing || []).map((x) => `<option value="${esc(x)}">${esc(x)}</option>`).join("");
+    my.value = appSettings.my_size || "";
+  }
+  if (myShoe) {
+    myShoe.innerHTML = `<option value="">—</option>` + (sizeOptions.footwear || []).map((x) => `<option value="${esc(x)}">EU ${esc(x)}</option>`).join("");
+    myShoe.value = appSettings.my_shoe_size || "";
+  }
+}
+
+async function loadSizeOptions() {
+  try {
+    const r = await api("GET", "/api/sizes");
+    sizeOptions = { clothing: r.clothing || sizeOptions.clothing, footwear: r.footwear || sizeOptions.footwear };
+  } catch (_) {}
+  fillSizeSelects();
+}
 
 document.getElementById("export-csv").addEventListener("click", () => {
   window.location.href = "/api/export/listings.csv";
@@ -1654,15 +1848,11 @@ document.getElementById("filter-form").addEventListener("submit", async (e) => {
   }
 });
 
-// ---------- Поиск по фото (Drag&Drop + Ctrl+V) ----------
+// ---------- 🔍 Подбор по фото (Drag&Drop + Ctrl+V) ----------
+let lastPhotoData = null;
+
 async function loadPhotoTab() {
-  const sel = document.getElementById("photo-filter");
-  try {
-    const fs = await api("GET", "/api/filters");
-    sel.innerHTML =
-      '<option value="">Все собранные лоты</option>' +
-      fs.map((f) => `<option value="${f.id}">${esc(f.name)}</option>`).join("");
-  } catch (_) {}
+  // v4.0: фильтр базы больше не нужен — сравниваем со всеми лотами, у которых есть отпечаток фото
 }
 
 document.getElementById("photo-threshold").addEventListener("input", (e) => {
@@ -1676,6 +1866,7 @@ function showPhotoPreviewFile(file) {
   const prev = document.getElementById("photo-preview");
   if (!file) {
     prev.classList.add("hidden");
+    prev.removeAttribute("src");
     return;
   }
   const reader = new FileReader();
@@ -1702,6 +1893,7 @@ dropZone.addEventListener("drop", (e) => {
   if (e.dataTransfer?.files?.length) {
     photoFileInput.files = e.dataTransfer.files;
     showPhotoPreviewFile(e.dataTransfer.files[0]);
+    runPhotoSearch();
   }
 });
 
@@ -1712,11 +1904,15 @@ document.addEventListener("paste", (e) => {
     if (item.type.startsWith("image/")) {
       const file = item.getAsFile();
       if (file) {
-        const dt = new DataTransfer();
-        dt.items.add(file);
-        photoFileInput.files = dt.files;
+        try {
+          const dt = new DataTransfer();
+          dt.items.add(file);
+          photoFileInput.files = dt.files;
+        } catch (_) {
+          photoFileInput._pasted = file;
+        }
         showPhotoPreviewFile(file);
-        toast("Скриншот вставлен из буфера обмена — запускаем поиск!");
+        toast("Скриншот вставлен из буфера обмена — подбираем!");
         runPhotoSearch();
       }
       break;
@@ -1724,71 +1920,239 @@ document.addEventListener("paste", (e) => {
   }
 });
 
+function lensButtonsHtml(lens) {
+  if (!lens) return "";
+  const note = lens.by_url ? "" : `<div class="muted">Фото загружено файлом — в открывшемся Google Lens / Яндексе перетащите его в окно поиска.</div>`;
+  return `<div class="header-actions">
+      <a class="btn sm" href="${esc(lens.google_lens)}" target="_blank" rel="noopener">🔍 Google Lens ↗</a>
+      <a class="btn sm" href="${esc(lens.yandex)}" target="_blank" rel="noopener">🔍 Яндекс Картинки ↗</a>
+    </div>${note}`;
+}
+
+function renderPhotoAnalysis(data) {
+  const box = document.getElementById("photo-analysis");
+  const ref = data.ref || {};
+  const g = data.guess || {};
+  const colors = (ref.colors || []).map((c) => `<span class="color-chip">${esc(c.name)} ${c.pct}%</span>`).join("");
+  const catalog = ref.catalog_photo === 1
+    ? `<div class="legit-box legit-red">🧪 <b>Студийный фон</b> (рамка ${Math.round((ref.white_border || 0) * 100)}% белого/серого) — похоже на каталожное фото Poizon/1688/Weidian</div>`
+    : ref.catalog_photo === 0 ? `<div class="legit-box legit-green">🏠 Живое фото (не каталожный фон)</div>` : "";
+  const warns = (data.warnings || []).map((w) => `<div class="warn">⚠️ ${esc(w)}</div>`).join("");
+  const guessParts = [
+    g.brand ? `<b>${esc(g.brand)}</b>${g.brand_confidence ? ` <span class="muted">(${g.brand_confidence}%)</span>` : ""}` : "",
+    g.kind ? esc(g.kind) : "",
+    g.color ? esc(g.color) : "",
+  ].filter(Boolean).join(" · ");
+  const queries = (data.queries || []).map((q) =>
+    `<button type="button" class="chip" data-photo-q="${esc(q)}" title="Открыть «Скан» с этим запросом и запустить">🔎 ${esc(q)}</button>`).join("");
+  box.classList.remove("hidden");
+  box.innerHTML = `
+    <h3 class="section-title">🧠 Что на фото</h3>
+    ${catalog}
+    ${colors ? `<div class="meta-row">🎨 ${colors}</div>` : ""}
+    <div>${guessParts ? `Похоже на: ${guessParts}` : `<span class="muted">Бренд по базе не угадан — добавьте подсказку или пробейте фото через Lens/Яндекс.</span>`}</div>
+    ${g.price_median ? `<div class="muted">Похожие лоты в базе стоят около <b>${fmtPrice(g.price_median)}</b></div>` : ""}
+    ${(g.alt_brands || []).length ? `<div class="muted">Ещё варианты: ${g.alt_brands.map(esc).join(", ")}</div>` : ""}
+    ${warns}
+    ${queries ? `<div class="field"><label>Найти на площадках (Avito · Юла · Мешок):</label><div class="preset-bar">${queries}</div></div>` : ""}
+    <div class="field"><label>Пробить по всему интернету:</label>${lensButtonsHtml(data.lens)}</div>`;
+  box.querySelectorAll("[data-photo-q]").forEach((b) => b.addEventListener("click", () => scanFromPhotoQuery(b.dataset.photoQ, g)));
+}
+
+function scanFromPhotoQuery(q, g) {
+  switchTab("feed");
+  document.getElementById("m-query").value = q;
+  if (g && g.category && ["clothing", "footwear"].includes(g.category)) document.getElementById("m-type").value = g.category;
+  toast(`Сканируем площадки: «${q}»`);
+  runScan("normal");
+}
+
+function photoMatchCardsHtml(matches) {
+  return matches.map((m) => {
+    const label = m.same_shot
+      ? `<span class="status-pill status-fake" title="Тот же снимок (pHash dist ${m.distance}) — фото повторяется у разных объявлений">🪞 Тот же снимок</span>`
+      : `<span class="status-pill status-authentic" title="Форма/композиция + цвет${m.distance != null ? ` · pHash dist ${m.distance}` : ""}">Сходство ${m.score ?? m.similarity}%</span>`;
+    const color = m.color_match != null ? `<span class="muted">🎨 цвет ${m.color_match}%</span>` : "";
+    const badge = `<div class="meta-row">${label}${color}</div>`;
+    return cardHtml(m.listing).replace('<div class="body">', `<div class="body">${badge}`);
+  }).join("");
+}
+
 function renderPhotoMatches(data) {
+  lastPhotoData = data;
+  const same = data.same_shot || 0;
   document.getElementById("photo-result").innerHTML =
-    `<span class="ok">Проверено объявлений с фото: ${data.scanned} · Найдено совпадений: ${data.count}</span>`;
+    `<span class="ok">Сравнено с лотами базы: ${data.scanned} · Похожих: ${data.count}${same ? ` · 🪞 тот же снимок: ${same}` : ""}</span>`;
+  renderPhotoAnalysis(data);
   const box = document.getElementById("photo-cards");
   if (!data.matches || !data.matches.length) {
-    box.innerHTML = `<div class="empty">Похожих вещей среди собранных лотов не найдено. Увеличьте порог или просканируйте больше страниц.</div>`;
+    box.innerHTML = `<div class="empty">Похожих вещей среди собранных лотов нет${data.scanned ? "" : " (в базе ещё нет отпечатков фото — нажмите «🔄 Досчитать фото в базе» или запустите скан)"}.
+      Попробуйте запросы справа — они ищут такую вещь прямо на площадках — или пробейте фото через Google Lens / Яндекс.</div>`;
     return;
   }
   rememberListings(data.matches.map((m) => m.listing));
-  box.innerHTML = data.matches.map((m) => {
-    const badge = `<div class="meta-row"><span class="status-pill status-authentic">Сходство ${m.similarity}% · dist ${m.distance}</span></div>`;
-    return cardHtml(m.listing).replace('<div class="body">', `<div class="body">${badge}`);
-  }).join("");
+  box.innerHTML = photoMatchCardsHtml(data.matches);
+  bindCardActions(box);
+}
+
+function renderPhotoError(msg, imageUrl) {
+  // v4.0: ошибки больше не «молчат» — показываем причину и запасной путь через Google Lens / Яндекс
+  const lens = lensLinks(imageUrl || "");
+  document.getElementById("photo-result").innerHTML = `
+    <div class="warn">⚠️ ${esc(msg)}</div>
+    ${lensButtonsHtml(lens ? { google_lens: lens.google, yandex: lens.yandex, by_url: true } : { google_lens: "https://lens.google.com/", yandex: "https://yandex.ru/images/", by_url: false })}`;
+}
+
+function refreshPhotoCards() {
+  if (!lastPhotoData || !lastPhotoData.matches) return;
+  lastPhotoData.matches = lastPhotoData.matches.map((m) => ({ ...m, listing: listingsById.get(String(m.listing.id)) || m.listing }));
+  const box = document.getElementById("photo-cards");
+  box.innerHTML = photoMatchCardsHtml(lastPhotoData.matches);
   bindCardActions(box);
 }
 
 async function runPhotoSearch() {
   const btn = document.getElementById("photo-search-btn");
   const url = document.getElementById("photo-url").value.trim();
-  const threshold = document.getElementById("photo-threshold").value;
-  const fid = document.getElementById("photo-filter").value;
+  const file = photoFileInput.files.length ? photoFileInput.files[0] : photoFileInput._pasted;
 
-  if (!photoFileInput.files.length && !url) {
-    toast("Выберите файл, вставьте скриншот (Ctrl+V) или укажите ссылку", true);
+  if (!file && !url) {
+    renderPhotoError("Выберите файл, вставьте скриншот (Ctrl+V) или укажите ссылку на картинку");
+    toast("Нет фото для подбора", true);
     return;
   }
 
   const fd = new FormData();
-  if (photoFileInput.files.length) fd.append("file", photoFileInput.files[0]);
+  if (file) fd.append("file", file);
   if (url) fd.append("image_url", url);
-  fd.append("threshold", threshold);
-  if (fid) fd.append("filter_id", fid);
+  fd.append("min_score", document.getElementById("photo-threshold").value);
+  fd.append("hint", document.getElementById("photo-hint").value.trim());
 
   btn.disabled = true;
-  btn.textContent = "⏳ Сравниваем фото…";
-  document.getElementById("photo-result").innerHTML = `<span class="muted">Параллельно сверяем фотографии объявлений…</span>`;
+  btn.textContent = "⏳ Анализируем фото…";
+  document.getElementById("photo-result").innerHTML = `<span class="muted">Отпечаток формы и цвета, проверка фона, сравнение с базой…</span>`;
 
   try {
     const res = await fetch("/api/photo-search", { method: "POST", body: fd });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || "Ошибка поиска по фото");
+    let data = null;
+    try {
+      data = await res.json();
+    } catch (_) {
+      data = null;
+    }
+    if (!res.ok) throw new Error((data && data.detail) || `Ошибка подбора по фото (HTTP ${res.status})`);
     renderPhotoMatches(data);
   } catch (e) {
     toast(e.message, true);
-    document.getElementById("photo-result").innerHTML = "";
+    renderPhotoError(e.message, url);
+    document.getElementById("photo-analysis").classList.add("hidden");
   } finally {
     btn.disabled = false;
-    btn.textContent = "🔍 Найти похожие объявления";
+    btn.textContent = "🔍 Подобрать по фото";
+  }
+}
+
+async function findSimilarForListing(id) {
+  switchTab("photo");
+  const l = listingsById.get(String(id)) || {};
+  const prev = document.getElementById("photo-preview");
+  if (l.image_url) {
+    prev.src = l.image_url;
+    prev.classList.remove("hidden");
+  }
+  document.getElementById("photo-url").value = l.image_url || "";
+  document.getElementById("photo-result").innerHTML = `<span class="muted">Ищем похожие и тот же снимок для лота #${id}…</span>`;
+  try {
+    const data = await api("POST", `/api/listings/${id}/similar-photos?min_score=${document.getElementById("photo-threshold").value}`);
+    renderPhotoMatches(data);
+  } catch (err) {
+    toast(err.message, true);
+    renderPhotoError(err.message, l.image_url);
   }
 }
 
 document.getElementById("photo-search-btn").addEventListener("click", runPhotoSearch);
 
+document.getElementById("photo-clear-btn").addEventListener("click", () => {
+  photoFileInput.value = "";
+  photoFileInput._pasted = null;
+  document.getElementById("photo-url").value = "";
+  document.getElementById("photo-hint").value = "";
+  showPhotoPreviewFile(null);
+  document.getElementById("photo-result").innerHTML = "";
+  document.getElementById("photo-analysis").classList.add("hidden");
+  document.getElementById("photo-cards").innerHTML = "";
+  lastPhotoData = null;
+});
+
 document.getElementById("recompute-btn").addEventListener("click", async () => {
   const btn = document.getElementById("recompute-btn");
   btn.disabled = true;
-  btn.textContent = "⏳ Считаем хеши…";
+  btn.textContent = "⏳ Анализируем фото…";
   try {
     const r = await api("POST", "/api/recompute-hashes");
-    toast(`Хешей рассчитано: ${r.done}, осталось без хеша: ${r.remaining}`);
+    const d = r.dupes || {};
+    toast(`Фото проанализировано: ${r.done}, без отпечатка: ${r.remaining}${d.copies ? ` · 🪞 копий чужих снимков: ${d.copies}` : ""}`);
   } catch (e) {
     toast(e.message, true);
   } finally {
     btn.disabled = false;
-    btn.textContent = "🔄 Досчитать хеши фото в базе";
+    btn.textContent = "🔄 Досчитать фото в базе";
+  }
+});
+
+// ---------- ⭐ Избранное / На выкуп ----------
+async function loadCart() {
+  const grid = document.getElementById("cart-grid");
+  const sumBox = document.getElementById("cart-summary");
+  const budgetInput = document.getElementById("cart-budget");
+  const params = new URLSearchParams();
+  if (budgetInput.value.trim() !== "") params.set("budget", budgetInput.value.trim());
+  try {
+    const r = await api("GET", `/api/cart?${params.toString()}`);
+    const s = r.summary;
+    if (budgetInput.value.trim() === "") budgetInput.value = s.budget;
+    rememberListings(r.items);
+    if (!r.items.length) {
+      sumBox.innerHTML = "";
+      grid.innerHTML = `<div class="empty">Пока пусто. Нажмите «☆ Выкуп» на карточке в ленте, «🔥 Весь жир» или «Проверке» — лот появится здесь, а калькулятор посчитает бюджет.</div>`;
+      return;
+    }
+    const pct = s.budget > 0 ? Math.min(100, Math.round((s.total / s.budget) * 100)) : 100;
+    const over = s.over > 0;
+    sumBox.innerHTML = `
+      <div class="cart-calc ${over ? "over" : ""}">
+        <div class="cart-row"><span>Вещей: <b>${s.count}</b></span><span>Цены: <b>${fmtPrice(s.items_sum)}</b></span>
+          <span>🚚 Доставка до ПВЗ: <b>${fmtPrice(s.delivery_sum)}</b> <span class="muted">(${fmtPrice(s.pvz_cost)} × ${s.count})</span></span>
+          <span>📦 Упаковка: <b>${fmtPrice(s.packaging_sum)}</b></span></div>
+        <div class="cart-total">Итого к выкупу: <b>${fmtPrice(s.total)}</b> из бюджета ${fmtPrice(s.budget)}
+          ${over ? `<span class="neg"> · не хватает ${fmtPrice(s.over)}</span>` : `<span class="pos"> · остаётся ${fmtPrice(s.left)}</span>`}</div>
+        <div class="progress-track"><div class="progress-fill ${over ? "over" : ""}" style="width:${pct}%"></div></div>
+        <div class="cart-row"><span>📈 Ожидаемая прибыль после перепродажи: <b class="pos">+${fmtPrice(s.expected_profit)}</b></span>
+          <span>💰 Вернётся с продаж: <b>${fmtPrice(s.expected_revenue)}</b></span></div>
+        ${over && s.fit_ids.length ? `<div class="muted">💡 В бюджет влезает ${s.fit_ids.length} из ${s.count} (самая выгодная прибыль на рубль): ${fmtPrice(s.fit_total)}, прибыль +${fmtPrice(s.fit_profit)}. Такие лоты подсвечены.</div>` : ""}
+      </div>`;
+    grid.innerHTML = r.items.map((it) => {
+      const fit = over && s.fit_ids.includes(it.id);
+      const row = (s.rows || []).find((x) => x.id === it.id) || {};
+      const badge = `<div class="meta-row"><span class="status-pill ${fit ? "status-authentic" : ""}">${fit ? "✅ Влезает в бюджет · " : ""}к выкупу ${fmtPrice(row.cost)}</span></div>`;
+      return cardHtml(it).replace('<div class="body">', `<div class="body">${badge}`);
+    }).join("");
+    bindCardActions(grid);
+  } catch (e) {
+    grid.innerHTML = `<div class="empty">${esc(e.message)}</div>`;
+  }
+}
+
+document.getElementById("cart-budget").addEventListener("change", loadCart);
+document.getElementById("cart-save-budget").addEventListener("click", async () => {
+  const v = Number(document.getElementById("cart-budget").value) || 0;
+  try {
+    appSettings = await api("POST", "/api/settings", { buy_budget: v });
+    toast(`Бюджет сохранён: ${fmtPrice(v)}`);
+    loadCart();
+  } catch (e) {
+    toast(e.message, true);
   }
 });
 
@@ -1860,6 +2224,7 @@ document.getElementById("refresh-logs-btn").addEventListener("click", loadScanLo
 async function loadSettings() {
   try {
     const s = await api("GET", "/api/settings");
+    appSettings = s;
     commissionPct = Number(s.commission_pct ?? 7.0);
     document.getElementById("set-region").value = s.region || "all";
     document.getElementById("set-pages").value = s.max_pages ?? 2;
@@ -1876,7 +2241,23 @@ async function loadSettings() {
     }
     document.getElementById("set-autoscan").checked = !!s.auto_scan;
     document.getElementById("set-proxies").value = (s.proxies || []).join("\n");
-    document.getElementById("set-blocked-sellers").value = (s.blocked_sellers || []).join("\n");
+    // v4.0
+    document.getElementById("set-folk").checked = s.folk_queries !== false;
+    document.getElementById("set-deep").checked = s.deep_fetch !== false;
+    document.getElementById("set-deep-limit").value = s.deep_fetch_limit ?? 8;
+    document.getElementById("set-sniper").checked = !!s.sniper_enabled;
+    document.getElementById("set-sniper-interval").value = s.sniper_interval_sec ?? 45;
+    document.getElementById("set-sniper-max").value = s.sniper_max_price ?? 1500;
+    document.getElementById("set-sniper-queries").value = s.sniper_queries || "";
+    document.getElementById("set-sniper-delivery").checked = s.sniper_only_delivery !== false;
+    document.getElementById("set-tg").checked = !!s.tg_enabled;
+    document.getElementById("set-tg-token").value = s.tg_token || "";
+    document.getElementById("set-tg-chat").value = s.tg_chat_id || "";
+    document.getElementById("set-tg-profit").value = s.tg_min_profit ?? 2000;
+    document.getElementById("set-tg-green").checked = s.tg_only_green !== false;
+    document.getElementById("set-budget").value = s.buy_budget ?? 5000;
+    fillSizeSelects();
+    loadBanList();
     const enabled = s.sources_enabled || ALL_SOURCES;
     ALL_SOURCES.forEach((k) => {
       document.getElementById(`set-src-${k}`).checked = enabled.includes(k);
@@ -1935,7 +2316,23 @@ document.getElementById("save-settings").addEventListener("click", async () => {
     expand_cyrillic_brands: document.getElementById("set-cyrillic").checked,
     auto_scan: document.getElementById("set-autoscan").checked,
     proxies: document.getElementById("set-proxies").value.split("\n").map((x) => x.trim()).filter(Boolean),
-    blocked_sellers: document.getElementById("set-blocked-sellers").value.split("\n").map((x) => x.trim()).filter(Boolean),
+    // v4.0
+    folk_queries: document.getElementById("set-folk").checked,
+    deep_fetch: document.getElementById("set-deep").checked,
+    deep_fetch_limit: numOr(document.getElementById("set-deep-limit").value, 8),
+    sniper_enabled: document.getElementById("set-sniper").checked,
+    sniper_interval_sec: numOr(document.getElementById("set-sniper-interval").value, 45),
+    sniper_max_price: numOr(document.getElementById("set-sniper-max").value, 1500),
+    sniper_queries: document.getElementById("set-sniper-queries").value.trim(),
+    sniper_only_delivery: document.getElementById("set-sniper-delivery").checked,
+    tg_enabled: document.getElementById("set-tg").checked,
+    tg_token: document.getElementById("set-tg-token").value.trim(),
+    tg_chat_id: document.getElementById("set-tg-chat").value.trim(),
+    tg_min_profit: numOr(document.getElementById("set-tg-profit").value, 2000),
+    tg_only_green: document.getElementById("set-tg-green").checked,
+    my_size: document.getElementById("set-my-size").value,
+    my_shoe_size: document.getElementById("set-my-shoe").value,
+    buy_budget: numOr(document.getElementById("set-budget").value, 5000),
     sources_enabled: ALL_SOURCES.filter((k) => document.getElementById(`set-src-${k}`).checked),
     ship_cost_avito: numOr(document.getElementById("set-ship-avito").value, 0),
     ship_cost_youla: numOr(document.getElementById("set-ship-youla").value, 0),
@@ -1965,6 +2362,85 @@ document.getElementById("save-settings").addEventListener("click", async () => {
     refreshCounters();
   } catch (e) {
     toast(e.message, true);
+  }
+});
+
+// ---------- v4.0: бан-лист, Telegram, снайпер ----------
+async function loadBanList() {
+  const box = document.getElementById("ban-list");
+  if (!box) return;
+  try {
+    const r = await api("GET", "/api/blacklist");
+    const list = r.sellers || [];
+    if (!list.length) {
+      box.innerHTML = `<div class="muted">Список пуст.</div>`;
+      return;
+    }
+    box.innerHTML = list.map((e) => `
+      <div class="ban-row">
+        <span><b>${esc(e.seller || e.seller_id)}</b>${e.source ? ` <span class="src-badge src-${esc(e.source)}">${esc((SOURCE_META[e.source] || {}).label || e.source)}</span>` : ""}
+          <span class="muted">${esc(e.added_at || "")}${e.reason ? " · " + esc(e.reason) : ""}</span></span>
+        <button type="button" class="btn sm" data-unban="${esc(e.key)}">Разбанить</button>
+      </div>`).join("");
+    box.querySelectorAll("[data-unban]").forEach((b) => b.addEventListener("click", async () => {
+      try {
+        await api("DELETE", `/api/blacklist?key=${encodeURIComponent(b.dataset.unban)}`);
+        toast("Продавец разбанен (его новые лоты снова появятся при скане)");
+        loadBanList();
+      } catch (e) {
+        toast(e.message, true);
+      }
+    }));
+  } catch (e) {
+    box.innerHTML = `<div class="warn">${esc(e.message)}</div>`;
+  }
+}
+
+document.getElementById("ban-add-btn").addEventListener("click", async () => {
+  const name = document.getElementById("ban-name").value.trim();
+  if (!name) {
+    toast("Введите ник продавца", true);
+    return;
+  }
+  try {
+    const r = await api("POST", "/api/blacklist-seller", { seller: name, reason: "добавлен вручную" });
+    document.getElementById("ban-name").value = "";
+    toast(`🚫 «${name}» в бане · удалено лотов: ${r.removed_listings}`);
+    loadBanList();
+    refreshCounters();
+  } catch (e) {
+    toast(e.message, true);
+  }
+});
+
+document.getElementById("tg-test-btn").addEventListener("click", async () => {
+  try {
+    await api("POST", "/api/telegram/test", {
+      tg_token: document.getElementById("set-tg-token").value.trim(),
+      tg_chat_id: document.getElementById("set-tg-chat").value.trim(),
+      tg_min_profit: numOr(document.getElementById("set-tg-profit").value, 2000),
+    });
+    toast("📨 Тестовое сообщение отправлено — проверьте Telegram");
+  } catch (e) {
+    toast(e.message, true);
+  }
+});
+
+document.getElementById("sniper-run-btn").addEventListener("click", async (ev) => {
+  const btn = ev.currentTarget;
+  const st = document.getElementById("sniper-status");
+  btn.disabled = true;
+  st.textContent = "🎯 Стреляем…";
+  try {
+    const r = await api("POST", "/api/sniper/run");
+    if (r.skipped) st.textContent = r.message || "Идёт другой скан";
+    else if (r.error) st.textContent = `⚠️ ${r.error}`;
+    else st.textContent = `Запросы: ${(r.queries || []).join(", ")} · найдено ${r.raw_found} · новых +${r.newly_added}${(r.warnings || []).length ? " · ⚠️ " + r.warnings.join(" ") : ""}`;
+    refreshCounters();
+  } catch (e) {
+    st.textContent = `⚠️ ${e.message}`;
+  } finally {
+    btn.disabled = false;
   }
 });
 
@@ -2011,6 +2487,7 @@ async function loadStats() {
       <div class="stat-card"><div class="num" style="color:var(--teal)">👟 ${s.footwear ?? 0}</div><div class="lbl">Обувь</div></div>
       <div class="stat-card"><div class="num" style="color:var(--fat)">🔥 ${s.fat_count ?? 0}</div><div class="lbl">Жирных сделок (≈ +${fmtPrice(s.fat_profit_sum ?? 0)})</div></div>
       <div class="stat-card"><div class="num">${s.price_drops ?? 0}</div><div class="lbl">Лотов со скидкой 📉</div></div>
+      <div class="stat-card"><div class="num" style="color:var(--yellow)">⭐ ${s.favorite_count ?? 0}</div><div class="lbl">На выкуп (избранное)</div></div>
       <div class="stat-card"><div class="num">${fmtPrice(s.bought_sum)}</div><div class="lbl">Вложено в закуп</div></div>
       <div class="stat-card"><div class="num" style="color:${potColor}">${fmtPrice(s.potential_bought_profit ?? 0)}</div><div class="lbl">Ожид. прибыль со склада («Куплено»)</div></div>
       <div class="stat-card"><div class="num" style="color:${profitColor}">${fmtPrice(s.realized_profit)}</div><div class="lbl">Чистая прибыль («Продано»)</div></div>
@@ -2048,6 +2525,7 @@ async function loadStats() {
   ensureSourcesSelected();
 })();
 initBrandsAutocomplete();
+loadSizeOptions();
 loadSettings();
 loadFeed();
 loadFeedBrands();

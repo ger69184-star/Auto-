@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Auto-Avito 3.6 AI Guard — Avito · Юла · Мешок · комбайн ресейлера</title>
+  <title>Auto-Avito 4.0 Core — Avito · Юла · Мешок · комбайн ресейлера</title>
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
@@ -14,7 +14,7 @@
         <div class="brand-left">
           <div class="logo-mark">A</div>
           <div class="logo-texts">
-            <div class="logo-title">Auto-Avito <span class="ver-tag">3.6</span></div>
+            <div class="logo-title">Auto-Avito <span class="ver-tag">4.0</span></div>
             <div class="logo-sub">Avito · Юла · Мешок</div>
           </div>
         </div>
@@ -38,11 +38,15 @@
           <span>💼 Закуп и контроль</span>
           <span id="badge-watch" class="nav-badge">0</span>
         </button>
+        <button class="nav-btn" data-tab="cart">
+          <span>⭐ На выкуп</span>
+          <span id="badge-cart" class="nav-badge">0</span>
+        </button>
         <button class="nav-btn" data-tab="filters">
           <span>⚙️ Фильтры</span>
         </button>
         <button class="nav-btn" data-tab="photo">
-          <span>📷 Поиск по фото</span>
+          <span>🔍 Подбор по фото</span>
         </button>
         <button class="nav-btn" data-tab="import">
           <span>⬇️ Импорт ссылок</span>
@@ -263,6 +267,17 @@
                 <option value="check">🟡 Надо проверить</option>
                 <option value="replica">🔴 Явные реплики (скрытые)</option>
               </select>
+              <select id="filter-size" title="📏 Размер в единой сетке: 48 = M, Lacoste 4 = M, 24.5 см = EU 39. Лоты без размера тоже показываются">
+                <option value="">📏 Любой размер</option>
+              </select>
+              <select id="filter-trust" title="👤 Траст продавца (возраст аккаунта, отзывы, ник, ассортимент)">
+                <option value="">👤 Все продавцы</option>
+                <option value="not_red">🛡️ Без 🔴 продавцов</option>
+                <option value="green">🟢 Надёжные</option>
+                <option value="yellow">🟡 Средние</option>
+                <option value="red">🔴 Подозрительные</option>
+                <option value="unknown">⚪ Неизвестно (не догружены)</option>
+              </select>
               <select id="filter-status" title="Статус лота">
                 <option value="">Все статусы</option>
                 <option value="new">Новые</option>
@@ -355,6 +370,23 @@
           <div id="deals-grid" class="cards-grid"></div>
         </section>
 
+        <!-- ВКЛАДКА: ⭐ ИЗБРАННОЕ / НА ВЫКУП -->
+        <section id="tab-cart" class="tab">
+          <div class="page-head">
+            <div>
+              <h1>⭐ Избранное / На выкуп</h1>
+              <p class="muted">Отмечайте лоты кнопкой «⭐» на карточке. Калькулятор считает цену + доставку до ПВЗ + упаковку против вашего бюджета и подсказывает, что выкупить в первую очередь</p>
+            </div>
+            <div class="header-actions">
+              <label class="inline-check" for="cart-budget">💳 Бюджет, ₽</label>
+              <input id="cart-budget" class="mini-input" type="number" min="0" step="500" style="width:110px" />
+              <button type="button" id="cart-save-budget" class="btn sm">💾</button>
+            </div>
+          </div>
+          <div id="cart-summary" class="cart-summary"></div>
+          <div id="cart-grid" class="cards-grid"></div>
+        </section>
+
         <!-- ВКЛАДКА 4: ФИЛЬТРЫ -->
         <section id="tab-filters" class="tab">
           <div class="page-head">
@@ -370,48 +402,48 @@
           <div id="filters" class="filter-list"></div>
         </section>
 
-        <!-- ВКЛАДКА 5: ПОИСК ПО ФОТО -->
+        <!-- ВКЛАДКА 5: 🔍 ПОДБОР ПО ФОТО -->
         <section id="tab-photo" class="tab">
           <div class="page-head">
             <div>
-              <h1>Поиск дублей по фото (pHash)</h1>
-              <p class="muted">Перетащите файл, вставьте скриншот клавишами <b>Ctrl+V</b> или укажите ссылку на фото</p>
+              <h1>🔍 Подбор по фото</h1>
+              <p class="muted">Загрузите фото вещи — найдём похожие лоты в базе (форма + цвет), тот же снимок у других продавцов, угадаем бренд и тип, предложим запросы для скана площадок и пробьём фото через Google Lens / Яндекс</p>
             </div>
           </div>
 
-          <div class="panel narrow-panel form-stack">
-            <div class="drop" id="drop">
-              <input type="file" id="photo-file" accept="image/*" />
-              <div class="drop-title">📷 Перетащите фото сюда, нажмите для выбора или нажмите Ctrl+V</div>
-              <div class="muted">Сравнивает фото со всеми собранными объявлениями в 8 потоков</div>
-            </div>
+          <div class="photo-layout">
+            <div class="panel form-stack">
+              <div class="drop" id="drop">
+                <input type="file" id="photo-file" accept="image/*" />
+                <div class="drop-title">📷 Перетащите фото сюда, нажмите для выбора или Ctrl+V (скриншот)</div>
+                <div class="muted">JPG / PNG / WEBP до 15 МБ. Фото никуда не отправляется — анализ локальный</div>
+              </div>
 
-            <img id="photo-preview" class="photo-preview hidden" alt="Превью фото" />
+              <img id="photo-preview" class="photo-preview hidden" alt="Превью фото" />
 
-            <div class="field">
-              <label for="photo-url">Или прямая ссылка на изображение</label>
-              <input id="photo-url" type="text" placeholder="https://…/image.jpg" />
-            </div>
-
-            <div class="form-grid-2">
+              <div class="field">
+                <label for="photo-url">Или ссылка на картинку (тогда работают и Google Lens / Яндекс по ссылке)</label>
+                <input id="photo-url" type="text" placeholder="https://…/image.jpg" />
+              </div>
+              <div class="field">
+                <label for="photo-hint">Подсказка, если знаете (необязательно): бренд или вещь</label>
+                <input id="photo-hint" type="text" list="brands-datalist" placeholder="Напр.: Stone Island куртка" />
+              </div>
               <div class="field">
                 <label for="photo-threshold">
-                  Порог расстояния Хэмминга: <strong id="photo-threshold-val">12</strong> (0 = копия, ≤12 = та же вещь)
+                  Мин. сходство: <strong id="photo-threshold-val">45</strong>% (выше — строже; «тот же снимок» показывается всегда)
                 </label>
-                <input type="range" id="photo-threshold" min="2" max="22" value="12" />
+                <input type="range" id="photo-threshold" min="20" max="90" step="5" value="45" />
               </div>
-              <div class="field">
-                <label for="photo-filter">Фильтр базы</label>
-                <select id="photo-filter"><option value="">Все собранные лоты</option></select>
+
+              <div class="header-actions">
+                <button type="button" id="photo-search-btn" class="btn primary">🔍 Подобрать по фото</button>
+                <button type="button" id="photo-clear-btn" class="btn">✕ Сбросить</button>
+                <button type="button" id="recompute-btn" class="btn" title="Скачать и проанализировать фото лотов, у которых ещё нет отпечатка (pHash + цвет)">🔄 Досчитать фото в базе</button>
               </div>
+              <div id="photo-result" class="result-box"></div>
             </div>
-
-            <div class="header-actions">
-              <button type="button" id="photo-search-btn" class="btn primary">🔍 Найти похожие объявления</button>
-              <button type="button" id="recompute-btn" class="btn">🔄 Досчитать хеши фото в базе</button>
-            </div>
-
-            <div id="photo-result" class="result-box"></div>
+            <div id="photo-analysis" class="panel photo-analysis hidden"></div>
           </div>
 
           <div id="photo-cards" class="cards-grid" style="margin-top:18px"></div>
@@ -492,7 +524,7 @@
                 </div>
               </label>
 
-              <h3 class="section-title">🤖 ИИ-антиреплика (v3.6)</h3>
+              <h3 class="section-title">🤖 ИИ-антиреплика</h3>
               <label class="check-card">
                 <input type="checkbox" id="set-ai-enabled" />
                 <div>
@@ -538,8 +570,8 @@
               <label class="check-card">
                 <input type="checkbox" id="set-photo-check" />
                 <div>
-                  <div class="check-title">Проверять главное фото хайп-брендов при скане</div>
-                  <div class="muted">Белый студийный фон по краям (RGB &gt; 245) = фото из каталога Poizon / 1688 / Weidian → 🔴</div>
+                  <div class="check-title">Проверять главное фото при скане (ступень 3 антифейка)</div>
+                  <div class="muted">Рамка 10 px: &gt;65% белого (RGB &gt; 242) или однородного студийного серого = фото из каталога Poizon / 1688 / Weidian. Тот же снимок у разных продавцов (pHash) — копии скрываются. Хайп-бренды проверяются первыми, до 24 фото за скан</div>
                 </div>
               </label>
 
@@ -602,11 +634,58 @@
                 </div>
               </label>
 
+              <h3 class="section-title">🛡️ Антифейк-конвейер и парсер (v4.0)</h3>
+              <label class="check-card">
+                <input type="checkbox" id="set-folk" />
+                <div>
+                  <div class="check-title">«Народные» запросы для незнающих продавцов</div>
+                  <div class="muted">C.P. Company → «кофта с очками», «куртка с линзами»; Stone Island → «кофта с компасом»; BAPE → «толстовка с акулой»; Nike ACG → «олимпийка найк 90». Добавляются к поиску по бренду</div>
+                </div>
+              </label>
+              <label class="check-card">
+                <input type="checkbox" id="set-deep" />
+                <div>
+                  <div class="check-title">Двухступенчатый парсинг: догружать страницы только у кандидатов</div>
+                  <div class="muted">Сначала быстрый проход по выдаче с текстовыми фильтрами (размерные ряды, «цена для привлечения», спам брендами), потом полное описание, продавец и его профиль — только у лучших лотов. Это даёт траст-скор продавца</div>
+                </div>
+              </label>
+              <div class="field">
+                <label for="set-deep-limit">Догружать не больше карточек за скан (0–30)</label>
+                <input id="set-deep-limit" type="number" min="0" max="30" step="1" />
+              </div>
+
+              <h3 class="section-title">🎯 Снайпер и 🧹 Пылесос</h3>
+              <label class="check-card">
+                <input type="checkbox" id="set-sniper" />
+                <div>
+                  <div class="check-title">🎯 Снайпер: каждые 30–60 с проверять самые свежие объявления</div>
+                  <div class="muted">Только Avito, 1 страница «сначала новые», потолок цены и Авито Доставка. 5–10 главных запросов крутятся по кругу. Новые 🟢 лоты сразу уходят в Telegram</div>
+                </div>
+              </label>
+              <div class="form-grid-2">
+                <div class="field">
+                  <label for="set-sniper-interval">Интервал снайпера, сек (30–600)</label>
+                  <input id="set-sniper-interval" type="number" min="30" max="600" step="5" />
+                </div>
+                <div class="field">
+                  <label for="set-sniper-max">Потолок цены снайпера, ₽ (0 = без)</label>
+                  <input id="set-sniper-max" type="number" min="0" step="100" />
+                </div>
+              </div>
+              <div class="field">
+                <label for="set-sniper-queries">Запросы снайпера (через запятую, до 10; пусто = топ ликвидных)</label>
+                <input id="set-sniper-queries" type="text" list="brands-datalist" placeholder="Stone Island, CP Company, Arc'teryx, Nike ACG, Carhartt" />
+              </div>
+              <div class="scan-options-row">
+                <label class="inline-check"><input type="checkbox" id="set-sniper-delivery" /><span>📦 Только с Авито Доставкой</span></label>
+                <button type="button" id="sniper-run-btn" class="btn sm">🎯 Выстрелить сейчас</button>
+                <span id="sniper-status" class="muted"></span>
+              </div>
               <label class="check-card">
                 <input type="checkbox" id="set-autoscan" />
                 <div>
-                  <div class="check-title">Фоновый авто-скан включённых фильтров по расписанию</div>
-                  <div class="muted">По умолчанию выключен — работает только когда вы сами его включите</div>
+                  <div class="check-title">🧹 Пылесос: фоновый прогон всех включённых фильтров</div>
+                  <div class="muted">Все площадки (Avito, Юла, Мешок), глубокие страницы — раз в 10–15 минут (интервал выше: «Интервал авто-скана»). По умолчанию выключен</div>
                 </div>
               </label>
             </div>
@@ -636,10 +715,56 @@
               </div>
               <div id="proxy-result" class="result-box"></div>
 
+              <h3 class="section-title">📲 Telegram-уведомления</h3>
+              <label class="check-card">
+                <input type="checkbox" id="set-tg" />
+                <div>
+                  <div class="check-title">Присылать 🟢 лоты с прибылью выше порога</div>
+                  <div class="muted">Фото, цена, прибыль, ROI, траст продавца и кнопка «Открыть объявление». Бот — у @BotFather, chat_id — у @userinfobot</div>
+                </div>
+              </label>
               <div class="field">
-                <label for="set-blocked-sellers">Чёрный список продавцов (по одному в строке)</label>
-                <textarea id="set-blocked-sellers" rows="4" placeholder="Имена магазинов пали, которые нужно скрывать"></textarea>
+                <label for="set-tg-token">Токен бота</label>
+                <input id="set-tg-token" type="password" autocomplete="off" placeholder="123456789:AA…" />
               </div>
+              <div class="form-grid-2">
+                <div class="field">
+                  <label for="set-tg-chat">chat_id</label>
+                  <input id="set-tg-chat" type="text" placeholder="123456789 или -100…" />
+                </div>
+                <div class="field">
+                  <label for="set-tg-profit">Мин. прибыль, ₽</label>
+                  <input id="set-tg-profit" type="number" min="0" step="500" />
+                </div>
+              </div>
+              <div class="scan-options-row">
+                <label class="inline-check"><input type="checkbox" id="set-tg-green" /><span>Только 🟢 «похоже на оригинал»</span></label>
+                <button type="button" id="tg-test-btn" class="btn sm">📨 Проверить отправку</button>
+              </div>
+
+              <h3 class="section-title">📏 Мой размер и бюджет</h3>
+              <div class="form-grid-2">
+                <div class="field">
+                  <label for="set-my-size">Мой размер одежды</label>
+                  <select id="set-my-size"><option value="">—</option></select>
+                </div>
+                <div class="field">
+                  <label for="set-my-shoe">Мой размер обуви (EU)</label>
+                  <select id="set-my-shoe"><option value="">—</option></select>
+                </div>
+              </div>
+              <div class="field">
+                <label for="set-budget">Бюджет на выкуп, ₽ (вкладка «⭐ На выкуп»)</label>
+                <input id="set-budget" type="number" min="0" step="500" />
+              </div>
+
+              <h3 class="section-title">🚫 Забаненные продавцы</h3>
+              <p class="muted">Кнопка «🚫 В бан» на карточке. Список хранится в <code>data/blacklist.json</code>; лоты этих продавцов больше не показываются и не сохраняются при скане.</p>
+              <div class="add-ban-row">
+                <input id="ban-name" type="text" placeholder="Ник продавца" />
+                <button type="button" id="ban-add-btn" class="btn sm danger-outline">🚫 Забанить</button>
+              </div>
+              <div id="ban-list" class="ban-list"></div>
             </div>
           </div>
         </section>

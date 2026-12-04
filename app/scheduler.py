@@ -4,10 +4,12 @@
 """
 import asyncio
 import logging
+import re
 import time
 from datetime import datetime, timezone
 
-from app import db, settings, vision
+from app import blacklist, db, settings, telegram, vision
+from app.common import stage1_reset, stage1_snapshot
 from app.avito import reset_all_engines
 from app.config import HIGH_FAKE_RISK_BRANDS, SOURCES, resolve_scan_sources
 from app.matcher import score_against_filter
@@ -39,6 +41,12 @@ STATE = {
     "last_warnings": [],
     "last_by_source": {},
     "last_replicas": 0,
+    "last_pipeline": {},
+    # v4.0: снайпер
+    "sniper_last_at": None,
+    "sniper_last_new": 0,
+    "sniper_runs": 0,
+    "sniper_last_error": "",
 }
 
 
@@ -74,11 +82,90 @@ def force_reset(clear_cookies: bool = False) -> dict:
     return {"ok": True, **res}
 
 
-def store_items_for_filter(items: list[dict], f: dict | None = None) -> tuple[int, int, int, int, int, dict, int]:
+DEEP_FETCH_BUDGET_SEC = 35.0
+
+
+def _deep_fetch_candidates(cands: list[dict], cfg: dict) -> int:
+    """
+    v4.0, вторая ступень парсинга: из выдачи открываем страницы ТОЛЬКО у кандидатов (прошли текстовые фильтры
+    и условия, лучшая прибыль), добираем полное описание, все фото, продавца (возраст, отзывы, ID) и его профиль.
+    Ограничено deep_fetch_limit карточками и ~35 с на скан. Возвращает число догруженных.
+    """
+    limit = int(cfg.get("deep_fetch_limit", 8) or 0)
+    if not cfg.get("deep_fetch", True) or limit <= 0 or not cands:
+        return 0
+    from concurrent.futures import ThreadPoolExecutor, wait
+
+    from app.importer import fetch_item_any
+
+    try:
+        done_keys = db.deep_fetched_keys(cands)
+    except Exception:  # noqa: BLE001
+        done_keys = set()
+    todo = [c for c in cands if ((c.get("source") or "avito"), str(c.get("external_id") or "")) not in done_keys
+            and str(c.get("url") or "").startswith("http")]
+    todo.sort(key=lambda x: (-(x.get("est_profit") or -10**6), -(x.get("score") or 0)))
+    todo = todo[:limit]
+    if not todo:
+        return 0
+
+    def _one(it: dict) -> bool:
+        full = fetch_item_any(it["url"])
+        if not full:
+            return False
+        for k in ("description", "params"):
+            if len(full.get(k) or "") > len(it.get(k) or ""):
+                it[k] = full[k]
+        if len(full.get("images") or []) > len(it.get("images") or []):
+            it["images"] = full["images"]
+            it["image_url"] = full.get("image_url") or it.get("image_url")
+        for k in ("seller", "seller_rating", "seller_since", "seller_reviews", "seller_type", "seller_id", "seller_url",
+                  "seller_active_ads", "seller_new_ads", "seller_household", "location", "size"):
+            if full.get(k) not in (None, "", -1) and it.get(k) in (None, "", -1):
+                it[k] = full[k]
+        if full.get("has_delivery"):
+            it["has_delivery"] = True
+        if full.get("condition_grade") and not it.get("condition_grade"):
+            it["condition_grade"] = full["condition_grade"]
+        # профиль продавца — только для брендовых вещей и только Avito (там есть счётчики/список объявлений)
+        if it.get("seller_url") and it.get("brand") and (it.get("source") or "avito") == "avito":
+            try:
+                from app.avito import fetch_avito_seller_profile
+
+                prof = fetch_avito_seller_profile(it["seller_url"])
+                for k, v in prof.items():
+                    if v not in (None, "", -1) and it.get(k) in (None, "", -1):
+                        it[k] = v
+            except Exception as e:  # noqa: BLE001
+                log.debug("профиль продавца: %s", e)
+        it["deep_fetched"] = 1
+        return True
+
+    ok = 0
+    pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="deep")
+    try:
+        futs = [pool.submit(_one, it) for it in todo]
+        done, _ = wait(futs, timeout=DEEP_FETCH_BUDGET_SEC)
+        for fu in done:
+            try:
+                ok += 1 if fu.result() else 0
+            except Exception as e:  # noqa: BLE001
+                log.debug("deep fetch: %s", e)
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    return ok
+
+
+def store_items_for_filter(
+    items: list[dict], f: dict | None = None, deep_limit: int | None = None
+) -> tuple[int, int, int, int, int, dict, int]:
     """
     Оценивает и сохраняет объявления в БД.
     Возвращает (stored, newly_inserted, clothing, footwear, fat_count, stored_by_source, replicas_dropped).
     v3.6: 🤖 ИИ-антиреплика отсеивает «явные реплики» ещё до записи в базу (настройка replica_ai_drop).
+    v4.0: антифейк-конвейер — ступень 1 (текст, уже в enrich_and_filter) → ступень 3 (фото: каталог / дубли
+    снимка у разных продавцов) → двухступенчатый парсинг (догрузка только кандидатов, траст продавца) →
+    повторная оценка → запись → Telegram. Подробности последнего прогона — в LAST_PIPELINE.
     """
     stored = 0
     newly_inserted = 0
@@ -91,14 +178,24 @@ def store_items_for_filter(items: list[dict], f: dict | None = None) -> tuple[in
     drop_replicas = bool(cfg.get("replica_ai_enabled", True)) and bool(cfg.get("replica_ai_drop", True))
     replicas = 0
     comm = float(cfg.get("commission_pct", 7.0) or 7.0)
+    pipe = {"banned": 0, "photo_dupes": 0, "deep_fetched": 0, "candidates": 0, "trust_red": 0, "notified": 0}
 
-    # v3.5: проверяем главное фото хайп-брендов на «каталожность» (белый студийный фон Poizon/1688)
+    # ЧС продавцов (на случай лотов, пришедших не через enrich_and_filter — импорт, снайпер)
+    before = len(items)
+    items = [it for it in items if not blacklist.is_blocked(it)]
+    pipe["banned"] = before - len(items)
+
+    # Ступень 3: фото — каталожный фон (рамка 10 px) + pHash; хайп-бренды в приоритете
     if cfg.get("photo_check_scan", True):
         try:
-            vision.check_items_inplace(items, limit=24, max_workers=10, only_brands=HIGH_FAKE_RISK_BRANDS)
+            vision.check_items_inplace(items, limit=24, max_workers=10, priority_brands=HIGH_FAKE_RISK_BRANDS)
         except Exception as e:  # noqa: BLE001
             log.info("Проверка фото пропущена: %s", e)
+        if drop_replicas:
+            items, pipe["photo_dupes"] = vision.collapse_photo_dupes(items)
 
+    # Предварительная оценка по выдаче → кандидаты на догрузку страницы
+    passed_items: list[tuple[dict, int, list]] = []
     for raw in items:
         score, reasons, passed = score_against_filter(raw, f, commission_pct=comm, cfg=cfg)
         if not passed:
@@ -107,14 +204,38 @@ def store_items_for_filter(items: list[dict], f: dict | None = None) -> tuple[in
             replicas += 1
             continue
         raw["score"] = score
+        passed_items.append((raw, score, reasons))
+    pipe["candidates"] = len(passed_items)
+
+    try:
+        dcfg = cfg if deep_limit is None else {**cfg, "deep_fetch_limit": deep_limit}
+        pipe["deep_fetched"] = _deep_fetch_candidates([r for r, _, _ in passed_items], dcfg)
+    except Exception as e:  # noqa: BLE001
+        log.info("Догрузка кандидатов пропущена: %s", e)
+
+    new_ids: list[int] = []
+    for raw, score, reasons in passed_items:
+        if raw.get("deep_fetched"):
+            # после догрузки (описание, продавец, профиль) — пересчитываем оценку и вердикт ИИ
+            if blacklist.is_blocked(raw):
+                pipe["banned"] += 1
+                continue
+            score, reasons, passed = score_against_filter(raw, f, commission_pct=comm, cfg=cfg)
+            if not passed:
+                continue
+            if drop_replicas and raw.get("ai_verdict") == "replica":
+                replicas += 1
+                continue
+        raw["score"] = score
         raw["reasons"] = reasons
         raw["filter_id"] = fid
-        _, is_new = db.upsert_listing(raw)
+        lid, is_new = db.upsert_listing(raw)
         stored += 1
         src = raw.get("source") or "avito"
         by_src[src] = by_src.get(src, 0) + 1
         if is_new:
             newly_inserted += 1
+            new_ids.append(lid)
         if raw.get("category") == "clothing":
             c_cnt += 1
         elif raw.get("category") == "footwear":
@@ -125,7 +246,44 @@ def store_items_for_filter(items: list[dict], f: dict | None = None) -> tuple[in
     if fid is not None:
         db.update_filter_run(fid, stored)
 
+    try:
+        db.refresh_photo_dupes()
+    except Exception as e:  # noqa: BLE001
+        log.info("Поиск дублей фото пропущен: %s", e)
+
+    if new_ids and cfg.get("tg_enabled"):
+        try:
+            pipe["notified"] = telegram.notify_new(new_ids, cfg)
+        except Exception as e:  # noqa: BLE001
+            log.info("Telegram: %s", e)
+
+    for k, v in pipe.items():  # копим за весь скан (несколько фильтров), сброс — pipeline_reset()
+        LAST_PIPELINE[k] = int(LAST_PIPELINE.get(k) or 0) + int(v or 0)
     return stored, newly_inserted, c_cnt, fw_cnt, fat_cnt, by_src, replicas
+
+
+LAST_PIPELINE: dict = {}
+
+
+def pipeline_reset() -> None:
+    LAST_PIPELINE.clear()
+    stage1_reset()
+
+
+def pipeline_report(replicas: int) -> dict:
+    """Сводка антифейк-конвейера за последний скан (для отчёта в UI)."""
+    s1 = stage1_snapshot()
+    return {
+        "stage1": s1["total"],
+        "stage1_rules": s1["rules"],
+        "stage1_examples": s1["examples"],
+        "stage2_ai": replicas,
+        "stage3_photo_dupes": int(LAST_PIPELINE.get("photo_dupes") or 0),
+        "banned": int(LAST_PIPELINE.get("banned") or 0),
+        "candidates": int(LAST_PIPELINE.get("candidates") or 0),
+        "deep_fetched": int(LAST_PIPELINE.get("deep_fetched") or 0),
+        "notified": int(LAST_PIPELINE.get("notified") or 0),
+    }
 
 
 def _merge_by_source(scan_by_src: dict, stored_by_src: dict) -> dict:
@@ -163,6 +321,7 @@ async def run_manual_scan(params: dict) -> dict:
     sources = resolve_scan_sources(params.get("sources"), cfg.get("sources_enabled"))
     STATE["running"] = True
     STATE["started_ts"] = time.time()
+    pipeline_reset()
     names = ", ".join(SOURCES[s]["label"] for s in sources)
     _set_progress(0, 1, f"{'🔥 Весь жир' if mode == 'fat' else 'Скан'}: подготовка запросов ({names})…")
     try:
@@ -219,6 +378,7 @@ async def run_manual_scan(params: dict) -> dict:
             "last_warnings": res["warnings"],
             "last_by_source": by_source,
             "last_replicas": replicas,
+            "last_pipeline": pipeline_report(replicas),
         })
 
         await asyncio.to_thread(
@@ -251,6 +411,7 @@ async def run_manual_scan(params: dict) -> dict:
             "fat_count": fat_cnt,
             "top_fat": top_fat,
             "replicas_filtered": replicas,
+            "pipeline": STATE["last_pipeline"],
             "relaxed": bool(res.get("relaxed")),
             "engine": res["engine"],
             "blocked": res["blocked"],
@@ -276,6 +437,7 @@ async def run_filter_scan(f: dict) -> dict:
     )
     stored, new_cnt, c_cnt, fw_cnt, fat_cnt, by_src, replicas = await asyncio.to_thread(store_items_for_filter, res["items"], f)
     res["replicas_filtered"] = replicas
+    res["pipeline"] = pipeline_report(replicas)
     res["stored"] = stored
     res["newly_added"] = new_cnt
     res["clothing_stored"] = c_cnt
@@ -293,6 +455,7 @@ async def run_single_filter_guarded(f: dict) -> dict:
         return {"skipped": True, "message": "Сканирование уже выполняется, подождите пару секунд."}
     STATE["running"] = True
     STATE["started_ts"] = time.time()
+    pipeline_reset()
     _set_progress(0, 1, f"Фильтр «{f.get('name') or ''}»…")
     try:
         return await run_filter_scan(f)
@@ -325,6 +488,7 @@ async def scan_all_filters() -> dict:
 
     STATE["running"] = True
     STATE["started_ts"] = time.time()
+    pipeline_reset()
     _set_progress(0, len(enabled), "Запуск сохранённых фильтров…")
     try:
         total_raw = total_junk = total_stored = total_new = total_c = total_fw = total_fat = total_rep = 0
@@ -379,6 +543,8 @@ async def scan_all_filters() -> dict:
             "last_fat": total_fat,
             "last_engine": engine,
             "last_mode": "filters",
+            "last_replicas": total_rep,
+            "last_pipeline": pipeline_report(total_rep),
             "last_blocked": blocked_all,
             "last_warnings": all_warnings,
             "last_by_source": by_source,
@@ -406,6 +572,7 @@ async def scan_all_filters() -> dict:
             "skipped": False,
             "filters_run": len(enabled),
             "replicas_filtered": total_rep,
+            "pipeline": STATE["last_pipeline"],
             "raw_found": total_raw,
             "junk_filtered": total_junk,
             "stored": total_stored,
@@ -423,22 +590,102 @@ async def scan_all_filters() -> dict:
         STATE["running"] = False
 
 
+SNIPER_TIMEOUT_SEC = 75.0
+SNIPER_BATCH = 5
+_SNIPER_POS = [0]
+
+
+def sniper_queries(cfg: dict) -> list[str]:
+    qs = [q.strip() for q in re.split(r"[,;\n]", str(cfg.get("sniper_queries") or "")) if q.strip()]
+    if not qs:
+        from app.config import FAT_DEFAULT_QUERIES
+
+        qs = list(FAT_DEFAULT_QUERIES[:5])
+    return qs[:10]
+
+
+def _next_sniper_batch(cfg: dict) -> list[str]:
+    """5–10 главных запросов крутим по кругу пачками по 5 — каждый прогон короткий (1 страница, свежие)."""
+    qs = sniper_queries(cfg)
+    if len(qs) <= SNIPER_BATCH:
+        return qs
+    start = _SNIPER_POS[0] % len(qs)
+    batch = (qs[start:] + qs[:start])[:SNIPER_BATCH]
+    _SNIPER_POS[0] = (start + SNIPER_BATCH) % len(qs)
+    return batch
+
+
+async def run_sniper_once(cfg: dict | None = None) -> dict:
+    """
+    v4.0 🎯 Снайпер: только Avito, 1 страница «сначала новые», потолок цены и Авито Доставка, без «народных»
+    запросов, догрузка максимум 3 кандидатов. Новые 🟢 сразу уходят в Telegram.
+    """
+    cfg = cfg or settings.load_settings()
+    if _check_stuck_running():
+        return {"skipped": True, "message": "Идёт другой скан"}
+    batch = _next_sniper_batch(cfg)
+    STATE["running"] = True
+    STATE["started_ts"] = time.time()
+    pipeline_reset()
+    _set_progress(0, 1, f"🎯 Снайпер: {', '.join(batch)}")
+    try:
+        from app.avito import scan_avito_pipeline
+
+        max_price = int(cfg.get("sniper_max_price") or 0) or None
+        res = await asyncio.wait_for(asyncio.to_thread(
+            scan_avito_pipeline,
+            query=", ".join(batch), item_type="both", region=cfg.get("region") or "all", pages=1, sort_avito="date",
+            max_price=max_price, only_delivery=bool(cfg.get("sniper_only_delivery", True)), folk=False,
+            on_progress=_set_progress,
+        ), timeout=SNIPER_TIMEOUT_SEC)
+        vf = {"id": None, "brands": "", "item_type": "both", "max_price": max_price,
+              "only_delivery": bool(cfg.get("sniper_only_delivery", True)), "condition": "any"}
+        stored, new_cnt, _c, _fw, fat_cnt, _bs, replicas = await asyncio.to_thread(store_items_for_filter, res["items"], vf, 3)
+        STATE.update({"sniper_last_at": _now_str(), "sniper_last_new": new_cnt, "sniper_last_error": "",
+                      "sniper_runs": int(STATE.get("sniper_runs") or 0) + 1})
+        return {"skipped": False, "queries": batch, "raw_found": res["raw_found"], "stored": stored, "newly_added": new_cnt,
+                "fat_count": fat_cnt, "replicas_filtered": replicas, "pipeline": pipeline_report(replicas),
+                "warnings": res.get("warnings") or [], "blocked": res.get("blocked")}
+    except asyncio.TimeoutError:
+        reset_all_engines(clear_cookies=False)
+        STATE["sniper_last_error"] = "таймаут площадки"
+        return {"skipped": False, "error": "timeout"}
+    except Exception as e:  # noqa: BLE001
+        STATE["sniper_last_error"] = str(e)[:200]
+        log.info("Снайпер: %s", e)
+        return {"skipped": False, "error": str(e)[:200]}
+    finally:
+        STATE["running"] = False
+        STATE["progress_pct"] = 100
+        STATE["progress_label"] = "Готово"
+
+
 async def _loop() -> None:
+    """
+    Фоновый планировщик v4.0:
+      🎯 снайпер — каждые 30–60 с (sniper_enabled, sniper_interval_sec);
+      🧹 пылесос — все фильтры, все площадки, глубокие страницы, каждые 10–15 мин (auto_scan, scan_interval_min).
+    """
     while True:
-        await asyncio.sleep(30)
+        await asyncio.sleep(5)
         cfg = settings.load_settings()
-        if not cfg.get("auto_scan"):
-            continue
-        interval_sec = max(120, int(cfg.get("scan_interval_min", 15)) * 60)
-        last_ts = getattr(_loop, "_last_auto_ts", 0.0)
         now_ts = asyncio.get_running_loop().time()
-        if now_ts - last_ts < interval_sec:
-            continue
-        _loop._last_auto_ts = now_ts  # type: ignore[attr-defined]
-        try:
-            await scan_all_filters()
-        except Exception as e:  # noqa: BLE001
-            log.info("Авто-скан пропущен: %s", e)
+        if cfg.get("auto_scan"):
+            interval_sec = max(120, int(cfg.get("scan_interval_min", 15)) * 60)
+            last_ts = getattr(_loop, "_last_auto_ts", 0.0)
+            if now_ts - last_ts >= interval_sec and not STATE["running"]:
+                _loop._last_auto_ts = now_ts  # type: ignore[attr-defined]
+                try:
+                    await scan_all_filters()
+                except Exception as e:  # noqa: BLE001
+                    log.info("Авто-скан пропущен: %s", e)
+                continue
+        if cfg.get("sniper_enabled"):
+            interval = max(30, int(cfg.get("sniper_interval_sec", 45)))
+            last_s = getattr(_loop, "_last_sniper_ts", 0.0)
+            if now_ts - last_s >= interval and not STATE["running"]:
+                _loop._last_sniper_ts = now_ts  # type: ignore[attr-defined]
+                await run_sniper_once(cfg)
 
 
 def start() -> asyncio.Task:

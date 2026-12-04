@@ -2149,7 +2149,16 @@ def score_against_filter(
             return bool(re.search(pat, size_haystack.replace(",", ".")))
 
         desc_haystack = _norm(desc)
-        if any(_has_exact_size(ws) for ws in wanted_parts):
+        # v4.0: единая сетка — «48» = M, «6 Lacoste» = XL, «24.5 см» = 39 EU, «US 9» = 42.5 EU
+        from app.sizes import normalize_size, size_matches
+        norm_sz = normalize_size(item_size, cat, detected_brand or "", title) if item_size else None
+        unified = size_matches(f.get("size") or "", norm_sz) if norm_sz else None
+        if unified is True:
+            score += 9
+            reasons.append(f"Размер: {norm_sz.get('label') or item_size}")
+        elif unified is False and not any(_has_exact_size(ws) for ws in wanted_parts):
+            return 0, [f"Не тот размер: {norm_sz.get('label') or item_size} (нужен {(f.get('size') or '').upper()})"], False
+        elif any(_has_exact_size(ws) for ws in wanted_parts):
             score += 9
             reasons.append(f"Размер: {item_size or (f.get('size') or '').upper()}")
         elif not item_size and any(re.search(_B + re.escape(ws.replace(",", ".")) + _E, desc_haystack.replace(",", ".")) for ws in wanted_parts):

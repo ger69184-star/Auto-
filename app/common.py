@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 from typing import Optional
 
 from bs4 import BeautifulSoup
@@ -245,6 +246,39 @@ def parse_seller_meta(text: str) -> dict:
     return out
 
 
+# v4.0: счётчик ступени 1 антифейк-конвейера за текущий скан (сканы сериализованы общей блокировкой)
+_STAGE1_LOCK = threading.Lock()
+_STAGE1: dict = {"total": 0, "rules": {}, "examples": []}
+
+
+def stage1_reset() -> None:
+    with _STAGE1_LOCK:
+        _STAGE1.update({"total": 0, "rules": {}, "examples": []})
+
+
+def stage1_snapshot() -> dict:
+    with _STAGE1_LOCK:
+        return {"total": _STAGE1["total"], "rules": dict(_STAGE1["rules"]), "examples": list(_STAGE1["examples"])}
+
+
+def _stage1_count(rule: str, title: str, why: str) -> None:
+    with _STAGE1_LOCK:
+        _STAGE1["total"] += 1
+        _STAGE1["rules"][rule] = _STAGE1["rules"].get(rule, 0) + 1
+        if len(_STAGE1["examples"]) < 8:
+            _STAGE1["examples"].append(f"{title[:60]} — {why}")
+
+
+def _antifake_enabled() -> bool:
+    try:
+        from app import settings
+
+        cfg = settings.load_settings()
+        return bool(cfg.get("replica_ai_enabled", True)) and bool(cfg.get("replica_ai_drop", True))
+    except Exception:  # noqa: BLE001
+        return True
+
+
 def enrich_and_filter(
     cards_in: list[dict],
     query: str = "",
@@ -252,8 +286,17 @@ def enrich_and_filter(
     item_type: str = "both",
     strict_junk: bool = True,
     blocked_sellers: list[str] | None = None,
+    antifake: bool | None = None,
 ) -> tuple[list[dict], int]:
-    """Обогащает карточки и отсекает мусор/реплики/аксессуары/не тот тип. Возвращает (чистые, отсеяно)."""
+    """
+    Обогащает карточки и отсекает мусор/реплики/аксессуары/не тот тип. Возвращает (чистые, отсеяно).
+    v4.0: ступень 1 антифейк-конвейера (размерные ряды, цены-приманки, спам брендами) + ЧС продавцов из blacklist.json.
+    """
+    from app import blacklist
+    from app.replica_ai import stage1_check
+
+    if antifake is None:
+        antifake = _antifake_enabled()
     allow_kids = "детск" in (query or "").lower()
     item_type = (item_type or "both").lower()
     clean_out: list[dict] = []
@@ -270,7 +313,24 @@ def enrich_and_filter(
         )
         if junk:
             junk_cnt += 1
+            # v4.0: старые «мусорные» правила про реплики тоже показываем как ступень 1 конвейера
+            r = (_reason or "").lower()
+            if "размерный ряд" in r:
+                _stage1_count("size_run", item.get("title") or "", _reason)
+            elif "под заказ" in r or "китай" in r or "китая" in r:
+                _stage1_count("china", item.get("title") or "", _reason)
+            elif "реплик" in r or "копи" in r or "люкс" in r:
+                _stage1_count("replica_words", item.get("title") or "", _reason)
             continue
+        if blacklist.is_blocked(item):
+            junk_cnt += 1
+            continue
+        if antifake:
+            s1 = stage1_check(item)
+            if s1["hit"]:
+                _stage1_count(s1["rule"], item.get("title") or "", s1["text"])
+                junk_cnt += 1
+                continue
         cat = item.get("category")
         if (
             (item_type == "clothing" and cat != "clothing")

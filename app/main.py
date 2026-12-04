@@ -1,5 +1,5 @@
 """
-FastAPI-приложение Auto-Avito v3.0 — Multi-Marketplace:
+FastAPI-приложение Auto-Avito v4.0 Core — Multi-Marketplace (антифейк-конвейер, траст продавца, снайпер, Telegram):
   * параллельный скан Avito + Юла + Мешок (каждая площадка в своём потоке и со своим таймаутом);
   * режим «🔥 Весь жир» — только лоты с максимальной чистой маржой/ROI на всех площадках;
   * оценка стоимости с учётом линейки/коллаборации/материала, риск подделки, аукционы Мешка;
@@ -18,7 +18,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from app import db, fetcher, scheduler, settings, vision
+from app import blacklist, db, fetcher, photo_match, scheduler, settings, telegram, vision
 from app.avito import unlock_avito_interactive
 from app.config import AVITO_BASE, BRAND_ALIASES, BRAND_EST_RESALE, SOURCES, known_brands, normalize_sources, source_from_url
 from app.importer import fetch_item_any, import_text
@@ -51,7 +51,7 @@ async def lifespan(app: FastAPI):
         pass
 
 
-app = FastAPI(title="Auto-Avito — комбайн ресейлера одежды и обуви", version="3.6.0", lifespan=lifespan)
+app = FastAPI(title="Auto-Avito — комбайн ресейлера одежды и обуви", version="4.0.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -72,7 +72,7 @@ def _comm() -> float:
 # ---------------------------------------------------------------------------
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "version": "3.6.0"}
+    return {"status": "ok", "version": "4.0.0"}
 
 
 @app.get("/api/brands")
@@ -276,6 +276,9 @@ def get_listings(
     deal_type: str | None = None,
     hide_fakes: bool = False,
     ai: str | None = None,
+    size: str | None = None,
+    favorite: bool = False,
+    trust: str | None = None,
 ):
     return db.list_listings(
         status=status,
@@ -294,6 +297,9 @@ def get_listings(
         deal_type=deal_type or None,
         hide_fakes=hide_fakes,
         ai_verdict=ai or None,
+        size=size or None,
+        favorite=favorite,
+        trust=trust or None,
     )
 
 
@@ -363,14 +369,32 @@ async def enrich_listing(lid: int):
         updates["seller_since"] = full["seller_since"]
     if full.get("seller_reviews") is not None:
         updates["seller_reviews"] = int(full["seller_reviews"])
+    # v4.0: ID/профиль продавца → траст-скор (ступень 2)
+    for k in ("seller_id", "seller_url", "seller_active_ads", "seller_new_ads", "seller_household"):
+        if full.get(k) not in (None, "", -1):
+            updates[k] = full[k]
+    if full.get("seller_url") and src == "avito":
+        try:
+            from app.avito import fetch_avito_seller_profile
+
+            prof = await asyncio.to_thread(fetch_avito_seller_profile, full["seller_url"])
+            for k in ("seller_active_ads", "seller_new_ads", "seller_household", "seller_since", "seller_reviews"):
+                if prof.get(k) not in (None, "", -1) and updates.get(k) in (None, "", -1):
+                    updates[k] = prof[k]
+        except Exception as e:  # noqa: BLE001
+            log.info("Профиль продавца: %s", e)
+    updates["deep_fetched"] = 1
     main_img = updates.get("image_url") or l.get("image_url") or ""
     if main_img.startswith("http"):
         res = await asyncio.to_thread(vision.photo_check_url, main_img, 8)
         if res:
             updates["image_hash"] = res["image_hash"]
             updates["catalog_photo"] = res["catalog_photo"]
+            updates["image_sig"] = res.get("image_sig") or ""
 
     db.update_listing(lid, updates)
+    if updates.get("image_hash"):
+        await asyncio.to_thread(db.refresh_photo_dupes)
     # v3.6: состояние и ИИ-вердикт пересчитываются при гидратации по полному описанию, фото и данным продавца
     return db.get_listing(lid, commission_pct=_comm())
 
@@ -387,9 +411,11 @@ async def photo_check_listing(lid: int):
     res = await asyncio.to_thread(vision.photo_check_url, img, 8)
     if not res:
         raise HTTPException(502, "Не удалось загрузить фото (площадка не отдала картинку)")
-    db.update_listing(lid, {"image_hash": res["image_hash"], "catalog_photo": res["catalog_photo"]})
+    db.update_listing(lid, {"image_hash": res["image_hash"], "catalog_photo": res["catalog_photo"],
+                            "image_sig": res.get("image_sig") or ""})
+    await asyncio.to_thread(db.refresh_photo_dupes)
     out = db.get_listing(lid, commission_pct=_comm()) or {}
-    out["photo_check"] = res
+    out["photo_check"] = {k: v for k, v in res.items() if k != "image_sig"}
     return out
 
 
@@ -407,16 +433,137 @@ def clear_listings(status: str | None = None):
 
 @app.post("/api/blacklist-seller")
 def blacklist_seller(payload: BlacklistSellerRequest):
-    seller = payload.seller.strip()
-    if not seller:
-        raise HTTPException(400, "Имя продавца пустое")
+    """v4.0 «🚫 В бан»: продавец (ID + ник + площадка) → data/blacklist.json; его лоты больше не показываются."""
+    seller, seller_id, source = payload.seller.strip(), payload.seller_id.strip(), payload.source.strip()
+    if payload.listing_id is not None:
+        l = db.get_listing(payload.listing_id, commission_pct=_comm())
+        if not l:
+            raise HTTPException(404, "Лот не найден")
+        seller = seller or (l.get("seller") or "").strip()
+        seller_id = seller_id or (l.get("seller_id") or "").strip()
+        source = source or (l.get("source") or "")
+    if not seller and not seller_id:
+        raise HTTPException(400, "У лота не указан продавец — забанить некого (нажмите «Догрузить», чтобы узнать продавца)")
+    entry = blacklist.add(seller=seller, seller_id=seller_id, source=source, reason=payload.reason)
+    removed = db.delete_listings_by_seller(seller, seller_id) if payload.delete_listings else 0
+    return {"ok": True, "seller": seller, "seller_id": seller_id, "entry": entry, "removed_listings": removed}
+
+
+@app.get("/api/blacklist")
+def get_blacklist():
+    return {"sellers": blacklist.list_entries(), "path": str(blacklist.path())}
+
+
+@app.delete("/api/blacklist")
+def unban_seller(key: str):
+    if not blacklist.remove(key):
+        raise HTTPException(404, "Такого продавца нет в бане")
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
+# v4.0: ⭐ Избранное / На выкуп + калькулятор бюджета
+# ---------------------------------------------------------------------------
+@app.post("/api/listings/{lid}/favorite")
+def toggle_favorite(lid: int, favorite: bool | None = None):
+    l = db.get_listing(lid, commission_pct=_comm())
+    if not l:
+        raise HTTPException(404, "Лот не найден")
+    val = (not l.get("favorite")) if favorite is None else bool(favorite)
+    db.update_listing(lid, {"favorite": val})
+    return db.get_listing(lid, commission_pct=_comm())
+
+
+def cart_summary(items: list[dict], cfg: dict, budget: int | None = None) -> dict:
+    """
+    Корзина «На выкуп»: цена + доставка до ПВЗ (+ упаковка для перепродажи) по каждой вещи против бюджета.
+    Если всё не влезает — подбираем, что купить в первую очередь (лучшая прибыль на вложенный рубль).
+    """
+    pvz = int(cfg.get("pvz_cost", 180) or 0)
+    pack = int(cfg.get("packaging_cost", 30) or 0)
+    budget = int(cfg.get("buy_budget", 5000) or 0) if budget is None else int(budget)
+    rows = []
+    for it in items:
+        price = int(it.get("price") or 0)
+        cost = price + pvz + pack
+        rows.append({"id": it["id"], "title": it.get("title"), "price": price, "delivery": pvz, "packaging": pack,
+                     "cost": cost, "profit": it.get("est_profit"), "roi": it.get("est_roi"),
+                     "source": it.get("source"), "status": it.get("status")})
+    items_sum = sum(r["price"] for r in rows)
+    total = sum(r["cost"] for r in rows)
+    profit = sum(int(r["profit"] or 0) for r in rows)
+    # что влезает в бюджет: жадно по прибыли на рубль вложений
+    order = sorted(rows, key=lambda r: -((r["profit"] or 0) / r["cost"] if r["cost"] else 0))
+    fit, spent = [], 0
+    for r in order:
+        if spent + r["cost"] <= budget:
+            fit.append(r["id"])
+            spent += r["cost"]
+    return {
+        "count": len(rows), "items_sum": items_sum, "delivery_sum": pvz * len(rows), "packaging_sum": pack * len(rows),
+        "total": total, "budget": budget, "left": budget - total, "over": max(0, total - budget),
+        "expected_profit": profit, "expected_revenue": total + profit, "pvz_cost": pvz, "packaging_cost": pack,
+        "fit_ids": fit, "fit_total": spent,
+        "fit_profit": sum(int(r["profit"] or 0) for r in rows if r["id"] in fit), "rows": rows,
+    }
+
+
+@app.get("/api/cart")
+def get_cart(budget: int | None = None):
+    cfg = settings.load_settings()
+    items = db.list_listings(favorite=True, sort="fav", limit=500, commission_pct=_comm())
+    return {"items": items, "summary": cart_summary(items, cfg, budget)}
+
+
+# ---------------------------------------------------------------------------
+# v4.0: Telegram, снайпер, размеры
+# ---------------------------------------------------------------------------
+@app.post("/api/telegram/test")
+async def telegram_test(payload: dict | None = None):
+    cfg = settings.load_settings()
+    if payload:
+        cfg = {**cfg, **{k: v for k, v in payload.items() if k in ("tg_token", "tg_chat_id", "tg_min_profit")}}
+    res = await asyncio.to_thread(telegram.send_test, cfg)
+    if not res.get("ok"):
+        raise HTTPException(400, f"Telegram: {res.get('description') or 'ошибка'}")
+    return {"ok": True}
+
+
+@app.post("/api/telegram/send/{lid}")
+async def telegram_send(lid: int):
+    l = db.get_listing(lid, commission_pct=_comm())
+    if not l:
+        raise HTTPException(404, "Лот не найден")
+    res = await asyncio.to_thread(telegram.send_item, l, settings.load_settings())
+    if not res.get("ok"):
+        raise HTTPException(400, f"Telegram: {res.get('description') or 'ошибка'}")
+    db.mark_notified([lid])
+    return {"ok": True}
+
+
+@app.post("/api/sniper/run")
+async def sniper_run():
+    return await scheduler.run_sniper_once()
+
+
+@app.get("/api/sizes")
+def size_options():
+    from app.sizes import FEED_SIZE_OPTIONS
+
     s = settings.load_settings()
-    bl = s.get("blocked_sellers") or []
-    if seller not in bl:
-        bl.append(seller)
-        settings.save_settings({"blocked_sellers": bl})
-    removed = db.delete_listings_by_seller(seller)
-    return {"ok": True, "seller": seller, "removed_listings": removed}
+    return {**FEED_SIZE_OPTIONS, "my_size": s.get("my_size") or "", "my_shoe_size": s.get("my_shoe_size") or ""}
+
+
+@app.get("/api/sizes/normalize")
+def size_normalize(raw: str, category: str = "", brand: str = "", title: str = ""):
+    from app.sizes import normalize_size
+
+    return normalize_size(raw, category, brand, title)
+
+
+@app.post("/api/photo-dupes/refresh")
+async def photo_dupes_refresh():
+    return await asyncio.to_thread(db.refresh_photo_dupes)
 
 
 @app.post("/api/import")
@@ -499,44 +646,25 @@ async def test_proxies():
 
 
 # ---------------------------------------------------------------------------
-# Поиск похожих вещей по фото (параллельный pHash)
+# Подбор по фото (v4.0: app/photo_match — форма + цвет + тот же снимок)
 # ---------------------------------------------------------------------------
-def _find_matches_by_hash(
-    ref: str,
-    threshold: int = 12,
-    filter_id: int | None = None,
-    exclude_id: int | None = None,
-    limit: int = 500,
-):
-    comm = _comm()
-    items = db.list_listings(filter_id=filter_id, limit=limit, commission_pct=comm)
-    checked = vision.batch_photo_check(items, max_workers=8)
-    newly_hashed = {lid: r["image_hash"] for lid, r in checked.items()}
-    for lid, r in checked.items():
-        db.update_listing(lid, {"image_hash": r["image_hash"], "catalog_photo": r["catalog_photo"]})
-
-    matches = []
-    scanned = 0
-    for l in items:
-        if exclude_id is not None and l["id"] == exclude_id:
-            continue
-        img_u = l.get("image_url") or ""
-        if not img_u.startswith("http") and not l.get("image_hash"):
-            continue
-        scanned += 1
-        h = l.get("image_hash") or newly_hashed.get(l["id"], "")
-        if not h:
-            continue
-        d = vision.hamming(ref, h)
-        if d is None or d > threshold:
-            continue
-        matches.append({
-            "distance": d,
-            "similarity": vision.similarity(ref, h),
-            "listing": l,
-        })
-    matches.sort(key=lambda x: (x["distance"], x["listing"].get("price") or 999999))
-    return scanned, matches
+async def _ref_from_request(file: UploadFile | None, image_url: str) -> tuple[dict | None, str]:
+    if file and file.filename:
+        data = await file.read()
+        if not data:
+            return None, "Файл пустой"
+        if len(data) > 15 * 1024 * 1024:
+            return None, "Файл больше 15 МБ — сожмите фото или сделайте скриншот"
+        ref = await asyncio.to_thread(vision.photo_check_bytes, data)
+        return ref, "" if ref else "Не удалось прочитать изображение (поддерживаются JPG, PNG, WEBP)"
+    u = (image_url or "").strip()
+    if u:
+        if not u.startswith("http"):
+            return None, "Ссылка на фото должна начинаться с http(s)://"
+        ref = await asyncio.to_thread(vision.photo_check_url, u, 10)
+        return ref, "" if ref else ("Не удалось скачать фото по ссылке (площадка не отдала картинку). "
+                                    "Сохраните фото и загрузите файлом или вставьте скриншот Ctrl+V.")
+    return None, "Загрузите фото, вставьте скриншот (Ctrl+V) или укажите ссылку на картинку"
 
 
 @app.post("/api/photo-search")
@@ -546,50 +674,50 @@ async def photo_search(
     threshold: int = Form(12),
     filter_id: Optional[int] = Form(None),
     limit: int = Form(500),
+    hint: str = Form(""),
+    min_score: int = Form(45),
 ):
-    ref = None
-    if file and file.filename:
-        data = await file.read()
-        ref = vision.phash_bytes(data)
-    elif image_url.strip():
-        ref = await asyncio.to_thread(vision.phash_url, image_url.strip())
-
+    """
+    v4.0 «Подбор по фото»: анализ снимка (каталожный фон, цвета) + похожие лоты в базе (форма и цвет) +
+    угаданные бренд/тип и запросы для скана площадок + ссылки Google Lens / Яндекс.
+    Ошибки всегда приходят JSON-ом с понятным текстом (detail) — UI показывает их и ссылки на Lens/Яндекс.
+    """
+    ref, err = await _ref_from_request(file, image_url)
     if not ref:
-        raise HTTPException(
-            400, "Не удалось прочитать фото: загрузите файл, вставьте скриншот (Ctrl+V) или укажите ссылку."
-        )
-
-    scanned, matches = await asyncio.to_thread(_find_matches_by_hash, ref, threshold, filter_id, None, limit)
-    return {
-        "ref_hash": ref,
-        "scanned": scanned,
-        "count": len(matches),
-        "threshold": threshold,
-        "matches": matches,
-    }
+        raise HTTPException(400, err)
+    res = await asyncio.to_thread(photo_match.match, ref, image_url.strip(), hint, None, max(20, min(95, min_score)))
+    res["threshold"] = threshold
+    return res
 
 
 @app.post("/api/listings/{lid}/similar-photos")
-async def similar_photos_for_listing(lid: int, threshold: int = 12):
+async def similar_photos_for_listing(lid: int, threshold: int = 12, min_score: int = 45):
+    """«🔍 Пробить фото» с карточки: похожие/те же снимки в базе + ссылки Lens/Яндекс по фото лота."""
     l = db.get_listing(lid, commission_pct=_comm())
     if not l:
         raise HTTPException(404, "Лот не найден")
-    ref = l.get("image_hash") or ""
-    if not ref and l.get("image_url"):
-        ref = await asyncio.to_thread(vision.phash_url, l["image_url"]) or ""
-        if ref:
-            db.update_listing(lid, {"image_hash": ref})
-    if not ref:
-        raise HTTPException(400, "У этого объявления нет доступного фото для сравнения")
-
-    scanned, matches = await asyncio.to_thread(_find_matches_by_hash, ref, threshold, None, lid, 500)
-    return {
-        "ref_hash": ref,
-        "scanned": scanned,
-        "count": len(matches),
-        "threshold": threshold,
-        "matches": matches,
-    }
+    rows = {r["id"]: r for r in db.visual_candidates()}
+    row = rows.get(lid) or {}
+    ref = {"image_hash": l.get("image_hash") or "", "image_sig": row.get("image_sig") or "",
+           "catalog_photo": l.get("catalog_photo")}
+    if (not ref["image_hash"] or not ref["image_sig"]) and str(l.get("image_url") or "").startswith("http"):
+        chk = await asyncio.to_thread(vision.photo_check_url, l["image_url"], 8)
+        if chk:
+            ref = chk
+            db.update_listing(lid, {"image_hash": chk["image_hash"], "catalog_photo": chk["catalog_photo"],
+                                    "image_sig": chk.get("image_sig") or ""})
+    if not ref.get("image_hash") and not ref.get("image_sig"):
+        return {"ref_hash": "", "scanned": 0, "count": 0, "matches": [], "same_shot": 0, "threshold": threshold,
+                "lens": photo_match.lens_links(l.get("image_url") or ""), "guess": {}, "queries": [],
+                "warnings": ["Фото лота не удалось скачать — проверьте его через Google Lens / Яндекс по кнопкам ниже."],
+                "ref": {}}
+    # подсказка из самого лота: бренд + тип вещи (или короткий заголовок) — чтобы были запросы для скана площадок
+    hint = " ".join(x for x in (l.get("brand") or "", photo_match.kind_of(l.get("title") or "") or "") if x).strip()
+    if not hint:
+        hint = " ".join((l.get("title") or "").split()[:4])
+    res = await asyncio.to_thread(photo_match.match, ref, l.get("image_url") or "", hint, lid, max(20, min(95, min_score)), False)
+    res["threshold"] = threshold
+    return res
 
 
 @app.post("/api/recompute-hashes")
@@ -598,8 +726,10 @@ async def recompute_hashes(limit: int = 300):
         items = db.list_listings(limit=limit, commission_pct=_comm())
         computed = vision.batch_photo_check(items, max_workers=8)
         for lid, r in computed.items():
-            db.update_listing(lid, {"image_hash": r["image_hash"], "catalog_photo": r["catalog_photo"]})
-        return {"done": len(computed), "remaining": db.count_listings_without_hash()}
+            db.update_listing(lid, {"image_hash": r["image_hash"], "catalog_photo": r["catalog_photo"],
+                                    "image_sig": r.get("image_sig") or ""})
+        dupes = db.refresh_photo_dupes()
+        return {"done": len(computed), "remaining": db.count_listings_without_hash(), "dupes": dupes}
 
     return await asyncio.to_thread(_work)
 

@@ -52,6 +52,23 @@ def defaults() -> dict:
         "replica_ai_enabled": True,
         "replica_ai_strictness": "max",
         "replica_ai_drop": True,
+        # v4.0: двухступенчатый парсинг, синонимы, снайпер, Telegram, размер, бюджет выкупа
+        "folk_queries": True,
+        "deep_fetch": True,
+        "deep_fetch_limit": 8,
+        "sniper_enabled": False,
+        "sniper_interval_sec": 45,
+        "sniper_queries": "",
+        "sniper_max_price": 1500,
+        "sniper_only_delivery": True,
+        "tg_enabled": False,
+        "tg_token": "",
+        "tg_chat_id": "",
+        "tg_min_profit": 2000,
+        "tg_only_green": True,
+        "my_size": "",
+        "my_shoe_size": "",
+        "buy_budget": 5000,
     }
 
 
@@ -111,6 +128,25 @@ def _normalize(s: dict) -> dict:
     strict = str(s.get("replica_ai_strictness") or "max").strip().lower()
     s["replica_ai_strictness"] = strict if strict in ("max", "high", "normal") else "max"
     s["replica_ai_drop"] = _to_bool(s.get("replica_ai_drop", True))
+    s["folk_queries"] = _to_bool(s.get("folk_queries", True))
+    s["deep_fetch"] = _to_bool(s.get("deep_fetch", True))
+    s["deep_fetch_limit"] = max(0, min(30, _to_int(s.get("deep_fetch_limit"), 8)))
+    s["sniper_enabled"] = _to_bool(s.get("sniper_enabled", False))
+    s["sniper_interval_sec"] = max(30, min(600, _to_int(s.get("sniper_interval_sec"), 45)))
+    sq = s.get("sniper_queries") or ""
+    if isinstance(sq, list):
+        sq = ", ".join(str(x).strip() for x in sq if str(x).strip())
+    s["sniper_queries"] = ", ".join([p.strip() for p in str(sq).replace("\n", ",").split(",") if p.strip()][:10])
+    s["sniper_max_price"] = max(0, min(1_000_000, _to_int(s.get("sniper_max_price"), 1500)))
+    s["sniper_only_delivery"] = _to_bool(s.get("sniper_only_delivery", True))
+    s["tg_enabled"] = _to_bool(s.get("tg_enabled", False))
+    s["tg_token"] = str(s.get("tg_token") or "").strip()
+    s["tg_chat_id"] = str(s.get("tg_chat_id") or "").strip()
+    s["tg_min_profit"] = max(0, min(1_000_000, _to_int(s.get("tg_min_profit"), 2000)))
+    s["tg_only_green"] = _to_bool(s.get("tg_only_green", True))
+    s["my_size"] = str(s.get("my_size") or "").strip()[:20]
+    s["my_shoe_size"] = str(s.get("my_shoe_size") or "").strip()[:20]
+    s["buy_budget"] = max(0, min(10_000_000, _to_int(s.get("buy_budget"), 5000)))
 
     mode = str(s.get("engine_mode") or "auto").lower()
     if mode not in ("auto", "browser", "http"):
@@ -153,6 +189,9 @@ def save_settings(data: dict) -> dict:
         "fat_min_profit", "fat_min_roi", "hide_high_fake",
         "pvz_cost", "packaging_cost", "season_enabled", "photo_check_scan",
         "replica_ai_enabled", "replica_ai_strictness", "replica_ai_drop",
+        "folk_queries", "deep_fetch", "deep_fetch_limit", "sniper_enabled", "sniper_interval_sec", "sniper_queries",
+        "sniper_max_price", "sniper_only_delivery", "tg_enabled", "tg_token", "tg_chat_id", "tg_min_profit",
+        "tg_only_green", "my_size", "my_shoe_size", "buy_budget",
     )
     for k in allowed_keys:
         if k in data:
