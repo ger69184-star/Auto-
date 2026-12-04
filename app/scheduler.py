@@ -17,7 +17,7 @@ from app.scanner import filter_to_params, scan_marketplaces
 
 log = logging.getLogger("scheduler")
 
-SCAN_TIMEOUT_SEC = 170.0
+SCAN_TIMEOUT_SEC = 190.0
 STUCK_AFTER_SEC = 240.0  # скан (170 с) + проверка фото и сохранение
 
 STATE = {

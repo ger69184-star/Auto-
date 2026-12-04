@@ -71,6 +71,15 @@ DEMI_RE = re.compile(_W + r"(?:ветровк\w*|олимпийк\w*|анора�
 BOOTS_RE = re.compile(_W + r"(?:ботинк\w*|ботильон\w*|челси|дерби|сапог\w*|boots?|chelsea)(?![a-zа-я])")
 SNEAKERS_RE = re.compile(_W + r"(?:кроссовк\w*|кеды|кед|сникер\w*|sneakers?|trainers?|runners?)(?![a-zа-я])")
 
+# v4.1: длинный рукав (лонгслив, поло/футболка с длинным рукавом) — тёплая вещь, продаётся осенью и зимой,
+# даже если в параметрах площадки стоит «Футболка» / «Поло»
+LONG_SLEEVE_RE = re.compile(r"(?:длинн\w*\s+рукав\w*|лонгслив\w*|long\s*sleeve|рукав\s+длинн\w*|longsleeve)")
+# Поло без «футболки» в заголовке — всесезонная вещь (носят круглый год под джемпер / пиджак)
+POLO_RE = re.compile(_W + r"(?:поло|polo\s+shirt|polo)(?![a-zа-я])")
+_RL_PHRASE_RE = re.compile(r"polo\s+(?:by\s+)?ralph\s+lauren|polo\s+(?:sport|jeans|bear|country|golf|club)|ralph\s+lauren\s+polo")
+_TEE_TITLE_RE = re.compile(_W + r"(?:футболк\w*|тишк\w*|t-shirt|tee)(?![a-zа-я])")
+_SHORT_SLEEVE_RE = re.compile(r"(?:коротк\w*\s+рукав\w*|short\s*sleeve)")
+
 FREEZE_PRICE_MIN = 450  # ниже — копеечная вещь, «заморозкой» не считаем
 
 
@@ -78,9 +87,11 @@ def current_month() -> int:
     return datetime.now().month
 
 
-def classify_profile(title: str, category: str = "", params: str = "") -> str:
-    """Возвращает ключ профиля сезонности или '' (всесезонная вещь: джинсы, рубашки, брюки…)."""
+def classify_profile(title: str, category: str = "", params: str = "", description: str = "") -> str:
+    """Возвращает ключ профиля сезонности или '' (всесезонная вещь: джинсы, рубашки, брюки, поло…)."""
     t = " " + f"{title} {params}".lower().replace("ё", "е") + " "
+    title_l = " " + (title or "").lower().replace("ё", "е") + " "
+    desc_l = (description or "").lower().replace("ё", "е")[:1500]
     is_footwear = category == "footwear" or bool(SNEAKERS_RE.search(t) or BOOTS_RE.search(t))
     if is_footwear:
         if WINTER_RE.search(t):
@@ -94,6 +105,11 @@ def classify_profile(title: str, category: str = "", params: str = "") -> str:
         return ""
     if WINTER_RE.search(t):
         return "winter"
+    # v4.1: длинный рукав в заголовке или описании → тёплая вещь (в декабре — в сезон, а не «несезон»)
+    if LONG_SLEEVE_RE.search(title_l) or LONG_SLEEVE_RE.search(desc_l):
+        return "cold"
+    if POLO_RE.search(_RL_PHRASE_RE.sub(" ", title_l)) and not _TEE_TITLE_RE.search(title_l) and not _SHORT_SLEEVE_RE.search(title_l):
+        return ""
     if SUMMER_RE.search(t):
         return "summer"
     if COLD_RE.search(t):
@@ -118,6 +134,7 @@ def season_info(
     price: int | None = None,
     month: int | None = None,
     enabled: bool = True,
+    description: str = "",
 ) -> dict:
     """
     Статус сезона для лота:
@@ -127,7 +144,7 @@ def season_info(
       freeze: True — «Заморозка денег до …» (несезон и цена выше FREEZE_PRICE_MIN)
     """
     month = month or current_month()
-    key = classify_profile(title, category, params) if enabled else ""
+    key = classify_profile(title, category, params, description) if enabled else ""
     base = {
         "profile": key,
         "profile_label": PROFILES[key]["label"] if key else "всесезонная вещь",

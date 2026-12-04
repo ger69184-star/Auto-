@@ -55,6 +55,7 @@ def defaults() -> dict:
         # v4.0: двухступенчатый парсинг, синонимы, снайпер, Telegram, размер, бюджет выкупа
         "folk_queries": True,
         "deep_fetch": True,
+        "browser_block_media": True,  # v4.1: не грузить картинки/шрифты в браузере при скане
         "deep_fetch_limit": 8,
         "sniper_enabled": False,
         "sniper_interval_sec": 45,
@@ -69,6 +70,7 @@ def defaults() -> dict:
         "my_size": "",
         "my_shoe_size": "",
         "buy_budget": 5000,
+        "my_city": "",  # v4.1: лоты в моём городе — забираю сам, без ПВЗ/пересылки
     }
 
 
@@ -130,6 +132,7 @@ def _normalize(s: dict) -> dict:
     s["replica_ai_drop"] = _to_bool(s.get("replica_ai_drop", True))
     s["folk_queries"] = _to_bool(s.get("folk_queries", True))
     s["deep_fetch"] = _to_bool(s.get("deep_fetch", True))
+    s["browser_block_media"] = _to_bool(s.get("browser_block_media", True))
     s["deep_fetch_limit"] = max(0, min(30, _to_int(s.get("deep_fetch_limit"), 8)))
     s["sniper_enabled"] = _to_bool(s.get("sniper_enabled", False))
     s["sniper_interval_sec"] = max(30, min(600, _to_int(s.get("sniper_interval_sec"), 45)))
@@ -147,6 +150,7 @@ def _normalize(s: dict) -> dict:
     s["my_size"] = str(s.get("my_size") or "").strip()[:20]
     s["my_shoe_size"] = str(s.get("my_shoe_size") or "").strip()[:20]
     s["buy_budget"] = max(0, min(10_000_000, _to_int(s.get("buy_budget"), 5000)))
+    s["my_city"] = str(s.get("my_city") or "").strip()[:60]
 
     mode = str(s.get("engine_mode") or "auto").lower()
     if mode not in ("auto", "browser", "http"):
@@ -191,7 +195,8 @@ def save_settings(data: dict) -> dict:
         "replica_ai_enabled", "replica_ai_strictness", "replica_ai_drop",
         "folk_queries", "deep_fetch", "deep_fetch_limit", "sniper_enabled", "sniper_interval_sec", "sniper_queries",
         "sniper_max_price", "sniper_only_delivery", "tg_enabled", "tg_token", "tg_chat_id", "tg_min_profit",
-        "tg_only_green", "my_size", "my_shoe_size", "buy_budget",
+        "tg_only_green", "my_size", "my_shoe_size", "buy_budget", "my_city",
+        "browser_block_media",
     )
     for k in allowed_keys:
         if k in data:

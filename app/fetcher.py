@@ -233,11 +233,49 @@ def is_genuine_empty_search_html(html: str) -> bool:
     return any(m in low for m in empty_markers)
 
 
+# ---------------------------------------------------------------------------
+# v4.1: общий дедлайн скана — площадки сами останавливаются и отдают то, что успели собрать,
+# вместо «превышено время ожидания» и пустого результата
+# ---------------------------------------------------------------------------
+_SCAN_DEADLINE: list[float] = [0.0]
+
+
+def set_scan_deadline(ts: float) -> None:
+    _SCAN_DEADLINE[0] = float(ts or 0.0)
+
+
+def clear_scan_deadline() -> None:
+    _SCAN_DEADLINE[0] = 0.0
+
+
+def scan_deadline() -> float:
+    return _SCAN_DEADLINE[0]
+
+
+def time_left() -> float:
+    """Секунд до дедлайна текущего скана (inf — дедлайна нет: одиночная догрузка, тесты)."""
+    d = _SCAN_DEADLINE[0]
+    return float("inf") if d <= 0 else d - time.time()
+
+
+def out_of_time(reserve: float = 10.0) -> bool:
+    return time_left() < reserve
+
+
 def human_delay() -> None:
     s = settings.load_settings()
     lo = max(0.6, float(s.get("delay_min", 1.4)))
     hi = max(lo + 0.3, float(s.get("delay_max", 3.0)))
+    # v4.1: ближе к дедлайну скана паузы короче (но не меньше 0.4 с)
+    left = time_left()
+    if left < 45:
+        lo, hi = 0.4, 0.9
     time.sleep(random.uniform(lo, hi))
+
+
+def market_delay() -> None:
+    """Короткая пауза между страницами Юлы/Мешка — у них нет строгого антибота Avito."""
+    time.sleep(random.uniform(0.5, 1.1) if time_left() > 45 else random.uniform(0.25, 0.5))
 
 
 def _create_raw_session(records: list[dict]):
@@ -540,6 +578,9 @@ def market_get(
     Бросает BlockedError при 403/429/503 или антибот-заглушке.
     """
     cfg = settings.load_settings()
+    left = time_left()
+    if left != float("inf"):
+        timeout = int(max(5, min(timeout, left - 3)))
     pool = ProxyPool(cfg.get("proxies") or [])
     retries = max(1, len(pool.available())) if pool else 1
     last_err: Exception | None = None

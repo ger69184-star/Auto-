@@ -26,6 +26,7 @@ from app.matcher import (
     is_junk_listing,
     kw_in,
     normalize_title_for_clone,
+    strip_comparison_mentions,
 )
 
 # Все виды пробелов, которыми площадки разделяют разряды: обычный, NBSP, thin, narrow NBSP, medium math (\u205f) и т.д.
@@ -172,12 +173,13 @@ def enrich_item(item: dict, query: str = "") -> dict:
     title = item.get("title", "") or ""
     desc = item.get("description", "") or ""
     params = item.get("params", "") or ""
-    full_txt = f"{title} {desc} {params}"
 
     cat = item.get("category_hint") or classify_item_type(title, desc, params)
     if cat not in ("clothing", "footwear"):
         cat = classify_item_type(title, desc, params)
-    brand = detect_brand(full_txt) or infer_brand_from_query(full_txt, query)
+    # v4.1: «похоже на Armani, Versace» / «в стиле Stone Island» в описании — сравнение, а не бренд вещи
+    brand_txt = f"{title} {strip_comparison_mentions(desc)} {params}"
+    brand = detect_brand(brand_txt) or infer_brand_from_query(brand_txt, query)
     # Ищем конкретный бренд, а в заголовке нет слова «куртка» (например «Raf Simons Archive SS04») —
     # не выбрасываем вещь как 'other'!
     if cat == "other" and brand:
@@ -251,9 +253,51 @@ _STAGE1_LOCK = threading.Lock()
 _STAGE1: dict = {"total": 0, "rules": {}, "examples": []}
 
 
+# v4.1: почему отсеяно — по площадкам («Мешок: 82 мусора» → цена < 300 ₽ / аксессуар / не тот тип…)
+_JUNK_REASONS: dict[str, dict[str, int]] = {}
+_STAGE1_RULE_LABELS = {"size_run": "размерный ряд", "china": "под заказ / Китай", "bait": "цена-приманка",
+                       "stuffing": "спам брендами", "new_cheap": "«новое» за копейки"}
+
+
+def _junk_group(reason: str) -> str:
+    r = (reason or "").strip()
+    if not r:
+        return "другое"
+    if r.startswith("фейковая/договорная цена"):
+        return "цена < 300 ₽"
+    if r.startswith("реплика/спам"):
+        return "реплика / спам-фраза"
+    if r.startswith("стоп-слово"):
+        return "ваши стоп-слова"
+    if r.startswith("продавец в ЧС"):
+        return "продавец в ЧС"
+    return r.split(" (")[0][:40]
+
+
+def count_junk_reason(source: str, reason: str) -> None:
+    with _STAGE1_LOCK:
+        bucket = _JUNK_REASONS.setdefault(source or "avito", {})
+        g = _junk_group(reason)
+        bucket[g] = bucket.get(g, 0) + 1
+
+
+def junk_reasons_snapshot(source: str | None = None, top: int = 5) -> dict | list:
+    with _STAGE1_LOCK:
+        if source is not None:
+            items = sorted((_JUNK_REASONS.get(source) or {}).items(), key=lambda kv: -kv[1])[:top]
+            return [{"reason": k, "count": v} for k, v in items]
+        return {k: dict(v) for k, v in _JUNK_REASONS.items()}
+
+
+def junk_reasons_reset() -> None:
+    with _STAGE1_LOCK:
+        _JUNK_REASONS.clear()
+
+
 def stage1_reset() -> None:
     with _STAGE1_LOCK:
         _STAGE1.update({"total": 0, "rules": {}, "examples": []})
+        _JUNK_REASONS.clear()
 
 
 def stage1_snapshot() -> dict:
@@ -313,6 +357,7 @@ def enrich_and_filter(
         )
         if junk:
             junk_cnt += 1
+            count_junk_reason(item.get("source") or "", _reason)
             # v4.0: старые «мусорные» правила про реплики тоже показываем как ступень 1 конвейера
             r = (_reason or "").lower()
             if "размерный ряд" in r:
@@ -324,11 +369,13 @@ def enrich_and_filter(
             continue
         if blacklist.is_blocked(item):
             junk_cnt += 1
+            count_junk_reason(item.get("source") or "", "продавец в ЧС")
             continue
         if antifake:
             s1 = stage1_check(item)
             if s1["hit"]:
                 _stage1_count(s1["rule"], item.get("title") or "", s1["text"])
+                count_junk_reason(item.get("source") or "", "антифейк: " + _STAGE1_RULE_LABELS.get(s1["rule"], s1["rule"]))
                 junk_cnt += 1
                 continue
         cat = item.get("category")
@@ -340,6 +387,9 @@ def enrich_and_filter(
             soft_rejects.append(item)
             continue
         clean_out.append(item)
+    if clean_out:
+        for it in soft_rejects:
+            count_junk_reason(it.get("source") or "", "не тот тип вещи / не одежда")
     if not clean_out and soft_rejects:
         # v3.6: по запросу не нашлось вещей нужного типа — раньше скан возвращал пустоту.
         # Теперь отдаём ближайшие совпадения (без мусора и реплик) с пометкой relaxed_match.

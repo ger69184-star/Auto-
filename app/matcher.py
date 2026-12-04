@@ -40,6 +40,14 @@ from app.config import (
     DEFAULT_PVZ_COST,
     FAST_LIQUIDITY_BRANDS,
     HIGH_FAKE_RISK_BRANDS,
+    LIGHT_CAP_BRANDS,
+    LIGHT_CLUB_USED_CAP,
+    LIGHT_POLO_FACTOR,
+    LIGHT_POLO_MARKER_BONUS,
+    LIGHT_POLO_USED_CAP,
+    LIGHT_PREMIUM_BRANDS,
+    LIGHT_TEE_FACTOR,
+    LIGHT_TEE_USED_CAP,
     LINE_RULES,
     MASS_LINE_CEILINGS,
     MATERIAL_RULES,
@@ -56,6 +64,40 @@ _E = r"(?![a-zа-я0-9])"    # правая граница слова
 
 def _norm(text: str) -> str:
     return re.sub(r"\s+", " ", (text or "").lower().replace("ё", "е")).strip()
+
+
+# v4.1: «похоже на Armani, Versace, Lacoste» / «в стиле Stone Island» / «альтернатива CP Company» в описании —
+# это сравнение, а не бренд вещи и не спам брендами. Такие фрагменты вырезаем перед определением бренда.
+_COMPARISON_RE = re.compile(
+    r"(?<![a-zа-я0-9])(?:похож\w*\s+на|в\s+стиле|в\s+духе|по\s+типу|типа|как\s+у|как|альтернатив\w*(?:\s+(?:для|дорогому|дорогим))?|"
+    r"аналог\w*|не\s+хуже(?:\s+чем)?|вместо|напоминает|смотрится\s+как|для\s+любителей|для\s+ценителей|стилистик\w*|"
+    r"вдохновлен\w*|inspired\s+by|style\s+of|like)\s+",
+    re.IGNORECASE,
+)
+_SENT_END_RE = re.compile(r"[.!?;\n]|\s-\s|\s—\s")
+_SHORT_COMPARISON = ("как", "типа", "like")
+
+
+def strip_comparison_mentions(text: str) -> str:
+    """Убирает из текста сравнения с брендами («похоже на X, Y» до конца фразы). Без брендов текст не трогаем."""
+    if not text or not _COMPARISON_RE.search(text):
+        return text or ""
+    out: list[str] = []
+    pos = 0
+    for m in _COMPARISON_RE.finditer(text):
+        if m.start() < pos:
+            continue
+        tail = text[m.end():m.end() + 140]
+        end_m = _SENT_END_RE.search(tail)
+        seg = tail[: end_m.start()] if end_m else tail
+        marker = re.sub(r"\s+", " ", m.group(0).strip().lower())
+        probe = " ".join(seg.split()[:3]) if marker in _SHORT_COMPARISON else seg
+        if not probe.strip() or not detect_brand(probe):
+            continue
+        out.append(text[pos:m.start()])
+        pos = m.end() + len(seg)
+    out.append(text[pos:])
+    return " ".join(x for x in out if x).strip()
 
 
 # ---------------------------------------------------------------------------
@@ -587,13 +629,34 @@ def detect_slang(text: str) -> list[tuple[str, str]]:
     return out
 
 
+# v4.1: один общий регэксп по всем алиасам (длинные — первыми) вместо ~1000 отдельных search() на лот
+_ALIAS_ORDER = [alias.strip().lower().replace("ё", "е") for alias, _ in sorted(BRAND_ALIASES.items(), key=lambda kv: -len(kv[0])) if alias.strip()]
+_ALIAS_TO_BRAND = {}
+for _al in _ALIAS_ORDER:
+    _ALIAS_TO_BRAND.setdefault(_al, BRAND_ALIASES.get(_al) or next(v for k, v in BRAND_ALIASES.items() if k.strip().lower().replace("ё", "е") == _al))
+_ALIAS_RANK = {a: i for i, a in enumerate(_ALIAS_ORDER)}
+_ALL_ALIASES_RE = re.compile(_B + "(?:" + "|".join(re.escape(a) for a in _ALIAS_ORDER) + ")" + _E)
+_KNOWN_CANON = set(BRAND_ALIASES.values())
+
+
+def brand_alias_matches(text_norm: str) -> list[tuple[int, int, str]]:
+    """Все непересекающиеся вхождения алиасов брендов: (начало, конец, канонический бренд)."""
+    return [(m.start(), m.end(), _ALIAS_TO_BRAND[m.group(0)]) for m in _ALL_ALIASES_RE.finditer(text_norm)
+            if m.group(0) in _ALIAS_TO_BRAND]
+
+
 def detect_brand(text: str) -> str:
     t = " " + _norm(text) + " "
     for pat, canonical in _PRIORITY_BRAND_RULES:
-        if canonical in BRAND_EST_RESALE or canonical in set(BRAND_ALIASES.values()):
+        if canonical in BRAND_EST_RESALE or canonical in _KNOWN_CANON:
             if pat.search(t):
                 return canonical
-    for pat, canonical in _SORTED_BRAND_PATTERNS:
+    found = [m.group(0) for m in _ALL_ALIASES_RE.finditer(t)]
+    if found:
+        best = min(found, key=lambda a: _ALIAS_RANK.get(a, 10**6))  # самый длинный алиас, как раньше
+        if best in _ALIAS_TO_BRAND:
+            return _ALIAS_TO_BRAND[best]
+    for pat, canonical in _SORTED_BRAND_PATTERNS:  # страховка (не должна срабатывать)
         if pat.search(t):
             return canonical
     # v3.5: сленг незнающих продавцов («кофта с очками», «толстовка с акулой», «стоник»)
@@ -1075,6 +1138,94 @@ def _assess_condition_raw(
 # ---------------------------------------------------------------------------
 # Экономика: тип вещи, линейка, материал, площадка покупки, аукцион
 # ---------------------------------------------------------------------------
+# v4.1: «лёгкие» категории — футболка / поло / клубный мерч (реальные медианы Avito б/у, а не ×0.5 от куртки)
+LONG_SLEEVE_RE = re.compile(r"(?:длинн\w*\s+рукав\w*|лонгслив\w*|long\s*sleeve|рукав\s+длинн\w*|longsleeve|l/s(?![a-z]))")
+_RL_PHRASE_RE = re.compile(r"polo\s+(?:by\s+)?ralph\s+lauren|polo\s+(?:sport|jeans|bear|country|golf|club)|ralph\s+lauren\s+polo|(?<![a-z])polo\s+rl(?![a-z])")
+_POLO_RE = re.compile(_B + r"(?:поло|polo\s+shirt|polo\s+tee|polo)" + _E)
+_TEE_RE = re.compile(_B + r"(?:футболк\w*|тишк\w*|майк(?:а|и|у|ой)?|t-shirt|tshirt|tee|tees)" + _E)
+_POLO_MARKERS_RE = re.compile(
+    _B + r"(?:vintage|винтаж\w*|made\s+in\s+france|сделано\s+во\s+франции|произведено\s+во\s+франции|chemise\s+lacoste|rrl|"
+    r"devanlay|90-?х|90s|80-?х|80s)" + _E
+)
+CLUB_MERCH_RE = re.compile(
+    _B + r"(?:зенит\w*|спартак\w*|цска|динамо|локомотив\w*|барселон\w*|реал(?:\s+мадрид)?|арсенал\w*|челси|ювентус\w*|"
+    r"бавари\w*|ливерпул\w*|манчестер\w*|fc|фк|fcb|zenit|spartak|cska|arsenal|chelsea|barcelona|barca|real\s+madrid|juventus|"
+    r"bayern|liverpool|manchester\s+(?:united|city))" + _E
+)
+_CLUB_ITEM_RE = re.compile(_B + r"(?:футболк\w*|поло|джерси|jersey|форм[аыу]|игров\w*\s+футболк\w*|t-shirt|tee)" + _E)
+
+
+def light_category_profile(brand: str, title: str, description: str = "", category: str = "") -> dict | None:
+    """
+    v4.1: футболка / поло / клубный мерч. Возвращает {kind, factor, cap, bonus, tag, note} или None.
+      * футболка — 0.42 медианы бренда (лакшери/архив — 0.50), б/у потолок ~2 600 ₽ у масс-брендов;
+      * поло — 0.50 (длинный рукав 0.55), б/у потолок ~3 200 ₽; vintage / made in France / chemise / RRL ×1.25;
+      * клубный мерч (Зенит, Спартак, Барселона, FC…) — б/у потолок ~2 400 ₽.
+    """
+    if category == "footwear":
+        return None
+    t = " " + _norm(title) + " "
+    if _item_subtype_multiplier(title, category) not in (0.66, 0.50, 0.90):
+        return None  # куртка / худи / свитер «поло» — это уже не лёгкая категория
+    t_type = _RL_PHRASE_RE.sub(" ", t)
+    long_sleeve = bool(LONG_SLEEVE_RE.search(t))
+    is_polo = bool(_POLO_RE.search(t_type))
+    is_tee = bool(_TEE_RE.search(t)) and not long_sleeve
+    club = bool(CLUB_MERCH_RE.search(t) and (_CLUB_ITEM_RE.search(t) or is_tee or is_polo))
+    if not (is_polo or is_tee or club):
+        return None
+    premium = brand in LIGHT_PREMIUM_BRANDS
+    if is_polo:
+        kind = "polo"
+        factor = 0.66 if premium else (0.55 if long_sleeve else LIGHT_POLO_FACTOR)
+        cap = LIGHT_POLO_USED_CAP if (brand in LIGHT_CAP_BRANDS and not premium) else None
+    elif is_tee:
+        kind = "tee"
+        factor = 0.50 if premium else LIGHT_TEE_FACTOR
+        cap = LIGHT_TEE_USED_CAP if (brand in LIGHT_CAP_BRANDS and not premium) else None
+    else:
+        kind = "club"
+        factor = LIGHT_TEE_FACTOR
+        cap = None
+    bonus = 1.0
+    marker = ""
+    if kind == "polo":
+        mm = _POLO_MARKERS_RE.search(" " + _norm(f"{title} {description}") + " ")
+        if mm:
+            bonus = LIGHT_POLO_MARKER_BONUS
+            marker = mm.group(0).strip()
+    if club and not premium:
+        kind = "club" if kind == "tee" or kind == "club" else kind
+        cap = min(cap or LIGHT_CLUB_USED_CAP, LIGHT_CLUB_USED_CAP)
+    if cap and bonus > 1.0:
+        cap = int(cap * bonus)
+    label = {"tee": "футболка", "polo": "поло", "club": "клубный мерч"}[kind]
+    tag = f"{label}: ×{factor:.2f} к медиане бренда" + (f" · «{marker}» ×{bonus:.2f}" if marker else "")
+    note = f"Б/у {label} {brand or 'масс-бренда'} — реальный потолок ~{cap:,} ₽".replace(",", " ") if cap else ""
+    return {"kind": kind, "factor": factor, "cap": cap, "bonus": bonus, "tag": tag, "note": note, "club": club,
+            "long_sleeve": long_sleeve}
+
+
+# v4.1: износ обуви — резерв на чистку/реставрацию
+FOOTWEAR_WEAR_RE = re.compile(
+    _B + r"(?:пожелтел\w*|желтизн\w*|залом\w*|потертост\w*|потёртост\w*|потерт\w*|потёрт\w*|требу\w*\s+чистк\w*|"
+    r"нужна\s+чистка|под\s+чистку|стерт\w*\s+подошв\w*|стёрт\w*\s+подошв\w*|отклеил\w*|подклеить|сбит\w*\s+носк\w*|"
+    r"сбиты\w*|разошл\w*\s+шов|задник\w*\s+стерт\w*)" + _E
+)
+
+
+def footwear_wear_reserve(title: str, description: str, condition: dict) -> int:
+    """Минимальный резерв на уход за ношеной обувью: 500 ₽ (один признак) / 700 ₽ (оценка ≤ 6.5 и износ в тексте)."""
+    score = condition.get("score_10")
+    low = score is not None and float(score) <= 6.5
+    wear = bool(FOOTWEAR_WEAR_RE.search(_norm(f"{title} {description}")))
+    if low and wear:
+        return 700
+    if low or wear:
+        return 500
+    return 0
+
+
 def _item_subtype_multiplier(title: str, category: str) -> float:
     """Корректирует базовый чек бренда под конкретный вид вещи (пуховик != футболка!)."""
     t = " " + _norm(title) + " "
@@ -1204,6 +1355,7 @@ def evaluate_resale_economics(
     season: dict | None = None,
     pvz_cost: int | None = None,
     packaging_cost: int | None = None,
+    local_pickup: bool = False,
 ) -> dict:
     """
     Точный расчёт рыночной цены с учётом типа вещи, линейки, материала и состояния,
@@ -1214,12 +1366,26 @@ def evaluate_resale_economics(
     subtype_mult = _item_subtype_multiplier(title, category)
     cond_mult = float(condition.get("mult", 1.0))
     value_mult, value_tags = value_adjustments(brand or "", title, description, category)
+    # v4.1: калибровка лёгких категорий (футболка 0.42 / поло 0.50 / клубный мерч) + потолки б/у
+    light = light_category_profile(brand or "", title, description, category)
+    light_bonus = 1.0
+    if light:
+        subtype_mult = light["factor"]
+        light_bonus = light["bonus"]
+        value_tags = list(value_tags) + [light["tag"]]
 
     market_est: int | None = None
     mass_ceiling_note = ""
     if base_brand_price:
-        raw_est = base_brand_price * subtype_mult * cond_mult * value_mult
+        raw_est = base_brand_price * subtype_mult * cond_mult * value_mult * light_bonus
         market_est = max(1000, int(round(raw_est / 100.0) * 100))
+        if light and light.get("cap"):
+            score10 = condition.get("score_10")
+            used = condition.get("grade") != "new_tag" and (score10 is None or float(score10) <= 8)
+            cap_eff = int(light["cap"] * (1.0 if used else 1.35))
+            if market_est > cap_eff:
+                market_est = max(1000, int(round(cap_eff / 100.0) * 100))
+                mass_ceiling_note = light["note"] if used else light["note"].replace("Б/у", "Новая")
         # v3.5: массовые бюджетные линейки упираются в «потолок», сколько бы ни стоил бренд
         for label, cap, note in MASS_LINE_CEILINGS:
             if label in value_tags:
@@ -1233,10 +1399,18 @@ def evaluate_resale_economics(
     is_auto_target = not (user_target_price and user_target_price > 0) and (target is not None)
 
     prep_cost = int(user_prep_cost) if user_prep_cost is not None else int(condition.get("prep_cost", 0))
+    wear_reserve = 0
+    if category == "footwear" and user_prep_cost is None:
+        # v4.1: пожелтела / заломы / потёртости / оценка ≤ 6.5 — закладываем 500–700 ₽ на чистку и реставрацию
+        wear_reserve = footwear_wear_reserve(title, description, condition)
+        prep_cost = max(prep_cost, wear_reserve)
     ship = int(ship_cost) if ship_cost is not None else source_ship_cost(source)
     # v3.5: полная экономика — входящая доставка до ПВЗ (если у площадки нет своей пересылки) + упаковка
     pvz = max(0, int(pvz_cost if pvz_cost is not None else DEFAULT_PVZ_COST))
     packaging = max(0, int(packaging_cost if packaging_cost is not None else DEFAULT_PACKAGING_COST))
+    if local_pickup:
+        # v4.1: лот в «моём городе» — забираю сам: ни пересылки площадки, ни ПВЗ
+        ship, pvz = 0, 0
     inbound = ship if ship > 0 else pvz
 
     # Аукцион: текущая ставка — не финальная цена. Оцениваем реалистичный выкуп.
@@ -1355,6 +1529,9 @@ def evaluate_resale_economics(
         "inbound_cost": inbound,
         "packaging_cost": packaging,
         "mass_ceiling_note": mass_ceiling_note,
+        "light_kind": (light or {}).get("kind") or "",
+        "wear_reserve": wear_reserve,
+        "local_pickup": bool(local_pickup),
         "season_status": season.get("status") or "all",
         "season_tag": season.get("tag") or "",
         "season_note": season.get("note") or "",
@@ -1665,14 +1842,16 @@ def full_assessment(
         seller_type=listing.get("seller_type") or "",
     )
     cat = listing.get("category") or classify_item_type(title, desc, params)
-    brand = listing.get("brand") or detect_brand(f"{title} {desc}")
+    brand = listing.get("brand") or detect_brand(f"{title} {strip_comparison_mentions(desc)}")
     src = listing.get("source") or "avito"
     cfg = cfg or {}
     season = season_mod.season_info(
         title, cat, params, price=listing.get("price"),
         month=cfg.get("season_month_override") or None,
         enabled=bool(cfg.get("season_enabled", True)),
+        description=desc,
     )
+    local = is_local_listing(listing.get("location") or "", cfg.get("my_city") or "")
     size = listing.get("size") or extract_size(title, desc, params)
     econ = evaluate_resale_economics(
         brand=brand,
@@ -1693,6 +1872,7 @@ def full_assessment(
         season=season,
         pvz_cost=_cfg_int(cfg, "pvz_cost", DEFAULT_PVZ_COST),
         packaging_cost=_cfg_int(cfg, "packaging_cost", DEFAULT_PACKAGING_COST),
+        local_pickup=local,
     )
     # «Новое» с признаками носки — оценку подделки считаем по фактическому б/у
     auth = assess_authenticity(listing, econ, brand=brand, cond_grade=cond.get("grade", ""))
@@ -1733,6 +1913,21 @@ def full_assessment(
         "verdict": verdict,
         "ai": ai,
     }
+
+
+def _city_key(s: str) -> str:
+    s = _norm(s)
+    s = re.sub(r"^(?:г\.|г |город |пгт |пос\. |с\. |д\. )", "", s)
+    return re.sub(r"[^a-zа-я0-9 \-]", " ", s).split(",")[0].strip()
+
+
+def is_local_listing(location: str, my_city: str) -> bool:
+    """v4.1: лот в «моём городе» (Настройки → my_city) — «Новозыбков», «г. Новозыбков, ул. Ленина» и т.п."""
+    city = _city_key(my_city)
+    if len(city) < 3 or not location:
+        return False
+    loc = " " + re.sub(r"[^a-zа-я0-9\-]+", " ", _norm(location)) + " "
+    return bool(re.search(_B + re.escape(city).replace(r"\ ", r"\s+") + _E, loc))
 
 
 def _cfg_int(cfg: dict, key: str, default: int) -> int:
@@ -1904,7 +2099,7 @@ def is_junk_listing(
     if TITLE_JUNK_RE.search(title_norm):
         return True, "упаковка/фурнитура/скупка"
 
-    cleaned_text = _strip_safe_negations(_norm(f"{title} {desc}"))
+    cleaned_text = _strip_safe_negations(_norm(f"{title} {strip_comparison_mentions(desc)}"))
 
     rep = replica_hit(cleaned_text)
     if rep:

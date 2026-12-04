@@ -7,6 +7,7 @@
 import csv
 import io
 import json
+import pickle
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -489,7 +490,42 @@ def _resolve_condition(d: dict) -> dict:
     return auto_cond
 
 
-def _hydrate_listing(row: sqlite3.Row | dict, commission_pct: float = 7.0, cfg: dict | None = None) -> dict:
+# v4.1: кэш гидратации — полная оценка лота (состояние, экономика, ИИ, сезон) считается ~1.5 мс, а лента
+# перерисовывается после каждого действия. Ключ — все поля строки + настройки + комиссия + текущий месяц,
+# поэтому любое изменение лота/настроек автоматически даёт пересчёт.
+_HYDRATE_CACHE: dict = {}
+_HYDRATE_CACHE_MAX = 6000
+
+
+def _cfg_signature(cfg: dict | None) -> str:
+    try:
+        return json.dumps(cfg or {}, sort_keys=True, ensure_ascii=False, default=str)
+    except Exception:  # noqa: BLE001
+        return repr(cfg)
+
+
+def _hydrate_listing(row: sqlite3.Row | dict, commission_pct: float = 7.0, cfg: dict | None = None,
+                     cfg_sig: str | None = None) -> dict:
+    try:
+        key = (tuple(row) if isinstance(row, sqlite3.Row) else tuple(sorted((k, repr(v)) for k, v in dict(row).items())),
+               float(commission_pct), cfg_sig if cfg_sig is not None else _cfg_signature(cfg), datetime.now().strftime("%Y-%m"))
+        hit = _HYDRATE_CACHE.get(key)
+    except Exception:  # noqa: BLE001
+        key, hit = None, None
+    if hit is not None:
+        return pickle.loads(hit)  # независимая копия (в ~5 раз быстрее deepcopy)
+    d = _hydrate_listing_raw(row, commission_pct, cfg)
+    if key is not None:
+        if len(_HYDRATE_CACHE) >= _HYDRATE_CACHE_MAX:
+            _HYDRATE_CACHE.clear()
+        try:
+            _HYDRATE_CACHE[key] = pickle.dumps(d, protocol=pickle.HIGHEST_PROTOCOL)
+        except Exception:  # noqa: BLE001
+            pass
+    return d
+
+
+def _hydrate_listing_raw(row: sqlite3.Row | dict, commission_pct: float = 7.0, cfg: dict | None = None) -> dict:
     d = dict(row)
     d["reasons"] = _parse_json(d.get("reasons"))
     d["nuances"] = _parse_json(d.get("nuances"))
@@ -782,6 +818,17 @@ def get_listing(lid: int, commission_pct: float = 7.0) -> dict | None:
         conn.close()
 
 
+def _is_saved_row(r) -> bool:
+    try:
+        return bool(r["favorite"]) or (r["status"] or "new") in PROTECTED_STATUSES
+    except (IndexError, KeyError):
+        return False
+
+
+def _is_saved(x: dict) -> bool:
+    return bool(x.get("favorite")) or (x.get("status") or "new") in PROTECTED_STATUSES
+
+
 def list_listings(
     status: str | None = None,
     category: str | None = None,
@@ -867,8 +914,10 @@ def list_listings(
 
         rows = conn.execute(sql, params).fetchall()
         if banned_any:
-            rows = [r for r in rows if not blacklist.is_blocked(dict(r))]
-        out = [_hydrate_listing(r, commission_pct, cfg) for r in rows]
+            # v4.1: ⭐ «На выкуп» не прячем даже у забаненного продавца — пользователь сам его сохранил
+            rows = [r for r in rows if _is_saved_row(r) or not blacklist.is_blocked(dict(r))]
+        sig = _cfg_signature(cfg)
+        out = [_hydrate_listing(r, commission_pct, cfg, cfg_sig=sig) for r in rows]
 
         # v4.0: фильтр «мой размер» в единой сетке (48 = M, Lacoste 4 = M, 24.5 см = EU 39 …).
         # Лоты без распознанного размера остаются (size_matches → None) — их размер уточняют у продавца.
@@ -889,13 +938,14 @@ def list_listings(
             out = [x for x in out if x.get("is_fat")]
         if hide_fakes:
             # v3.5/3.6: прячем всё «красное»: вердикт ИИ «явная реплика», стоп-фразы, каталожные фото на хайпе
-            out = [x for x in out if x.get("legit") != "red" and x.get("ai_verdict") != "replica"
-                   and not (x.get("fake_level") == "high" and not x.get("ai_verdict"))]
+            # v4.1: кроме сохранённых пользователем (⭐ «На выкуп», Закуп / Слежу / Оригинал) — они не «исчезают» после скана
+            out = [x for x in out if _is_saved(x) or (x.get("legit") != "red" and x.get("ai_verdict") != "replica"
+                   and not (x.get("fake_level") == "high" and not x.get("ai_verdict")))]
         if ai_verdict in ("replica", "check", "original"):
             out = [x for x in out if x.get("ai_verdict") == ai_verdict]
         elif auto_hide_replicas and not favorite:
             # v4.0: копии одного снимка у других продавцов (dup_of) тоже скрыты — в ленте остаётся самый ранний
-            out = [x for x in out if x.get("ai_verdict") != "replica" and not x.get("dup_of")]
+            out = [x for x in out if _is_saved(x) or (x.get("ai_verdict") != "replica" and not x.get("dup_of"))]
 
         if sort == "profit":
             out.sort(key=lambda x: (x.get("est_profit") is not None, x.get("est_profit") or -999999), reverse=True)
@@ -1123,15 +1173,48 @@ def delete_listings_by_seller(seller: str, seller_id: str = "") -> int:
         conn.close()
 
 
-def clear_listings(status: str | None = None) -> int:
+# v4.1: лоты, которые пользователь сохранил руками — «🗑️ Очистить ленту» их больше не стирает
+PROTECTED_STATUSES = ("bought", "watch", "authentic", "sold")
+
+
+def clear_listings(status: str | None = None, keep_saved: bool = True) -> int:
+    """
+    Очистка ленты. По умолчанию НЕ трогает ⭐ «На выкуп» (favorite=1) и лоты со статусами
+    «🛒 Закуп / 👀 Слежу / ✅ Оригинал / 💸 Продано» — раньше они пропадали вместе с лентой.
+    """
     conn = _connect()
     try:
+        guard = ""
+        params: list = []
+        if keep_saved:
+            guard = (" AND COALESCE(favorite, 0) = 0 AND COALESCE(status, 'new') NOT IN ("
+                     + ",".join("?" * len(PROTECTED_STATUSES)) + ")")
         if status:
-            cur = conn.execute("DELETE FROM listings WHERE status = ?", (status,))
+            if keep_saved and status in PROTECTED_STATUSES:
+                guard = " AND COALESCE(favorite, 0) = 0"  # явная очистка статуса — но ⭐ «На выкуп» не трогаем
+            else:
+                params.extend(PROTECTED_STATUSES if keep_saved else ())
+            cur = conn.execute("DELETE FROM listings WHERE status = ?" + guard, (status, *params))
         else:
-            cur = conn.execute("DELETE FROM listings")
+            params.extend(PROTECTED_STATUSES if keep_saved else ())
+            cur = conn.execute("DELETE FROM listings WHERE 1=1" + guard, params)
         conn.commit()
+        _HYDRATE_CACHE.clear()
         return cur.rowcount
+    finally:
+        conn.close()
+
+
+def count_saved_listings() -> int:
+    """Сколько лотов пользователь сохранил руками (⭐ «На выкуп» или статус Закуп / Слежу / Оригинал / Продано)."""
+    conn = _connect()
+    try:
+        row = conn.execute(
+            "SELECT COUNT(*) AS c FROM listings WHERE COALESCE(favorite, 0) = 1 OR COALESCE(status, 'new') IN ("
+            + ",".join("?" * len(PROTECTED_STATUSES)) + ")",
+            PROTECTED_STATUSES,
+        ).fetchone()
+        return int(row["c"])
     finally:
         conn.close()
 

@@ -1060,3 +1060,230 @@ FAT_DEFAULT_QUERIES = [
     "Rick Owens",
 ]
 
+
+
+# ---------------------------------------------------------------------------
+# v4.1: расширенный словарь брендов (casual / terrace / outdoor / workwear / обувь / люкс)
+# (бренд, алиасы латиницей и кириллицей, базовая медиана перепродажи «средней» вещи, ₽)
+# Добавляем только отсутствующие алиасы/цены — существующие значения не трогаем.
+# ---------------------------------------------------------------------------
+_V41_BRANDS: tuple[tuple[str, tuple[str, ...], int], ...] = (
+    # британский casual / terrace
+    ("Lyle & Scott", ("lyle scott", "lyle and scott", "lyle&scott", "лайл скотт", "лайл энд скотт", "лайл и скотт", "лайл"), 5200),
+    ("Ben Sherman", ("ben sherman", "бен шерман"), 4200),
+    ("Pretty Green", ("pretty green", "претти грин"), 4500),
+    ("Henri Lloyd", ("henri lloyd", "henri-lloyd", "генри ллойд", "хенри ллойд"), 5200),
+    ("Marshall Artist", ("marshall artist", "маршал артист"), 5500),
+    ("Farah", ("farah vintage", "farah", "фара винтаж"), 3500),
+    ("Slazenger", ("slazenger", "слазенджер"), 2600),
+    ("Lonsdale", ("lonsdale", "лонсдейл"), 2400),
+    ("Le Coq Sportif", ("le coq sportif", "ле кок спортиф", "лекок"), 3800),
+    ("Hummel", ("hummel", "хуммель", "хаммел"), 3000),
+    ("Paul Smith", ("paul smith", "пол смит"), 7500),
+    ("Baracuta", ("baracuta", "g9 baracuta", "баракута"), 9000),
+    ("Aquascutum", ("aquascutum", "акваскутум"), 8500),
+    ("Mackintosh", ("mackintosh", "макинтош"), 15000),
+    ("Crombie", ("crombie", "кромби"), 9000),
+    ("Grenfell", ("grenfell", "гренфелл"), 12000),
+    ("Private White V.C.", ("private white", "private white vc", "private white v.c."), 14000),
+    ("Pringle of Scotland", ("pringle of scotland", "pringle", "прингл"), 6500),
+    ("Fila", ("fila vintage", "fila heritage", "фила винтаж", "фила"), 3800),
+    ("Ellesse", ("эллесс", "эллеcсе", "елесе", "эллессе"), 3600),
+    ("Kappa", ("каппа", "kappa kontroll"), 3200),
+    ("Umbro", ("умбро", "umbro vintage"), 3000),
+    ("Sergio Tacchini", ("серджио таккини", "сержио тачини"), 4200),
+    ("Diadora", ("диадора",), 3600),
+    ("Tommy Hilfiger", ("tommy jeans", "tommy", "томми", "томми хилфигер"), 5200),
+    ("Weekend Offender", ("уикенд оффендер",), 4800),
+    # итальянский / европейский sportswear
+    ("Napapijri", ("napapijri", "napapiri", "напапири", "напапиджри", "напапийри", "напапижри"), 6500),
+    ("K-Way", ("k-way", "k way", "кей вей", "кейвей"), 5000),
+    ("North Sails", ("north sails", "норт сейлс"), 4800),
+    ("Colmar", ("colmar", "колмар"), 9000),
+    ("Peuterey", ("peuterey", "пьютери", "пойтерей"), 12000),
+    ("Ciesse Piumini", ("ciesse piumini", "ciesse", "чиесе"), 8000),
+    ("Save the Duck", ("save the duck", "сейв зе дак"), 6500),
+    ("Iceberg", ("iceberg", "iceberg history"), 7000),
+    ("Missoni", ("missoni", "миссони"), 9500),
+    ("MSGM", ("msgm",), 7500),
+    ("Philipp Plein", ("philipp plein", "philip plein", "филипп плейн", "филип плейн"), 9000),
+    ("Dolce & Gabbana", ("dolce & gabbana", "dolce and gabbana", "dolce gabbana", "d&g", "дольче габбана", "дольче"), 14000),
+    ("Balmain", ("balmain", "бальман", "балмейн"), 16000),
+    ("Hermes", ("hermes", "hermès", "гермес", "эрмес"), 30000),
+    ("Chanel", ("chanel", "шанель"), 28000),
+    ("Thom Browne", ("thom browne", "том браун"), 18000),
+    ("Alexander Wang", ("alexander wang", "александр ванг", "александр вонг"), 9000),
+    ("Marcelo Burlon", ("marcelo burlon", "марсело бурлон"), 7000),
+    ("Heron Preston", ("heron preston", "херон престон"), 8000),
+    ("A-Cold-Wall", ("a-cold-wall", "a cold wall", "acw"), 9000),
+    ("Ambush", ("ambush", "амбуш"), 9000),
+    ("Ader Error", ("ader error", "адер эррор"), 7000),
+    ("Brain Dead", ("brain dead", "braindead", "брейн дед"), 6500),
+    ("Aries", ("aries arise", "aries"), 7000),
+    ("Wacko Maria", ("wacko maria", "вако мария"), 12000),
+    ("Mastermind Japan", ("mastermind japan", "mastermind world", "мастермайнд"), 15000),
+    ("Billionaire Boys Club", ("billionaire boys club", "bbc icecream"), 6000),
+    ("Obey", ("obey", "обей"), 3000),
+    ("HUF", ("huf",), 3200),
+    ("Thrasher", ("thrasher", "трешер", "трэшер"), 3000),
+    ("Norse Projects", ("norse projects", "норс проджектс"), 7500),
+    ("Wood Wood", ("wood wood",), 5500),
+    ("Universal Works", ("universal works",), 6500),
+    ("YMC", ("ymc you must create", "ymc"), 6000),
+    ("Superdry", ("superdry", "супердрай"), 3200),
+    ("G-Star Raw", ("g-star raw", "g-star", "gstar", "джи стар"), 4200),
+    ("Replay", ("replay jeans", "реплей джинс"), 4200),
+    ("Wrangler", ("wrangler", "вранглер", "ранглер"), 3200),
+    ("Lee", ("lee jeans", "lee cooper", "ли купер"), 2800),
+    ("Abercrombie & Fitch", ("abercrombie & fitch", "abercrombie", "аберкромби"), 3800),
+    ("Hollister", ("hollister", "холлистер"), 2600),
+    ("Nautica", ("nautica", "наутика"), 3800),
+    ("Schott", ("schott nyc", "schott", "шотт"), 12000),
+    ("Filson", ("filson", "филсон"), 11000),
+    ("Pendleton", ("pendleton", "пендлтон"), 6500),
+    ("Eddie Bauer", ("eddie bauer", "эдди бауэр"), 4800),
+    ("L.L.Bean", ("l.l.bean", "ll bean", "llbean", "l.l. bean"), 5200),
+    ("Penfield", ("penfield", "пенфилд"), 5000),
+    ("Gramicci", ("gramicci", "грамичи"), 5500),
+    ("Stan Ray", ("stan ray", "стэн рэй"), 5000),
+    ("Ben Davis", ("ben davis",), 3800),
+    ("Mitchell & Ness", ("mitchell & ness", "mitchell and ness", "митчелл энд несс"), 5000),
+    ("Russell Athletic", ("russell athletic",), 3000),
+    ("Kangol", ("kangol", "кангол"), 2600),
+    ("Hugo Boss", ("hugo", "boss orange", "boss black", "boss green", "хьюго"), 0),
+    # outdoor / gorp
+    ("Berghaus", ("berghaus", "бергхаус", "бергауз", "бергхауз"), 6500),
+    ("Helly Hansen", ("helly hansen", "хелли хансен", "хели хансен"), 6000),
+    ("Fjallraven", ("fjallraven", "fjällräven", "фьялравен", "фьельравен"), 7500),
+    ("Jack Wolfskin", ("jack wolfskin", "джек вольфскин"), 4500),
+    ("Marmot", ("marmot", "мармот"), 6000),
+    ("Rab", ("rab equipment", "rab microlight", "rab neutrino"), 8500),
+    ("Mountain Hardwear", ("mountain hardwear", "маунтин хардвеар"), 7500),
+    ("Montbell", ("montbell", "mont-bell", "монбел"), 7500),
+    ("Peak Performance", ("peak performance", "пик перформанс"), 6500),
+    ("Musto", ("musto", "мусто"), 6500),
+    ("Kathmandu", ("kathmandu",), 4000),
+    # обувь
+    ("Ecco", ("ecco", "экко"), 4500),
+    ("Sorel", ("sorel", "сорел"), 5500),
+    ("Caterpillar", ("caterpillar", "cat footwear", "катерпиллер"), 4200),
+    ("Grenson", ("grenson", "гренсон"), 12000),
+    ("Loake", ("loake", "лоак"), 9000),
+    ("Tricker's", ("tricker's", "trickers", "трикерс"), 16000),
+    ("Alden", ("alden", "олден"), 22000),
+    ("Sebago", ("sebago", "себаго"), 5500),
+    ("Sperry", ("sperry", "сперри"), 3500),
+    ("Moon Boot", ("moon boot", "moonboot", "мун бут", "мунбуты"), 5500),
+    ("Hunter", ("hunter boots", "hunter original"), 4500),
+    ("Lowa", ("lowa", "лова"), 9000),
+    ("Meindl", ("meindl", "майндл"), 9500),
+    ("Brooks Brothers", ("brooks brothers", "брукс бразерс"), 5500),
+    ("Brooks", ("brooks running", "brooks ghost", "brooks glycerin", "брукс"), 5500),
+    ("Lacoste", ("лакоста", "lacoste live", "chemise lacoste"), 0),
+    ("Fred Perry", ("фред перри", "fred perry reissues"), 0),
+    ("Barbour", ("барбур", "barbour international", "барбор"), 0),
+    ("Ralph Lauren", ("ральф лорен", "ральф лоран", "polo by ralph lauren"), 0),
+)
+
+for _canon, _aliases, _price in _V41_BRANDS:
+    BRAND_ALIASES.setdefault(_canon.lower(), _canon)
+    for _a in _aliases:
+        BRAND_ALIASES.setdefault(_a.lower(), _canon)
+    if _price and _canon not in BRAND_EST_RESALE:
+        BRAND_EST_RESALE[_canon] = _price
+
+# Бренды, которые раньше распознавались, но без медианы — теперь с ориентиром цены
+for _canon, _price in {
+    "Auralee": 14000, "Bally": 9000, "Beams": 6000, "Blundstone": 8000, "Bogner": 12000, "Camper": 5000,
+    "Camperlab": 8000, "Champion": 3200, "Church's": 18000, "Comoli": 18000, "Corteiz": 7000,
+    "Crockett & Jones": 20000, "Danner": 12000, "Denim Tears": 12000, "Dime": 5500, "Edwin": 5000,
+    "Engineered Garments": 12000, "Eytys": 9000, "Goldwin": 12000, "Hackett": 5500, "Karhu": 5000,
+    "Keen": 4500, "La Sportiva": 8000, "Mackage": 22000, "Maharishi": 9000, "Maje": 6000, "Merrell": 4500,
+    "Moschino": 8000, "Nigel Cabourn": 15000, "Noah": 8000, "Nudie Jeans": 5000, "Peaceful Hooligan": 4500,
+    "Polar Skate Co.": 5000, "Salewa": 6000, "Sandro": 6000, "Scarpa": 8000, "Sp5der": 9000,
+    "Toga Virilis": 14000, "Trapstar": 6500, "Veja": 5000, "White Mountaineering": 12000,
+    "Ellesse": 3600, "Fila": 3800, "Kappa": 3200, "Umbro": 3000, "Sergio Tacchini": 4200, "Diadora": 3600,
+    "Weekend Offender": 4800, "Lyle & Scott": 5200,
+}.items():
+    if _canon in set(BRAND_ALIASES.values()):
+        BRAND_EST_RESALE.setdefault(_canon, _price)
+
+# Кириллические эквиваленты для «расширить кириллицей»
+for _lat, _cyr in {
+    "lyle & scott": "лайл скотт", "ben sherman": "бен шерман", "napapijri": "напапири", "berghaus": "бергхаус",
+    "ellesse": "эллесс", "fila": "фила", "tommy hilfiger": "томми хилфигер", "helly hansen": "хелли хансен",
+    "fjallraven": "фьялравен", "paul smith": "пол смит", "pretty green": "претти грин", "henri lloyd": "генри ллойд",
+    "dickies": "дикис", "carhartt": "кархарт",
+}.items():
+    BRAND_CYRILLIC_EQUIV.setdefault(_lat, _cyr)
+
+FAST_LIQUIDITY_BRANDS.update({"Tommy Hilfiger", "Napapijri", "Lyle & Scott", "Ellesse", "Helly Hansen", "Fjallraven"})
+NICHE_ARCHIVE_BRANDS.update({"Wacko Maria", "Mastermind Japan", "Thom Browne", "Comoli", "Auralee"})
+
+# v4.1: casual drip — дешёвый ликвидный casual (закуп ≤ 1 200 ₽), который улетает за неделю
+CASUAL_DRIP_BRANDS = (
+    "Barbour", "Fred Perry", "Lyle & Scott", "Lacoste", "Ben Sherman", "Napapijri", "Berghaus", "Ellesse",
+    "Fila", "Tommy Hilfiger", "Carhartt", "Dickies", "Nike", "Adidas",
+)
+CASUAL_DRIP_MAX_BUY = 1200
+CASUAL_DRIP_QUERIES = [
+    "Barbour", "Fred Perry", "Lyle & Scott", "Lacoste", "Ben Sherman", "Napapijri", "Berghaus", "Ellesse",
+    "Fila Vintage", "Tommy Hilfiger", "Carhartt", "Dickies", "Nike винтаж", "Adidas Originals",
+]
+for _q in ("Barbour куртка", "Fred Perry поло", "Lyle & Scott свитшот", "Lacoste поло", "Napapijri анорак"):
+    if _q not in DEFAULT_CLOTHING_QUERIES:
+        DEFAULT_CLOTHING_QUERIES.append(_q)
+for _q in CASUAL_DRIP_QUERIES:
+    if _q not in FAT_DEFAULT_QUERIES:
+        FAT_DEFAULT_QUERIES.append(_q)
+
+# v4.1: «народные» запросы и сленг для casual-брендов
+BRAND_FOLK_QUERIES.update({
+    "Lyle & Scott": ("кофта с орлом", "свитшот с птичкой", "лайл скотт"),
+    "Fred Perry": ("поло с венком", "фред перри"),
+    "Barbour": ("куртка барбур", "футболка барбур", "barbour international"),
+    "Napapijri": ("анорак напапири", "напапири"),
+    "Lacoste": ("поло с крокодилом", "лакост"),
+    "Ralph Lauren": ("поло с лошадкой", "ральф лорен"),
+})
+FOLK_QUERY_ALIASES.update({
+    "lyle scott": "Lyle & Scott", "lyle and scott": "Lyle & Scott", "fred perry": "Fred Perry", "barbour": "Barbour",
+    "napapijri": "Napapijri", "lacoste": "Lacoste", "polo ralph lauren": "Ralph Lauren", "ralph lauren": "Ralph Lauren",
+})
+SLANG_BRAND_HINTS = SLANG_BRAND_HINTS + (
+    (r"(?:кофт\w*|свитшот\w*|джемпер\w*|свитер\w*|поло|футболк\w*|олимпийк\w*)\s+(?:с|со)\s+(?:орлом|орлом\s+на\s+груди|птичкой|птицей)", "Lyle & Scott", "«кофта с орлом»"),
+    (r"(?:поло|футболк\w*|олимпийк\w*|свитер\w*|джемпер\w*)\s+(?:с|со)\s+(?:венком|лавровым\s+венком|колоском)", "Fred Perry", "«поло с венком»"),
+    (r"(?:поло|футболк\w*|кофт\w*|свитер\w*|джемпер\w*)\s+(?:с|со)\s+(?:крокодилом|крокодильчиком|аллигатором)", "Lacoste", "«поло с крокодилом»"),
+    (r"(?:поло|рубашк\w*|свитер\w*|джемпер\w*)\s+(?:с|со)\s+(?:лошадкой|лошадью|всадником|игроком\s+в\s+поло)", "Ralph Lauren", "«поло с лошадкой»"),
+    (r"(?<![а-я])(?:напапири|напапиджри|напапийри)(?![а-я])", "Napapijri", "«напапири»"),
+)
+
+# v4.1: калибровка «лёгких» категорий (футболка / поло) и потолки б/у
+LIGHT_PREMIUM_BRANDS = {
+    "Rick Owens", "Rick Owens DRKSHDW", "Raf Simons", "Maison Margiela", "MM6 Maison Margiela", "Balenciaga", "BAPE",
+    "Supreme", "Stone Island", "Chrome Hearts", "Vetements", "Comme des Garcons", "Yohji Yamamoto", "Undercover",
+    "Number (N)ine", "Off-White", "Palace", "Gallery Dept.", "Enfants Riches Deprimes", "Denim Tears", "Sp5der",
+    "Prada", "Gucci", "Dior", "Saint Laurent", "Louis Vuitton", "Givenchy", "Moncler", "CP Company", "Helmut Lang",
+    "Kapital", "Visvim", "Celine", "Loewe", "Bottega Veneta", "Amiri", "Fear of God", "Human Made", "Wacko Maria",
+    "Thom Browne", "Junya Watanabe", "Sacai", "Hermes", "Chanel", "Balmain", "Dolce & Gabbana", "Versace", "Burberry",
+}
+LIGHT_CAP_BRANDS = {
+    "Barbour", "Ralph Lauren", "Lacoste", "Fred Perry", "Lyle & Scott", "Nike", "Adidas", "Tommy Hilfiger",
+    "Ben Sherman", "Napapijri", "Berghaus", "Ellesse", "Fila", "Puma", "Reebok", "Champion", "Kappa", "Umbro",
+    "Sergio Tacchini", "Diadora", "Carhartt", "Dickies", "Hackett", "Gant", "Calvin Klein", "Hugo Boss",
+    "Henri Lloyd", "Pretty Green", "Le Coq Sportif", "Hummel", "Lonsdale", "Slazenger", "Farah", "Columbia",
+    "The North Face", "Levi's", "Armani", "Paul & Shark", "Helly Hansen", "Superdry", "Nautica", "North Sails",
+}
+LIGHT_TEE_FACTOR = 0.42
+LIGHT_POLO_FACTOR = 0.50
+LIGHT_TEE_USED_CAP = 2600
+LIGHT_POLO_USED_CAP = 3200
+LIGHT_CLUB_USED_CAP = 2400
+LIGHT_POLO_MARKER_BONUS = 1.25
+
+# v4.1: Ralph Lauren — «городские» и хайповые серии подделывают массово
+AUTH_TAG_HINTS.setdefault(
+    "Ralph Lauren",
+    "бирка ворота: у ретро-серий 2010-х (Chicago / London / Tokyo …) — тёмно-синяя «Polo by Ralph Lauren», "
+    "у современных — сине-жёлтая; боковая бирка ухода с RN 41381, ровная вышивка всадника",
+)

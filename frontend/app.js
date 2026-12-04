@@ -33,6 +33,7 @@ const PRESETS = {
   gorp: { query: "Arc'teryx, The North Face, Salomon, Patagonia", type: "both", max: "16000" },
   casual: { query: "Ralph Lauren, Barbour, Lacoste, Fred Perry", type: "clothing", max: "9500" },
   lux: { query: "Prada, Balenciaga, Loro Piana, Burberry", type: "both", max: "28000" },
+  drip: { query: "Barbour, Fred Perry, Lyle & Scott, Lacoste, Napapijri, Ellesse", type: "clothing", max: "1200" },
 };
 
 const SOURCE_META = {
@@ -438,6 +439,9 @@ function cardHtml(l) {
   const drop = l.price_drop > 0
     ? `<span class="drop-badge" title="Старая цена: ${fmtPrice(l.prev_price)}">📉 −${l.price_drop_pct}%</span>`
     : "";
+  const localBadge = l.local_pickup
+    ? `<span class="drop-badge" title="Лот в вашем городе (Настройки → Мой город): забираете сами, доставка до ПВЗ не учитывается">🏠 Мой город</span>`
+    : "";
 
   let profitBadge = "";
   if (l.est_profit != null) {
@@ -510,6 +514,7 @@ function cardHtml(l) {
       <div class="meta-row">
         <span class="price">${fmtPrice(l.price)}</span>
         ${drop}
+        ${localBadge}
         ${profitBadge}
       </div>
       <div class="meta-row">
@@ -1183,6 +1188,7 @@ function renderScanReport(r) {
         <span class="muted">${esc(engineLabel(v.engine))}</span></div>
       <div>Найдено <b>${v.raw_found ?? 0}</b> · мусор <b>${v.junk_filtered ?? 0}</b> · годных <b>${v.stored ?? v.found ?? 0}</b></div>
       ${v.clones_collapsed ? `<div class="muted">Клонов схлопнуто: ${v.clones_collapsed}</div>` : ""}
+      ${(v.junk_reasons || []).length ? `<div class="muted" title="Почему отсеяно">🧹 ${v.junk_reasons.map((j) => `${esc(j.reason)}: ${j.count}`).join(" · ")}</div>` : ""}
       ${v.blocked ? `<div style="color:var(--yellow)">⚠️ Капча / блок</div>` : ""}
     </div>`).join("");
   const breakdown = srcCards ? `<div class="src-breakdown">${srcCards}</div>` : "";
@@ -1219,23 +1225,48 @@ function renderScanReport(r) {
   box.querySelectorAll("[data-open-id]").forEach((el) => el.addEventListener("click", () => openInspectModal(el.dataset.openId)));
 }
 
-function resetRestrictiveFeedFiltersIfNeeded() {
+function resetRestrictiveFeedFiltersIfNeeded(mode = "normal", itemType = "both") {
   // Чтобы после нового скана другого бренда (например, Raf Simons) старый фильтр ленты не прятал результаты!
-  let changed = false;
-  if (document.getElementById("filter-brand").value !== "") {
-    document.getElementById("filter-brand").value = "";
-    changed = true;
-  }
+  // v4.1: сбрасываем ВСЕ фильтры ленты, которые могли спрятать свежие лоты (площадка, жир, аукционы,
+  // статус, траст, ИИ, состояние, размер, категория) — и говорим, что именно сбросили.
+  const reset = [];
+  const setVal = (id, label, keep = []) => {
+    const el = document.getElementById(id);
+    if (el && el.value !== "" && !keep.includes(el.value)) { el.value = ""; reset.push(label); }
+  };
+  setVal("filter-brand", "бренд");
+  setVal("search", "поиск");
+  setVal("filter-status", "статус");
+  setVal("filter-trust", "траст");
+  setVal("filter-ai", "ИИ");
+  setVal("filter-condition", "состояние");
+  setVal("filter-size", "размер", ["__mine__"]);
   if (onlyDropFeed) {
     onlyDropFeed = false;
     document.getElementById("toggle-drop-feed").classList.remove("active");
-    changed = true;
+    reset.push("снижение цены");
   }
-  if (document.getElementById("search").value.trim() !== "") {
-    document.getElementById("search").value = "";
-    changed = true;
+  if (onlyFatFeed && mode !== "fat") {
+    onlyFatFeed = false;
+    document.getElementById("toggle-fat-feed").classList.remove("active");
+    reset.push("только жир");
   }
-  return changed;
+  if (onlyAuctionFeed) {
+    onlyAuctionFeed = false;
+    document.getElementById("toggle-auction-feed").classList.remove("active");
+    reset.push("аукционы");
+  }
+  if (activeSource) {
+    activeSource = "";
+    document.querySelectorAll("#src-tabs .seg-btn").forEach((b) => b.classList.toggle("active", !b.dataset.src));
+    reset.push("площадка");
+  }
+  if (activeCategory && (itemType === "both" || itemType !== activeCategory)) {
+    activeCategory = "";
+    document.querySelectorAll("#cat-tabs .seg-btn").forEach((b) => b.classList.toggle("active", !b.dataset.cat));
+    reset.push("категория");
+  }
+  return reset;
 }
 
 function selectedSources() {
@@ -1294,7 +1325,10 @@ async function runScan(mode) {
       toast(r.message || "Скан уже выполняется");
     } else {
       renderScanReport(r);
-      if (r.stored > 0) resetRestrictiveFeedFiltersIfNeeded();
+      if (r.stored > 0) {
+        const wasReset = resetRestrictiveFeedFiltersIfNeeded(mode, payload.item_type);
+        if (wasReset.length) setTimeout(() => toast(`Фильтры ленты сброшены (${wasReset.join(", ")}), чтобы показать новые лоты. ⭐ «На выкуп» и статусы сохранены`), 1600);
+      }
       if (mode === "fat") {
         toast(`🔥 Найдено жирных сделок: ${r.fat_count} из ${r.stored} годных`);
         if (document.getElementById("tab-fat").classList.contains("active")) await loadFat();
@@ -1595,12 +1629,12 @@ document.getElementById("export-csv").addEventListener("click", () => {
 
 document.getElementById("clear-feed").addEventListener("click", async () => {
   const st = document.getElementById("filter-status").value;
-  const label = st ? `все объявления со статусом «${STATUS_LABEL[st]}»` : "всю базу объявлений";
-  if (!confirm(`Удалить ${label}?`)) return;
+  const label = st ? `все объявления со статусом «${STATUS_LABEL[st]}»` : "ленту объявлений";
+  if (!confirm(`Удалить ${label}?\n\n⭐ «На выкуп» и лоты со статусами «Закуп / Слежу / Оригинал / Продано» сохранятся.`)) return;
   try {
     const url = st ? `/api/listings?status=${encodeURIComponent(st)}` : "/api/listings";
     const r = await api("DELETE", url);
-    toast(`Удалено объявлений: ${r.deleted}`);
+    toast(`Удалено объявлений: ${r.deleted}${r.kept ? ` · сохранено ⭐/статусов: ${r.kept}` : ""}`);
     loadFeed();
     loadFeedBrands();
     refreshCounters();
@@ -2123,7 +2157,7 @@ async function loadCart() {
     sumBox.innerHTML = `
       <div class="cart-calc ${over ? "over" : ""}">
         <div class="cart-row"><span>Вещей: <b>${s.count}</b></span><span>Цены: <b>${fmtPrice(s.items_sum)}</b></span>
-          <span>🚚 Доставка до ПВЗ: <b>${fmtPrice(s.delivery_sum)}</b> <span class="muted">(${fmtPrice(s.pvz_cost)} × ${s.count})</span></span>
+          <span>🚚 Доставка до ПВЗ: <b>${fmtPrice(s.delivery_sum)}</b> <span class="muted">(${fmtPrice(s.pvz_cost)} × ${s.count - (s.local_count || 0)}${s.local_count ? ` · 🏠 ${s.local_count} в моём городе — 0 ₽` : ""})</span></span>
           <span>📦 Упаковка: <b>${fmtPrice(s.packaging_sum)}</b></span></div>
         <div class="cart-total">Итого к выкупу: <b>${fmtPrice(s.total)}</b> из бюджета ${fmtPrice(s.budget)}
           ${over ? `<span class="neg"> · не хватает ${fmtPrice(s.over)}</span>` : `<span class="pos"> · остаётся ${fmtPrice(s.left)}</span>`}</div>
@@ -2135,7 +2169,7 @@ async function loadCart() {
     grid.innerHTML = r.items.map((it) => {
       const fit = over && s.fit_ids.includes(it.id);
       const row = (s.rows || []).find((x) => x.id === it.id) || {};
-      const badge = `<div class="meta-row"><span class="status-pill ${fit ? "status-authentic" : ""}">${fit ? "✅ Влезает в бюджет · " : ""}к выкупу ${fmtPrice(row.cost)}</span></div>`;
+      const badge = `<div class="meta-row"><span class="status-pill ${fit ? "status-authentic" : ""}">${fit ? "✅ Влезает в бюджет · " : ""}к выкупу ${fmtPrice(row.cost)}</span>${row.local ? `<span class="status-pill status-authentic" title="Лот в вашем городе (Настройки → Мой город): доставка до ПВЗ не считается">🏠 Самовывоз</span>` : ""}</div>`;
       return cardHtml(it).replace('<div class="body">', `<div class="body">${badge}`);
     }).join("");
     bindCardActions(grid);
@@ -2245,6 +2279,7 @@ async function loadSettings() {
     document.getElementById("set-folk").checked = s.folk_queries !== false;
     document.getElementById("set-deep").checked = s.deep_fetch !== false;
     document.getElementById("set-deep-limit").value = s.deep_fetch_limit ?? 8;
+    document.getElementById("set-fast-browser").checked = s.browser_block_media !== false;
     document.getElementById("set-sniper").checked = !!s.sniper_enabled;
     document.getElementById("set-sniper-interval").value = s.sniper_interval_sec ?? 45;
     document.getElementById("set-sniper-max").value = s.sniper_max_price ?? 1500;
@@ -2256,6 +2291,7 @@ async function loadSettings() {
     document.getElementById("set-tg-profit").value = s.tg_min_profit ?? 2000;
     document.getElementById("set-tg-green").checked = s.tg_only_green !== false;
     document.getElementById("set-budget").value = s.buy_budget ?? 5000;
+    document.getElementById("set-my-city").value = s.my_city || "";
     fillSizeSelects();
     loadBanList();
     const enabled = s.sources_enabled || ALL_SOURCES;
@@ -2320,6 +2356,7 @@ document.getElementById("save-settings").addEventListener("click", async () => {
     folk_queries: document.getElementById("set-folk").checked,
     deep_fetch: document.getElementById("set-deep").checked,
     deep_fetch_limit: numOr(document.getElementById("set-deep-limit").value, 8),
+    browser_block_media: document.getElementById("set-fast-browser").checked,
     sniper_enabled: document.getElementById("set-sniper").checked,
     sniper_interval_sec: numOr(document.getElementById("set-sniper-interval").value, 45),
     sniper_max_price: numOr(document.getElementById("set-sniper-max").value, 1500),
@@ -2333,6 +2370,7 @@ document.getElementById("save-settings").addEventListener("click", async () => {
     my_size: document.getElementById("set-my-size").value,
     my_shoe_size: document.getElementById("set-my-shoe").value,
     buy_budget: numOr(document.getElementById("set-budget").value, 5000),
+    my_city: document.getElementById("set-my-city").value.trim(),
     sources_enabled: ALL_SOURCES.filter((k) => document.getElementById(`set-src-${k}`).checked),
     ship_cost_avito: numOr(document.getElementById("set-ship-avito").value, 0),
     ship_cost_youla: numOr(document.getElementById("set-ship-youla").value, 0),

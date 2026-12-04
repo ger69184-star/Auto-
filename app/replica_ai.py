@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import math
 import re
+from functools import lru_cache
 
 from app.config import AUTH_TAG_HINTS, HIGH_FAKE_RISK_BRANDS, SNEAKER_AUTH_HINT
 from app.matcher import (
@@ -40,9 +41,23 @@ from app.matcher import (
     replica_hit,
     seller_account_months,
     strip_boilerplate,
+    strip_comparison_mentions,
 )
 
-AI_VERSION = "4.0"
+AI_VERSION = "4.1"
+
+# v4.1: Ralph Lauren — «городские»/хайповые ретро-серии (Chicago, London, Tokyo, Chief Keef, Big Pony) подделывают массово
+RL_HYPE_SERIES_RE = re.compile(
+    r"(?<![a-zа-я0-9])(?:chicago|london|new\s*york|nyc|tokyo|italia|usa|chief\s*keef|big\s*pony|чикаго|лондон|нью[\s-]*йорк|токио|"
+    r"италия|биг\s*пони|большой\s+(?:лошад\w*|пони|всадник\w*))(?![a-zа-я0-9])"
+)
+RL_BRAND_RE = re.compile(r"(?<![a-zа-я0-9])(?:ralph\s+lauren|polo|ральф\s+лорен|поло\s+ральф|rrl)(?![a-zа-я0-9])")
+RL_EVIDENCE_RE = re.compile(
+    r"(?:rn\s*[:#№]?\s*41381|qr[\s-]*код|qr\s|(?<![a-zа-я])чек\w*|история\s+покуп\w*|куплен\w*\s+в\s+(?:магазин\w*|бутик\w*|сша|европ\w*|цум|ralph)|"
+    r"оригинал\w*\s+(?:с|из)\s+(?:истори\w*|чек\w*|бирк\w*|магазин\w*)|бирки\s+на\s+месте|с\s+бирками|все\s+бирки)"
+)
+RL_CHECKLIST = ("Ralph Lauren: у ретро-серий 2010-х (Chicago / London / Tokyo …) бирка ворота тёмно-синяя «Polo by Ralph Lauren», "
+                "у современных — сине-жёлтая; на боковом шве — бирка ухода с RN 41381. Нет бирок — проси фото вышивки всадника вблизи")
 
 STRICTNESS_LEVELS = {
     # порог «🔴 явная реплика», порог «🟡 надо проверить» (вероятность реплики)
@@ -158,21 +173,29 @@ COLLAB_PLATFORMS = {
 
 def title_brands(title: str) -> list[str]:
     """Все разные бренды в заголовке (без пересечений: длинный алиас важнее короткого), по семействам."""
-    from app.matcher import _PRIORITY_BRAND_RULES, _SORTED_BRAND_PATTERNS
+    return list(_title_brands_cached(title or ""))
+
+
+@lru_cache(maxsize=8192)
+def _title_brands_cached(title: str) -> tuple[str, ...]:
+    from app.matcher import _PRIORITY_BRAND_RULES, brand_alias_matches
 
     t = " " + _norm(title) + " "
     taken: list[tuple[int, int]] = []
     fams: list[str] = []
-    for pat, canonical in list(_PRIORITY_BRAND_RULES) + list(_SORTED_BRAND_PATTERNS):
+    hits: list[tuple[int, int, str]] = []
+    for pat, canonical in _PRIORITY_BRAND_RULES:
         for m in pat.finditer(t):
-            a, b = m.span()
-            if any(not (b <= x or a >= y) for x, y in taken):
-                continue
-            taken.append((a, b))
-            fam = _BRAND_FAMILY.get(canonical.lower(), canonical.lower())
-            if fam not in fams:
-                fams.append(fam)
-    return fams
+            hits.append((m.start(), m.end(), canonical))
+    hits.extend(brand_alias_matches(t))
+    for a, b, canonical in hits:
+        if any(not (b <= x or a >= y) for x, y in taken):
+            continue
+        taken.append((a, b))
+        fam = _BRAND_FAMILY.get(canonical.lower(), canonical.lower())
+        if fam not in fams:
+            fams.append(fam)
+    return tuple(fams)
 
 
 def _new_claim(text: str, cond: dict | None) -> bool:
@@ -205,8 +228,9 @@ def stage1_check(listing: dict, market: int | None = None, cond: dict | None = N
     m = _BAIT_RE.search(text)
     if m:
         return {"hit": True, "rule": "bait", "text": f"цена-приманка: «{m.group(0).strip()}»"}
-    brands = title_brands(title)
-    tnorm = " " + _norm(title) + " "
+    title_core = strip_comparison_mentions(title)  # «Поло, похоже на Armani / Versace» — не спам брендами
+    brands = title_brands(title_core)
+    tnorm = " " + _norm(title_core) + " "
     collab = bool(_COLLAB_RE.search(tnorm)) or "/" in title
     platform = [b for b in brands if b in COLLAB_PLATFORMS]
     stuffing = False
@@ -310,12 +334,20 @@ def analyze(
 
     title = listing.get("title") or ""
     desc_raw = listing.get("description") or ""
-    desc = strip_boilerplate(desc_raw)
+    desc = strip_comparison_mentions(strip_boilerplate(desc_raw))
     raw_text = f"{title} {desc}"
     text = _strip_safe_negations(_norm(raw_text))
     brand = brand or listing.get("brand") or ""
     category = category or listing.get("category") or ""
     hype = brand in HIGH_FAKE_RISK_BRANDS
+    # v4.1: Ralph Lauren «городские» серии (Chicago / London / Tokyo / Big Pony / Chief Keef) — тоже хайп
+    rl_series = None
+    if brand in ("Ralph Lauren", "RRL") or RL_BRAND_RE.search(_norm(title)):
+        rl_series = RL_HYPE_SERIES_RE.search(_norm(title))
+        if rl_series and (brand in ("Ralph Lauren", "RRL") or not brand):
+            hype = True
+        else:
+            rl_series = None
     price = listing.get("price") or 0
     market = econ.get("market_est")
     ratio = (price / market) if (market and price) else None
@@ -331,6 +363,11 @@ def analyze(
 
     # ---------------- текст ----------------
     hard = False
+    if rl_series:
+        if RL_EVIDENCE_RE.search(text):
+            add(-0.6, "proof", "Ralph Lauren: есть RN 41381 / QR / чек / история покупки")
+        else:
+            add(1.4, "hype", f"Ralph Lauren «{rl_series.group(0).strip().title()}» — серию массово подделывают, бирок/доказательств нет")
     stop = replica_hit(text)
     if stop:
         if stop in HARD_REPLICA_LABELS:
@@ -540,10 +577,13 @@ def analyze(
     hint = ""
     if hype or category == "footwear":
         hint = AUTH_TAG_HINTS.get(brand) or (SNEAKER_AUTH_HINT if category == "footwear" else "")
+        if rl_series and not hint:
+            hint = AUTH_TAG_HINTS.get("Ralph Lauren", "")
     if verdict == "check" or (hype and verdict == "original" and not any(t in seen for t in ("proof", "legit_check"))):
         tag("ask_tag", hint or "фото внутренних бирок, изнанки и швов")
     if hype and verdict != "replica":
-        tag("hype", f"{brand} входит в топ подделываемых брендов")
+        tag("hype", f"{brand} «{rl_series.group(0).strip().title()}» — серия, которую часто подделывают" if rl_series
+            else f"{brand} входит в топ подделываемых брендов")
     if confidence < 50 and verdict != "replica":
         tag("low_data", "нет данных о продавце/фото — нажмите «Догрузить» и «Проверить фото»")
 
@@ -557,6 +597,8 @@ def analyze(
             checklist.append("Запроси фото внутренних бирок (состав, страна, код), изнанки и швов")
         if catalog == 1 or (months is not None and months < 6) or catalog is None:
             checklist.append("Попроси живое фото вещи рядом с листком: ник продавца + сегодняшняя дата")
+        if rl_series:
+            checklist[0] = RL_CHECKLIST
         if category == "footwear":
             checklist.append("Фото стелек, подошвы и бирки на языке; сверь артикул с цветом пары в Google/StockX")
         if catalog == 1:

@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Auto-Avito 4.0 Core — Avito · Юла · Мешок · комбайн ресейлера</title>
+  <title>Auto-Avito 4.1 — Avito · Юла · Мешок · комбайн ресейлера</title>
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
@@ -105,6 +105,7 @@
               <button type="button" class="chip" data-preset="archive">🖤 Архив (Raf Simons, Rick Owens, Margiela)</button>
               <button type="button" class="chip" data-preset="gorp">🏔️ Outdoor (Arc'teryx, TNF, Salomon)</button>
               <button type="button" class="chip" data-preset="casual">🧥 Casual (Ralph Lauren, Barbour)</button>
+              <button type="button" class="chip" data-preset="drip">💧 Casual drip ≤1200 ₽ (Barbour, Fred Perry, Lyle &amp; Scott…)</button>
               <button type="button" class="chip" data-preset="lux">💎 Люкс (Prada, Balenciaga, Loro Piana)</button>
             </div>
 
@@ -653,6 +654,13 @@
                 <label for="set-deep-limit">Догружать не больше карточек за скан (0–30)</label>
                 <input id="set-deep-limit" type="number" min="0" max="30" step="1" />
               </div>
+              <label class="check-card">
+                <input type="checkbox" id="set-fast-browser" />
+                <div>
+                  <div class="check-title">⚡ Быстрый браузер: не грузить картинки, шрифты и видео при скане</div>
+                  <div class="muted">Ссылки на фото остаются в выдаче — страницы открываются в 2–4 раза быстрее, меньше «Таймаут страницы». Окно «🔓 Капча / Куки» всегда открывается с картинками</div>
+                </div>
+              </label>
 
               <h3 class="section-title">🎯 Снайпер и 🧹 Пылесос</h3>
               <label class="check-card">
@@ -756,6 +764,10 @@
               <div class="field">
                 <label for="set-budget">Бюджет на выкуп, ₽ (вкладка «⭐ На выкуп»)</label>
                 <input id="set-budget" type="number" min="0" step="500" />
+              </div>
+              <div class="field">
+                <label for="set-my-city">🏠 Мой город (лоты здесь — забираю сам: доставка до ПВЗ = 0 ₽ в прибыли и корзине)</label>
+                <input id="set-my-city" type="text" maxlength="60" placeholder="например, Новозыбков" />
               </div>
 
               <h3 class="section-title">🚫 Забаненные продавцы</h3>

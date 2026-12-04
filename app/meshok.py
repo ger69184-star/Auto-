@@ -22,6 +22,7 @@ from app.common import (
     all_prices_in_text,
     clean_text,
     collapse_clones,
+    count_junk_reason,
     dedup_by_id,
     enrich_and_filter,
     enrich_item,
@@ -253,10 +254,13 @@ def _fetch_pages(
         remaining = list(urls_plan)
     else:
         for idx, (u, label) in enumerate(urls_plan):
+            if idx and fetcher.out_of_time(12):
+                warnings.append(f"Мешок: лимит времени скана — обработано {idx} из {len(urls_plan)} страниц")
+                break
             if on_progress:
                 on_progress(idx + 1, len(urls_plan), f"Мешок: {label}")
             try:
-                resp = fetcher.market_get(SITE, u, referer=referer, ok_markers=OK_MARKERS, extra_headers=extra)
+                resp = fetcher.market_get(SITE, u, referer=referer, ok_markers=OK_MARKERS, extra_headers=extra, timeout=12)
                 referer = resp.url
                 if resp.status_code == 200:
                     page_cards = parse_search_html(resp.text, resp.url)
@@ -274,7 +278,7 @@ def _fetch_pages(
                         warnings.append(f"Мешок вернул HTTP {resp.status_code}")
                     break
                 if idx + 1 < len(urls_plan):
-                    fetcher.human_delay()
+                    fetcher.market_delay()
             except BlockedError as be:
                 if engine_mode == "auto":
                     remaining = urls_plan[idx:]
@@ -333,9 +337,11 @@ def scan_meshok(
         if c.get("deal_type") != "auction":
             if min_price and p and p < min_price:
                 price_filtered += 1
+                count_junk_reason(SITE, "вне вашего диапазона цены")
                 continue
         if max_price and p and p > max_price:
             price_filtered += 1
+            count_junk_reason(SITE, "вне вашего диапазона цены")
             continue
         in_range.append(c)
 

@@ -380,10 +380,13 @@ def _fetch_pages(
         remaining = list(urls_plan)
     else:
         for idx, (u, label) in enumerate(urls_plan):
+            if idx and fetcher.out_of_time(12):
+                warnings.append(f"Юла: лимит времени скана — обработано {idx} из {len(urls_plan)} страниц")
+                break
             if on_progress:
                 on_progress(idx + 1, len(urls_plan), f"Юла: {label}")
             try:
-                resp = fetcher.market_get(SITE, u, referer=referer, ok_markers=OK_MARKERS)
+                resp = fetcher.market_get(SITE, u, referer=referer, ok_markers=OK_MARKERS, timeout=12)
                 referer = resp.url
                 if resp.status_code == 200:
                     page_cards = parse_search_html(resp.text, resp.url)
@@ -403,7 +406,7 @@ def _fetch_pages(
                         warnings.append(f"Юла вернула HTTP {resp.status_code}")
                     break
                 if idx + 1 < len(urls_plan):
-                    fetcher.human_delay()
+                    fetcher.market_delay()
             except BlockedError as be:
                 if engine_mode == "auto":
                     remaining = urls_plan[idx:]

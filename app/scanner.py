@@ -14,13 +14,17 @@ import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, wait
 
-from app import settings
-from app.config import FAT_DEFAULT_QUERIES, SOURCES, resolve_scan_sources
+from app import fetcher, settings
+from app.config import CASUAL_DRIP_QUERIES, FAT_DEFAULT_QUERIES, SOURCES, resolve_scan_sources
+from app.common import junk_reasons_reset, junk_reasons_snapshot
 from app.matcher import normalize_title_for_clone
 
 log = logging.getLogger("scanner")
 
 SOURCE_TIMEOUT_SEC = 150.0
+# v4.1: «бюджет» площадки — к этому моменту HTTP/браузер перестают брать новые страницы и отдают собранное
+# (раньше по таймауту терялся ВЕСЬ результат площадки); жёсткий таймаут = бюджет + запас на разбор
+SOURCE_BUDGET_SEC = 128.0
 
 
 def _empty_result(src: str, warning: str = "", blocked: bool = False) -> dict:
@@ -38,10 +42,23 @@ def _empty_result(src: str, warning: str = "", blocked: bool = False) -> dict:
     }
 
 
+_FAT_ROTATION = [0]
+
+
 def effective_query(params: dict, mode: str) -> str:
+    """
+    Пустой запрос в режиме «🔥 Весь жир»: 4 главных хита + 2 casual-drip бренда по кругу
+    (Barbour, Fred Perry, Lyle & Scott, Lacoste, Napapijri…) — за несколько сканов охватываем весь список.
+    """
     q = (params.get("query") or "").strip()
     if mode == "fat" and not q:
-        return ", ".join(FAT_DEFAULT_QUERIES[:6])
+        core = list(FAT_DEFAULT_QUERIES[:4])
+        drip = [x for x in CASUAL_DRIP_QUERIES if x not in core]
+        if not drip:
+            return ", ".join(FAT_DEFAULT_QUERIES[:6])
+        i = _FAT_ROTATION[0] % len(drip)
+        picked = [drip[i], drip[(i + 1) % len(drip)]]
+        return ", ".join(core + picked)
     return q
 
 
@@ -166,6 +183,8 @@ def scan_marketplaces(
     results: dict[str, dict] = {}
     started = time.time()
     pool = ThreadPoolExecutor(max_workers=max(1, len(srcs)), thread_name_prefix="scan")
+    fetcher.set_scan_deadline(started + SOURCE_BUDGET_SEC)
+    junk_reasons_reset()
     try:
         futs = {pool.submit(_run_source, s, params, mode, _make_cb(s)): s for s in srcs}
         done, not_done = wait(list(futs.keys()), timeout=SOURCE_TIMEOUT_SEC)
@@ -180,6 +199,7 @@ def scan_marketplaces(
             src = futs[fut]
             results[src] = _empty_result(src, f"{SOURCES[src]['label']}: превышено время ожидания", blocked=True)
     finally:
+        fetcher.clear_scan_deadline()
         pool.shutdown(wait=False, cancel_futures=True)
 
     all_items: list[dict] = []
@@ -208,6 +228,7 @@ def scan_marketplaces(
             "clones_collapsed": int(r.get("clones_collapsed") or 0),
             "engine": r.get("engine") or "—",
             "blocked": bool(r.get("blocked")),
+            "junk_reasons": junk_reasons_snapshot(src),
         }
 
     merged, cross = _collapse_cross_posts(all_items)
@@ -216,6 +237,9 @@ def scan_marketplaces(
     if relaxed:
         warnings.append("По запросу не нашлось вещей выбранного типа — показаны ближайшие совпадения (без мусора и реплик)")
 
+    query_used = effective_query(params, mode)
+    if mode == "fat" and not (params.get("query") or "").strip():
+        _FAT_ROTATION[0] += 2  # следующий «Весь жир» возьмёт следующую пару casual-брендов
     return {
         "items": merged,
         "raw_found": raw_total,
@@ -230,7 +254,7 @@ def scan_marketplaces(
         "sources": srcs,
         "relaxed": relaxed,
         "mode": mode,
-        "query_used": effective_query(params, mode),
+        "query_used": query_used,
         "elapsed_sec": round(time.time() - started, 1),
     }
 

@@ -1,5 +1,5 @@
 """
-FastAPI-приложение Auto-Avito v4.0 Core — Multi-Marketplace (антифейк-конвейер, траст продавца, снайпер, Telegram):
+FastAPI-приложение Auto-Avito v4.1 Resale Practice — Multi-Marketplace (антифейк-конвейер, траст продавца, снайпер, Telegram):
   * параллельный скан Avito + Юла + Мешок (каждая площадка в своём потоке и со своим таймаутом);
   * режим «🔥 Весь жир» — только лоты с максимальной чистой маржой/ROI на всех площадках;
   * оценка стоимости с учётом линейки/коллаборации/материала, риск подделки, аукционы Мешка;
@@ -22,7 +22,7 @@ from app import blacklist, db, fetcher, photo_match, scheduler, settings, telegr
 from app.avito import unlock_avito_interactive
 from app.config import AVITO_BASE, BRAND_ALIASES, BRAND_EST_RESALE, SOURCES, known_brands, normalize_sources, source_from_url
 from app.importer import fetch_item_any, import_text
-from app.matcher import CONDITION_GRADES, detect_nuances
+from app.matcher import CONDITION_GRADES, detect_nuances, is_local_listing
 from app.models import (
     BlacklistSellerRequest,
     FilterCreate,
@@ -51,7 +51,7 @@ async def lifespan(app: FastAPI):
         pass
 
 
-app = FastAPI(title="Auto-Avito — комбайн ресейлера одежды и обуви", version="4.0.0", lifespan=lifespan)
+app = FastAPI(title="Auto-Avito — комбайн ресейлера одежды и обуви", version="4.1.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -72,7 +72,7 @@ def _comm() -> float:
 # ---------------------------------------------------------------------------
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "version": "4.0.0"}
+    return {"status": "ok", "version": "4.1.0"}
 
 
 @app.get("/api/brands")
@@ -426,9 +426,10 @@ def remove_listing(lid: int):
 
 
 @app.delete("/api/listings")
-def clear_listings(status: str | None = None):
-    deleted = db.clear_listings(status=status)
-    return {"deleted": deleted}
+def clear_listings(status: str | None = None, keep_saved: bool = True):
+    """v4.1: ⭐ «На выкуп» и лоты со статусами Закуп / Слежу / Оригинал / Продано по умолчанию не удаляются."""
+    deleted = db.clear_listings(status=status, keep_saved=keep_saved)
+    return {"deleted": deleted, "kept": db.count_saved_listings()}
 
 
 @app.post("/api/blacklist-seller")
@@ -485,10 +486,13 @@ def cart_summary(items: list[dict], cfg: dict, budget: int | None = None) -> dic
     rows = []
     for it in items:
         price = int(it.get("price") or 0)
-        cost = price + pvz + pack
-        rows.append({"id": it["id"], "title": it.get("title"), "price": price, "delivery": pvz, "packaging": pack,
+        # v4.1: лот в «моём городе» (Настройки → my_city) — забираю сам, доставка до ПВЗ = 0 ₽
+        local = bool(it.get("local_pickup")) or is_local_listing(it.get("location") or "", cfg.get("my_city") or "")
+        delivery = 0 if local else pvz
+        cost = price + delivery + pack
+        rows.append({"id": it["id"], "title": it.get("title"), "price": price, "delivery": delivery, "packaging": pack,
                      "cost": cost, "profit": it.get("est_profit"), "roi": it.get("est_roi"),
-                     "source": it.get("source"), "status": it.get("status")})
+                     "source": it.get("source"), "status": it.get("status"), "local": local})
     items_sum = sum(r["price"] for r in rows)
     total = sum(r["cost"] for r in rows)
     profit = sum(int(r["profit"] or 0) for r in rows)
@@ -500,7 +504,8 @@ def cart_summary(items: list[dict], cfg: dict, budget: int | None = None) -> dic
             fit.append(r["id"])
             spent += r["cost"]
     return {
-        "count": len(rows), "items_sum": items_sum, "delivery_sum": pvz * len(rows), "packaging_sum": pack * len(rows),
+        "count": len(rows), "items_sum": items_sum, "delivery_sum": sum(r["delivery"] for r in rows),
+        "packaging_sum": pack * len(rows), "local_count": sum(1 for r in rows if r["local"]),
         "total": total, "budget": budget, "left": budget - total, "over": max(0, total - budget),
         "expected_profit": profit, "expected_revenue": total + profit, "pvz_cost": pvz, "packaging_cost": pack,
         "fit_ids": fit, "fit_total": spent,
