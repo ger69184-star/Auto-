@@ -299,7 +299,7 @@ class AutoAvitoFullTest(unittest.TestCase):
 
         try:
             r = requests.get(f"{base_url}/api/health", timeout=5)
-            self.assertEqual(r.json()["version"], "4.1.0")
+            self.assertEqual(r.json()["version"], "4.2.0")
 
             r_brands = requests.get(f"{base_url}/api/brands", timeout=5).json()
             self.assertIn("Raf Simons", r_brands["brands"])

@@ -59,6 +59,7 @@ def defaults() -> dict:
         "deep_fetch_limit": 8,
         "sniper_enabled": False,
         "sniper_interval_sec": 45,
+        "sniper_night_mode": True,  # v4.2: 00:00–08:00 — интервал 240–420 с
         "sniper_queries": "",
         "sniper_max_price": 1500,
         "sniper_only_delivery": True,
@@ -136,6 +137,7 @@ def _normalize(s: dict) -> dict:
     s["deep_fetch_limit"] = max(0, min(30, _to_int(s.get("deep_fetch_limit"), 8)))
     s["sniper_enabled"] = _to_bool(s.get("sniper_enabled", False))
     s["sniper_interval_sec"] = max(30, min(600, _to_int(s.get("sniper_interval_sec"), 45)))
+    s["sniper_night_mode"] = _to_bool(s.get("sniper_night_mode", True))
     sq = s.get("sniper_queries") or ""
     if isinstance(sq, list):
         sq = ", ".join(str(x).strip() for x in sq if str(x).strip())
@@ -193,7 +195,7 @@ def save_settings(data: dict) -> dict:
         "fat_min_profit", "fat_min_roi", "hide_high_fake",
         "pvz_cost", "packaging_cost", "season_enabled", "photo_check_scan",
         "replica_ai_enabled", "replica_ai_strictness", "replica_ai_drop",
-        "folk_queries", "deep_fetch", "deep_fetch_limit", "sniper_enabled", "sniper_interval_sec", "sniper_queries",
+        "folk_queries", "deep_fetch", "deep_fetch_limit", "sniper_enabled", "sniper_interval_sec", "sniper_night_mode", "sniper_queries",
         "sniper_max_price", "sniper_only_delivery", "tg_enabled", "tg_token", "tg_chat_id", "tg_min_profit",
         "tg_only_green", "my_size", "my_shoe_size", "buy_budget", "my_city",
         "browser_block_media",

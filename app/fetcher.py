@@ -1,7 +1,10 @@
 """
-HTTP-клиенты: Avito (постоянная TLS-сессия Chrome через curl_cffi) и Юла / Мешок (отдельные сессии),
-сохранением полных атрибутов кук (domain/path без дублирования),
-автоматическим самолечением при протухании антибот-токенов и ротацией прокси.
+HTTP-клиенты: Avito (TLS-сессии Chrome через curl_cffi) и Юла / Мешок (отдельные сессии на поток).
+
+v4.2 «Zero-Login»: Avito ходит ТОЛЬКО как гость — у каждого из 3 гостевых профилей (app/guest_engine)
+своя сессия, свой TLS-отпечаток и свои гостевые куки; авторизационные куки (sessid, auth, токены)
+вырезаются при сохранении и никогда не отправляются. Все запросы идут через лимитер площадки
+(≤ 2 одновременно, 1.2–2.7 с между запросами слота).
 """
 import json
 import logging
@@ -15,6 +18,7 @@ import requests
 
 from app import settings
 from app.config import AVITO_BASE, COOKIES_PATH, USER_AGENT
+from app.guest_engine import POOL, GuestProfile, limiter, strip_auth_cookies
 
 try:
     from curl_cffi import requests as cffi_requests  # type: ignore
@@ -166,8 +170,8 @@ def clear_saved_cookies() -> None:
 
 
 def has_saved_cookies() -> bool:
-    records, _ = load_saved_cookie_records()
-    return len(records) > 0
+    """v4.2: есть ли гостевые куки хотя бы у одного профиля (старый avito_cookies.json больше не используется)."""
+    return any(p.load_cookies() for p in POOL.profiles)
 
 
 def chrome_headers(referer: str | None = None, user_agent: str | None = None) -> dict[str, str]:
@@ -262,7 +266,7 @@ def out_of_time(reserve: float = 10.0) -> bool:
     return time_left() < reserve
 
 
-def human_delay() -> None:
+def human_delay() -> None:  # совместимость; в v4.2 паузы выдаёт лимитер площадки (guest_engine.limiter)
     s = settings.load_settings()
     lo = max(0.6, float(s.get("delay_min", 1.4)))
     hi = max(lo + 0.3, float(s.get("delay_max", 3.0)))
@@ -278,10 +282,11 @@ def market_delay() -> None:
     time.sleep(random.uniform(0.5, 1.1) if time_left() > 45 else random.uniform(0.25, 0.5))
 
 
-def _create_raw_session(records: list[dict]):
+def _create_raw_session(records: list[dict], impersonate: str | None = None):
     global _PROFILE_IDX
+    records = strip_auth_cookies(records)  # v4.2: гостевой режим — никаких авторизационных кук
     if HAS_CURL_CFFI:
-        prof = _IMPERSONATE_PROFILES[_PROFILE_IDX % len(_IMPERSONATE_PROFILES)]
+        prof = impersonate or _IMPERSONATE_PROFILES[_PROFILE_IDX % len(_IMPERSONATE_PROFILES)]
         _PROFILE_IDX += 1
         try:
             sess = cffi_requests.Session(impersonate=prof)
@@ -313,13 +318,35 @@ def reset_http_session(clear_disk: bool = False) -> None:
         _LAST_REFERER = AVITO_BASE + "/"
         if clear_disk:
             clear_saved_cookies()
+    POOL.reset(clear_cookies=clear_disk)
 
 
-def inject_browser_cookies(cookie_list: list[dict], user_agent: str | None = None) -> int:
+def inject_browser_cookies(cookie_list: list[dict], user_agent: str | None = None,
+                           profile: GuestProfile | None = None) -> int:
     """
-    Импортирует свежие куки из реального браузера (Edge/Chrome) и пересобирает HTTP-сессию,
-    чтобы следующие сканы работали быстро и без дублирующихся кук.
+    v4.2: гостевые куки из браузера (после «🔓 Капча» или обычной загрузки) → в гостевой профиль,
+    чтобы HTTP-сессия этого профиля шла с теми же антибот-токенами. Авторизационные куки отбрасываются.
     """
+    prof = profile or POOL.current()
+    clean = strip_auth_cookies([
+        {
+            "name": str(c["name"]),
+            "value": str(c["value"]),
+            "domain": str(c.get("domain") or ".avito.ru"),
+            "path": str(c.get("path") or "/"),
+        }
+        for c in (cookie_list or [])
+        if c.get("name") and c.get("value")
+    ])
+    if not clean:
+        return 0
+    n = prof.save_cookies(clean)
+    prof.drop_session()
+    return n
+
+
+def _legacy_inject_browser_cookies(cookie_list: list[dict], user_agent: str | None = None) -> int:
+    """Старый общий путь (avito_cookies.json) — оставлен только для совместимости, сканер его не использует."""
     global _SHARED_HTTP_SESSION, _SHARED_WARMED_AT
     clean = [
         {
@@ -354,27 +381,31 @@ def _get_or_init_shared_session():
         return _SHARED_HTTP_SESSION
 
 
+_WARMED: dict[str, float] = {}
+_REFERERS: dict[str, str] = {}
+
+
 class AvitoHttpSession:
     """
-    Обёртка над постоянным HTTP/2 пулом соединений Chrome TLS.
-    Сохраняет живую сессию между сканами (чтобы 2-й, 3-й и последующие сканы не ломались
-    из-за перетирания доменов кук), а при блоке автоматически пересоздаёт чистую сессию.
+    v4.2: гостевая HTTP-сессия Avito, привязанная к гостевому профилю (свой TLS-отпечаток Chrome, свой UA,
+    свои гостевые куки). Без аргумента берёт текущий профиль пула. При капче / 403 / 429 бросает BlockedError —
+    оркестратор (guest_engine.PageFetcher) отправит страницу в очередь повторов и сменит профиль.
     """
-    def __init__(self):
+    def __init__(self, profile: GuestProfile | None = None):
         self.cfg = settings.load_settings()
         self.pool = ProxyPool(self.cfg.get("proxies") or [])
-        _, self.ua = load_saved_cookie_records()
+        self.profile = profile or POOL.current()
+        self.ua = self.profile.user_agent
 
     def warmup(self) -> None:
-        global _SHARED_WARMED_AT, _LAST_REFERER
-        # Прогреваем главную не чаще раза в 12 минут, чтобы не плодить лишних запросов
-        if time.time() - _SHARED_WARMED_AT < 720:
+        # Прогреваем главную не чаще раза в 12 минут на профиль — получаем гостевые антибот-куки
+        key = self.profile.name
+        if time.time() - _WARMED.get(key, 0.0) < 720:
             return
         try:
             self.get(AVITO_BASE + "/", referer=None, timeout=12, _allow_reset_retry=False)
-            _SHARED_WARMED_AT = time.time()
-            _LAST_REFERER = AVITO_BASE + "/"
-            time.sleep(random.uniform(0.45, 0.95))
+            _WARMED[key] = time.time()
+            _REFERERS[key] = AVITO_BASE + "/"
         except Exception:
             pass
 
@@ -385,37 +416,42 @@ class AvitoHttpSession:
         timeout: int = 20,
         _allow_reset_retry: bool = True,
     ) -> SimpleResponse:
-        global _LAST_REFERER
-        eff_referer = referer if referer is not None else _LAST_REFERER
+        key = self.profile.name
+        eff_referer = referer if referer is not None else _REFERERS.get(key, AVITO_BASE + "/")
         retries = max(1, len(self.pool.available())) if self.pool else 1
         last_err: Exception | None = None
+        left = time_left()
+        if left != float("inf"):
+            timeout = int(max(5, min(timeout, left - 3)))
 
         for _ in range(retries):
-            sess = _get_or_init_shared_session()
+            sess = self.profile.session(_create_raw_session)
             proxy = self.pool.next()
             proxies = {"http": proxy, "https": proxy} if proxy else None
             headers = chrome_headers(referer=eff_referer, user_agent=self.ua)
             try:
-                resp = sess.get(
-                    url,
-                    headers=headers,
-                    proxies=proxies,
-                    timeout=timeout,
-                    allow_redirects=True,
-                )
+                with limiter("avito").slot(), self.profile.lock:
+                    resp = sess.get(
+                        url,
+                        headers=headers,
+                        proxies=proxies,
+                        timeout=timeout,
+                        allow_redirects=True,
+                    )
             except Exception as e:  # noqa: BLE001
                 last_err = e
                 if proxy:
                     self.pool.mark_dead(proxy)
                     continue
-                reset_http_session(clear_disk=False)
+                self.profile.drop_session()
                 raise BlockedError(f"Ошибка соединения с {urlparse(url).netloc}: {e}", status_code=0) from e
 
             code = int(resp.status_code)
             text = resp.text or ""
+            self._keep_cookies(sess)
 
             if code == 200 and not is_blocked_html(text):
-                _LAST_REFERER = str(resp.url)
+                _REFERERS[key] = str(resp.url)
                 return SimpleResponse(
                     status_code=code,
                     text=text,
@@ -428,17 +464,11 @@ class AvitoHttpSession:
                 if proxy:
                     self.pool.mark_dead(proxy)
                     continue
-                # Если старые куки протухли на 2-м скане — один раз сбрасываем сессию и пробуем начисто
-                if _allow_reset_retry and has_saved_cookies():
-                    log.info("Куки HTTP-сессии устарели (HTTP %s) — обновляем TLS-сессию...", code)
-                    reset_http_session(clear_disk=True)
-                    time.sleep(random.uniform(0.6, 1.1))
-                    return self.get(url, referer=None, timeout=timeout, _allow_reset_retry=False)
-
-                reset_http_session(clear_disk=False)
+                # v4.2: никаких повторов «в лоб» на том же профиле — сессию в утиль, решает оркестратор
+                self.profile.drop_session()
                 raise BlockedError(
-                    f"Avito включил антибот-защиту (HTTP {code})",
-                    status_code=code,
+                    f"Avito включил антибот-защиту (HTTP {code}, гостевой профиль {self.profile.name})",
+                    status_code=code if code != 200 else 429,
                 )
 
             return SimpleResponse(
@@ -451,8 +481,23 @@ class AvitoHttpSession:
 
         raise BlockedError(f"Все прокси недоступны ({last_err})", status_code=0)
 
+    def _keep_cookies(self, sess) -> None:
+        """Гостевые куки ответа (антибот-токены) → в файл профиля, чтобы пережили перезапуск."""
+        try:
+            jar = getattr(sess, "cookies", None)
+            recs = []
+            for c in getattr(jar, "jar", jar) or []:
+                name = getattr(c, "name", None)
+                if name:
+                    recs.append({"name": name, "value": getattr(c, "value", ""), "domain": getattr(c, "domain", "") or ".avito.ru",
+                                 "path": getattr(c, "path", "/") or "/"})
+            if recs:
+                self.profile.save_cookies(recs)
+        except Exception:  # noqa: BLE001
+            pass
+
     def close(self) -> None:
-        # Соединение переиспользуется в общем пуле _SHARED_HTTP_SESSION
+        # Соединение переиспользуется в сессии гостевого профиля
         pass
 
 
@@ -550,9 +595,14 @@ def reset_market_sessions() -> None:
         _MARKET_SESSIONS.clear()
 
 
+def _market_key(site: str) -> str:
+    # v4.2: до 2 потоков на площадку — у каждого потока своя TLS-сессия (curl_cffi Session не потокобезопасна)
+    return f"{site}:{threading.get_ident()}"
+
+
 def _market_session(site: str):
     with _MARKET_LOCK:
-        sess = _MARKET_SESSIONS.get(site)
+        sess = _MARKET_SESSIONS.get(_market_key(site))
         if sess is None:
             sess = _create_raw_session([])
             base_dom = {"meshok": "meshok.net", "youla": "youla.ru"}.get(site, "")
@@ -561,7 +611,7 @@ def _market_session(site: str):
                     sess.cookies.set(k, v, domain=base_dom, path="/")
                 except Exception:
                     pass
-            _MARKET_SESSIONS[site] = sess
+            _MARKET_SESSIONS[_market_key(site)] = sess
         return sess
 
 
@@ -601,14 +651,15 @@ def market_get(
         if cookie_hdr and not HAS_CURL_CFFI:
             headers["Cookie"] = cookie_hdr
         try:
-            resp = sess.get(url, headers=headers, proxies=proxies, timeout=timeout, allow_redirects=True)
+            with limiter(site).slot():
+                resp = sess.get(url, headers=headers, proxies=proxies, timeout=timeout, allow_redirects=True)
         except Exception as e:  # noqa: BLE001
             last_err = e
             if proxy:
                 pool.mark_dead(proxy)
                 continue
             with _MARKET_LOCK:
-                _MARKET_SESSIONS.pop(site, None)
+                _MARKET_SESSIONS.pop(_market_key(site), None)
             raise BlockedError(f"Ошибка соединения с {urlparse(url).netloc}: {e}", status_code=0) from e
 
         code = int(resp.status_code)
@@ -618,8 +669,8 @@ def market_get(
                 pool.mark_dead(proxy)
                 continue
             with _MARKET_LOCK:
-                _MARKET_SESSIONS.pop(site, None)
-            raise BlockedError(f"{site}: антибот-защита (HTTP {code})", status_code=code)
+                _MARKET_SESSIONS.pop(_market_key(site), None)
+            raise BlockedError(f"{site}: антибот-защита (HTTP {code})", status_code=code if code != 200 else 429)
         return SimpleResponse(
             status_code=code,
             text=text,

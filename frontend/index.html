@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Auto-Avito 4.1 — Avito · Юла · Мешок · комбайн ресейлера</title>
+  <title>Auto-Avito 4.2 — Avito · Юла · Мешок · комбайн ресейлера</title>
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
@@ -91,7 +91,7 @@
                 <button type="button" id="reset-session-btn" class="btn" title="Перезапустить TLS и браузерную сессию, если Avito подтормаживает">
                   🔄 Сброс сессии
                 </button>
-                <button type="button" id="unlock-avito-top" class="btn warn-outline" title="Открыть окно Chrome/Edge для разового прохождения капчи">
+                <button type="button" id="unlock-avito-top" class="btn warn-outline" title="Открыть окно Chrome/Edge текущего гостевого профиля и один раз пройти капчу. Входить в аккаунт не нужно — авторизационные куки всё равно удаляются (гостевой режим)">
                   🔓 Капча / Куки
                 </button>
               </div>
@@ -657,10 +657,14 @@
               <label class="check-card">
                 <input type="checkbox" id="set-fast-browser" />
                 <div>
-                  <div class="check-title">⚡ Быстрый браузер: не грузить картинки, шрифты и видео при скане</div>
-                  <div class="muted">Ссылки на фото остаются в выдаче — страницы открываются в 2–4 раза быстрее, меньше «Таймаут страницы». Окно «🔓 Капча / Куки» всегда открывается с картинками</div>
+                  <div class="check-title">⚡ Быстрый браузер: не грузить картинки, шрифты, стили и видео при скане</div>
+                  <div class="muted">Ссылки на фото берутся из встроенного JSON выдачи — страницы открываются в 2–4 раза быстрее. Картинки грузятся только при догрузке лучших кандидатов (превью и фото-проверка). Окно «🔓 Капча / Куки» всегда с картинками</div>
                 </div>
               </label>
+              <div class="field">
+                <label>👤 Гостевой режим (без входа в аккаунт): 3 профиля, смена при капче, пауза 30 с → 2 мин → 5 мин</label>
+                <div id="guest-status" class="report-metrics"></div>
+              </div>
 
               <h3 class="section-title">🎯 Снайпер и 🧹 Пылесос</h3>
               <label class="check-card">
@@ -686,6 +690,7 @@
               </div>
               <div class="scan-options-row">
                 <label class="inline-check"><input type="checkbox" id="set-sniper-delivery" /><span>📦 Только с Авито Доставкой</span></label>
+                <label class="inline-check" title="С 00:00 до 08:00 по часам ПК снайпер стреляет раз в 240–420 с со случайным разбросом — меньше риск капчи"><input type="checkbox" id="set-sniper-night" /><span>🌙 Ночной режим (00–08: раз в 4–7 мин)</span></label>
                 <button type="button" id="sniper-run-btn" class="btn sm">🎯 Выстрелить сейчас</button>
                 <span id="sniper-status" class="muted"></span>
               </div>

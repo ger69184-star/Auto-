@@ -14,7 +14,7 @@ import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, wait
 
-from app import fetcher, settings
+from app import fetcher, guest_engine, settings
 from app.config import CASUAL_DRIP_QUERIES, FAT_DEFAULT_QUERIES, SOURCES, resolve_scan_sources
 from app.common import junk_reasons_reset, junk_reasons_snapshot
 from app.matcher import normalize_title_for_clone
@@ -229,6 +229,7 @@ def scan_marketplaces(
             "engine": r.get("engine") or "—",
             "blocked": bool(r.get("blocked")),
             "junk_reasons": junk_reasons_snapshot(src),
+            "fetch": r.get("fetch") or {},
         }
 
     merged, cross = _collapse_cross_posts(all_items)
@@ -256,6 +257,7 @@ def scan_marketplaces(
         "mode": mode,
         "query_used": query_used,
         "elapsed_sec": round(time.time() - started, 1),
+        "fetch_metrics": guest_engine.merge_metrics([by_source[s].get("fetch") or {} for s in srcs]),
     }
 
 

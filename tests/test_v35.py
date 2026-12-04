@@ -110,7 +110,8 @@ class VerdictAndLegitTest(unittest.TestCase):
         self.assertEqual(r["legit"]["light"], "red")
         flags = " ".join(r["auth"]["red_flags"])
         self.assertIn("новый аккаунт", flags)
-        self.assertIn("15% ритейла", flags)
+        # v4.2: «дешевле 15% ритейла» само по себе больше не красный флаг — только подсказка в общих флагах
+        self.assertIn("15% ритейла", " ".join(r["auth"]["flags"]))
         # Старый аккаунт с отзывами, личный гардероб, домашнее фото, честная цена -> 🟢
         g = assess(title="Свитшот Stone Island", description="из личного гардероба, не подошел размер", brand="Stone Island",
                    category="clothing", price=9000, seller_since="2019-05", seller_reviews=37, catalog_photo=0,

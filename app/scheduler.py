@@ -8,7 +8,7 @@ import re
 import time
 from datetime import datetime, timezone
 
-from app import blacklist, db, settings, telegram, vision
+from app import blacklist, db, fetcher, guest_engine, settings, telegram, vision
 from app.common import stage1_reset, stage1_snapshot
 from app.avito import reset_all_engines
 from app.config import HIGH_FAKE_RISK_BRANDS, SOURCES, resolve_scan_sources
@@ -47,6 +47,8 @@ STATE = {
     "sniper_last_new": 0,
     "sniper_runs": 0,
     "sniper_last_error": "",
+    "sniper_next_sec": 0,
+    "sniper_night": False,
 }
 
 
@@ -142,7 +144,7 @@ def _deep_fetch_candidates(cands: list[dict], cfg: dict) -> int:
         return True
 
     ok = 0
-    pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="deep")
+    pool = ThreadPoolExecutor(max_workers=guest_engine.MAX_PARALLEL_PER_SITE, thread_name_prefix="deep")  # v4.2: ≤ 2 потока на площадку
     try:
         futs = [pool.submit(_one, it) for it in todo]
         done, _ = wait(futs, timeout=DEEP_FETCH_BUDGET_SEC)
@@ -379,6 +381,7 @@ async def run_manual_scan(params: dict) -> dict:
             "last_by_source": by_source,
             "last_replicas": replicas,
             "last_pipeline": pipeline_report(replicas),
+            "last_fetch": res.get("fetch_metrics") or {},
         })
 
         await asyncio.to_thread(
@@ -419,6 +422,9 @@ async def run_manual_scan(params: dict) -> dict:
             "by_source": by_source,
             "sources": res.get("sources") or sources,
             "scanned_at": STATE["last_scan_at"],
+            "elapsed_sec": round(time.time() - STATE["started_ts"], 1),
+            "fetch_metrics": res.get("fetch_metrics") or {},
+            "guest": guest_engine.status(),
         }
     except asyncio.TimeoutError:
         reset_all_engines(clear_cookies=False)
@@ -628,8 +634,15 @@ async def run_sniper_once(cfg: dict | None = None) -> dict:
     STATE["started_ts"] = time.time()
     pipeline_reset()
     _set_progress(0, 1, f"🎯 Снайпер: {', '.join(batch)}")
+    # v4.2: свой дедлайн — площадка сама остановится и отдаст собранное, недогруженное уйдёт в очередь повторов
+    fetcher.set_scan_deadline(time.time() + SNIPER_TIMEOUT_SEC - 12)
     try:
         from app.avito import scan_avito_pipeline
+
+        wait_breaker = guest_engine.POOL.breaker_open()
+        if wait_breaker > 0:
+            STATE["sniper_last_error"] = f"антибот-пауза Avito ещё ~{int(wait_breaker)} с — пропуск прогона"
+            return {"skipped": True, "message": STATE["sniper_last_error"], "breaker_open_sec": int(wait_breaker)}
 
         max_price = int(cfg.get("sniper_max_price") or 0) or None
         res = await asyncio.wait_for(asyncio.to_thread(
@@ -645,7 +658,7 @@ async def run_sniper_once(cfg: dict | None = None) -> dict:
                       "sniper_runs": int(STATE.get("sniper_runs") or 0) + 1})
         return {"skipped": False, "queries": batch, "raw_found": res["raw_found"], "stored": stored, "newly_added": new_cnt,
                 "fat_count": fat_cnt, "replicas_filtered": replicas, "pipeline": pipeline_report(replicas),
-                "warnings": res.get("warnings") or [], "blocked": res.get("blocked")}
+                "warnings": res.get("warnings") or [], "blocked": res.get("blocked"), "fetch": res.get("fetch") or {}}
     except asyncio.TimeoutError:
         reset_all_engines(clear_cookies=False)
         STATE["sniper_last_error"] = "таймаут площадки"
@@ -655,6 +668,7 @@ async def run_sniper_once(cfg: dict | None = None) -> dict:
         log.info("Снайпер: %s", e)
         return {"skipped": False, "error": str(e)[:200]}
     finally:
+        fetcher.clear_scan_deadline()
         STATE["running"] = False
         STATE["progress_pct"] = 100
         STATE["progress_label"] = "Готово"
@@ -681,10 +695,14 @@ async def _loop() -> None:
                     log.info("Авто-скан пропущен: %s", e)
                 continue
         if cfg.get("sniper_enabled"):
-            interval = max(30, int(cfg.get("sniper_interval_sec", 45)))
+            # v4.2: интервал со случайным разбросом; ночью (00:00–08:00) — 240–420 с, чтобы не светиться
+            interval = getattr(_loop, "_sniper_interval", 0) or guest_engine.sniper_interval(cfg)
             last_s = getattr(_loop, "_last_sniper_ts", 0.0)
             if now_ts - last_s >= interval and not STATE["running"]:
                 _loop._last_sniper_ts = now_ts  # type: ignore[attr-defined]
+                _loop._sniper_interval = guest_engine.sniper_interval(cfg)  # type: ignore[attr-defined]
+                STATE["sniper_next_sec"] = int(_loop._sniper_interval)  # type: ignore[attr-defined]
+                STATE["sniper_night"] = guest_engine.is_night()
                 await run_sniper_once(cfg)
 
 

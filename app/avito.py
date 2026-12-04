@@ -18,22 +18,21 @@ from collections.abc import Callable
 import json
 import logging
 import queue
-import random
 import re
 import sys
 import threading
 import time
+from pathlib import Path
 from typing import Optional
 from urllib.parse import quote, unquote, urljoin, urlparse
 
 from bs4 import BeautifulSoup
 
-from app import fetcher, settings
+from app import fetcher, guest_engine, settings
 from app.config import (
     AVITO_BASE,
     AVITO_CATEGORY_ALL,
     BRAND_CYRILLIC_EQUIV,
-    BROWSER_PROFILE_DIR,
     DEFAULT_CLOTHING_QUERIES,
     DEFAULT_FOOTWEAR_QUERIES,
     USER_AGENT,
@@ -63,15 +62,7 @@ log = logging.getLogger("avito")
 ITEM_HREF_RE = re.compile(r"_\d{7,}(?:[/?#]|$)")
 HTTP_URL_RE = re.compile(r"https?://[^\s,\"'<>]+")
 
-BLOCKED_TRACKER_DOMAINS = (
-    "mc.yandex.ru",
-    "an.yandex.ru",
-    "google-analytics.com",
-    "googletagmanager.com",
-    "top-fwz1.mail.ru",
-    "vk.com/rtrg",
-    "doubleclick.net",
-)
+BLOCKED_TRACKER_DOMAINS = guest_engine.BLOCKED_AD_DOMAINS  # v4.2: + adfox, googlesyndication, criteo…
 
 STEALTH_INIT_SCRIPT = """
 (() => {
@@ -465,15 +456,33 @@ def _plan_queries(
     return queries[:max_queries]
 
 
-def _clean_stale_profile_locks() -> None:
+def _clean_stale_profile_locks(profile_dir: Path | None = None) -> None:
     """Удаляет зависшие lock-файлы профиля браузера, если предыдущий процесс завершился некорректно."""
-    for name in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
-        p = BROWSER_PROFILE_DIR / name
-        try:
-            if p.exists() or p.is_symlink():
-                p.unlink()
-        except Exception:
-            pass
+    dirs = [profile_dir] if profile_dir else [p.browser_dir for p in guest_engine.POOL.profiles]
+    for d in dirs:
+        for name in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
+            p = Path(d) / name
+            try:
+                if p.exists() or p.is_symlink():
+                    p.unlink()
+            except Exception:
+                pass
+
+
+_DATA_MARKERS_AVITO = ('data-marker="item"', "iva-item-root", "__initialData__", 'data-marker="empty-results"')
+
+
+def _has_page_data(html: str, markers: tuple[str, ...]) -> bool:
+    return bool(html) and any(m in html for m in markers)
+
+
+def _xhr_scripts(bodies: list[str]) -> str:
+    """Перехваченные JSON-ответы выдачи → <script type="application/json"> (их разбирает _parse_embedded_json)."""
+    out = []
+    for b in bodies:
+        if b and ("urlPath" in b or '"items"' in b or '"products"' in b):
+            out.append('<script type="application/json" data-xhr="1">' + b.replace("</", "<\\/") + "</script>")
+    return "\n".join(out)
 
 
 # ---------------------------------------------------------------------------
@@ -482,12 +491,18 @@ def _clean_stale_profile_locks() -> None:
 class _BrowserWorker:
     """
     Держит Playwright и контекст Chrome/Edge в ОДНОМ выделенном системном потоке.
-    Это полностью решает проблему блокировки профиля data/avito_profile и падений
-    на 2-м, 3-м и последующих сканах в Windows!
+
+    v4.2 «Zero-Login»:
+      * persistent=True — контекст живёт в каталоге ТЕКУЩЕГО гостевого профиля data/guest_profiles/pN/browser;
+        при смене профиля (капча) контекст переоткрывается в другом каталоге. Авторизационные куки
+        вычищаются из контекста при каждом открытии — поиск всегда идёт как гость.
+      * Выдача (stage="search"): режем image / media / font / stylesheet + рекламу и аналитику.
+        Догрузка кандидатов (stage="deep"): картинки разрешены (превью и фото-проверка оригинальности).
+      * domcontentloaded без ожидания отрисовки: если в HTML уже есть карточки или __initialData__ — забираем
+        сразу; дополнительно перехватываем XHR/Fetch-ответы выдачи. Вкладка закрывается сразу после данных.
+      * По каждой ссылке возвращается исход (ok / captcha / error / skipped) — для очереди повторов.
     """
     def __init__(self, persistent: bool = True, name: str = "avito-browser-worker") -> None:
-        # persistent=True — общий профиль data/avito_profile (куки Avito, капча); False — «чистый» контекст
-        # без профиля для Юлы/Мешка: работает ПАРАЛЛЕЛЬНО с Avito, а не ждёт его в очереди (v4.1)
         self._q: queue.Queue = queue.Queue()
         self._started = False
         self._start_lock = threading.Lock()
@@ -514,7 +529,7 @@ class _BrowserWorker:
         except queue.Empty as e:
             raise RuntimeError("Превышено время ожидания ответа от браузера.") from e
 
-    def _loop(self) -> None:
+    def _loop(self) -> None:  # noqa: C901 — один поток держит весь Playwright
         if sys.platform == "win32":
             try:
                 asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
@@ -524,12 +539,14 @@ class _BrowserWorker:
         pw_cm = None
         pw = None
         ctx = None
+        ctx_dir = ""
         browser_obj = None
         ch_name = "browser"
         last_used = 0.0
+        block_state = {"types": guest_engine.BLOCK_TYPES_SEARCH}
 
         def _close_ctx():
-            nonlocal ctx, browser_obj
+            nonlocal ctx, browser_obj, ctx_dir
             if ctx is not None:
                 try:
                     ctx.close()
@@ -542,6 +559,7 @@ class _BrowserWorker:
                 except Exception:
                     pass
                 browser_obj = None
+            ctx_dir = ""
 
         def _ensure_pw():
             nonlocal pw_cm, pw
@@ -551,28 +569,38 @@ class _BrowserWorker:
                 pw = pw_cm.start()
             return pw
 
-        def _route_handler(block_media: bool):
-            heavy = ("image", "media", "font") if block_media else ()
-
-            def _h(route):
+        def _route(route):
+            try:
+                req = route.request
+                url = req.url
+                if any(d in url for d in BLOCKED_TRACKER_DOMAINS) or req.resource_type in block_state["types"]:
+                    return route.abort()
+                return route.continue_()
+            except Exception:  # noqa: BLE001
                 try:
-                    req = route.request
-                    if any(d in req.url for d in BLOCKED_TRACKER_DOMAINS) or (heavy and req.resource_type in heavy):
-                        return route.abort()
                     return route.continue_()
                 except Exception:  # noqa: BLE001
-                    try:
-                        return route.continue_()
-                    except Exception:  # noqa: BLE001
-                        return None
-            return _h
+                    return None
 
-        def _open_ctx(headless: bool, proxy: str | None, block_media: bool = True):
-            nonlocal ctx, ch_name, browser_obj
+        def _sanitize_ctx(c) -> None:
+            """Zero-Login: выкидываем из контекста авторизационные куки (если кто-то вошёл в аккаунт в окне капчи)."""
+            try:
+                cookies = c.cookies()
+                if any(guest_engine.is_auth_cookie(x.get("name")) for x in cookies):
+                    keep = [x for x in cookies if not guest_engine.is_auth_cookie(x.get("name"))]
+                    c.clear_cookies()
+                    if keep:
+                        c.add_cookies(keep)
+                    log.info("Гостевой режим: из профиля браузера удалены авторизационные куки")
+            except Exception:  # noqa: BLE001
+                pass
+
+        def _open_ctx(headless: bool, proxy: str | None, profile_dir: str = "", block: bool = True):
+            nonlocal ctx, ch_name, browser_obj, ctx_dir
             p = _ensure_pw()
             if self._persistent:
-                BROWSER_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
-                _clean_stale_profile_locks()
+                Path(profile_dir).mkdir(parents=True, exist_ok=True)
+                _clean_stale_profile_locks(Path(profile_dir))
 
             args = [
                 "--disable-blink-features=AutomationControlled",
@@ -586,14 +614,15 @@ class _BrowserWorker:
             if sys.platform.startswith("linux"):
                 args.append("--no-sandbox")
 
+            prof = next((x for x in guest_engine.POOL.profiles if str(x.browser_dir) == profile_dir), None)
             common_kw = dict(
-                user_data_dir=str(BROWSER_PROFILE_DIR),
+                user_data_dir=profile_dir,
                 headless=headless,
                 args=args,
                 locale="ru-RU",
                 timezone_id="Europe/Moscow",
                 user_agent=USER_AGENT,
-                viewport={"width": 1366, "height": 840},
+                viewport=(prof.viewport if prof else {"width": 1366, "height": 840}),
             )
             if proxy:
                 common_kw["proxy"] = {"server": proxy}
@@ -617,10 +646,11 @@ class _BrowserWorker:
                             raise
                         browser_obj = b
                     c.add_init_script(STEALTH_INIT_SCRIPT)
-                    # v4.1: режем трекеры, а при скане — ещё и картинки/шрифты/видео (ссылки на фото остаются в HTML):
-                    # страница грузится в 2–4 раза быстрее, меньше таймаутов
-                    c.route("**/*", _route_handler(block_media))
+                    if block:
+                        c.route("**/*", _route)
+                    _sanitize_ctx(c)
                     ctx = c
+                    ctx_dir = profile_dir
                     ch_name = channel or "chromium"
                     return ctx, ch_name
                 except Exception as e:  # noqa: BLE001
@@ -631,12 +661,29 @@ class _BrowserWorker:
                 short = "Chrome/Edge не найден — установите браузер или выполните «python -m playwright install chromium»"
             raise RuntimeError(f"Не удалось запустить браузер: {short}")
 
-        def _sync_cookies_from_ctx(c) -> int:
+        def _sync_cookies_from_ctx(c, prof) -> int:
             try:
                 cookies = c.cookies("https://www.avito.ru")
-                return inject_browser_cookies(cookies, user_agent=USER_AGENT)
+                return inject_browser_cookies(cookies, user_agent=USER_AGENT, profile=prof)
             except Exception:
                 return 0
+
+        def _safe_content(page) -> str:
+            try:
+                return page.content()
+            except Exception:  # noqa: BLE001
+                return ""
+
+        def _read_xhr(captured: list) -> list[str]:
+            bodies: list[str] = []
+            for r in captured[:4]:
+                try:
+                    if "json" not in (r.headers.get("content-type") or ""):
+                        continue
+                    bodies.append(r.text())
+                except Exception:  # noqa: BLE001
+                    continue
+            return bodies
 
         while True:
             try:
@@ -666,8 +713,9 @@ class _BrowserWorker:
                 proxies = cfg.get("proxies") or []
                 proxy = proxies[0] if proxies else None
                 timeout_sec = int(payload.get("timeout_sec", 120))
+                prof = guest_engine.POOL.current()
                 try:
-                    c, used_ch = _open_ctx(headless=False, proxy=proxy, block_media=False)
+                    c, used_ch = _open_ctx(headless=False, proxy=proxy, profile_dir=str(prof.browser_dir), block=False)
                     try:
                         page = c.pages[0] if c.pages else c.new_page()
                         page.goto(f"{AVITO_BASE}/all/{AVITO_CATEGORY_ALL}", wait_until="domcontentloaded", timeout=30000)
@@ -687,13 +735,16 @@ class _BrowserWorker:
                                 pass
                             page.wait_for_timeout(1300)
 
-                        saved = _sync_cookies_from_ctx(c)
+                        _sanitize_ctx(c)
+                        saved = _sync_cookies_from_ctx(c, prof)
                         if unlocked:
+                            prof.cooldown_until = 0.0
                             res_q.put((True, {
                                 "ok": True,
                                 "browser": used_ch,
                                 "cookies_saved": saved,
-                                "message": f"Доступ подтверждён ({used_ch}), сохранено кук: {saved}.",
+                                "profile": prof.name,
+                                "message": f"Доступ подтверждён ({used_ch}, гостевой профиль {prof.name}), гостевых кук: {saved}.",
                             }))
                         else:
                             res_q.put((True, {
@@ -716,117 +767,133 @@ class _BrowserWorker:
                 urls_with_labels: list[tuple[str, str]] = payload["urls"]
                 on_progress = payload.get("on_progress")
                 site = payload.get("site") or "avito"
+                stage = payload.get("stage") or "search"
                 wait_sel = payload.get("wait_selector") or (
                     '[data-marker="item"], [class*="iva-item-root"], [data-marker="empty-results"]'
                 )
                 ok_markers = tuple(payload.get("ok_markers") or ())
+                data_markers = ok_markers or _DATA_MARKERS_AVITO
                 cfg = settings.load_settings()
                 proxies = cfg.get("proxies") or []
                 proxy = proxies[0] if proxies else None
+                if stage == "search":
+                    block_state["types"] = (guest_engine.BLOCK_TYPES_SEARCH if cfg.get("browser_block_media", True)
+                                            else frozenset({"media", "font"}))
+                else:
+                    block_state["types"] = guest_engine.BLOCK_TYPES_DEEP
+                prof = guest_engine.POOL.current() if self._persistent else None
+                want_dir = str(prof.browser_dir) if prof else ""
+
+                def _is_block(h: str, _site=site, _ok=ok_markers) -> bool:
+                    return is_blocked_html(h) if _site == "avito" else looks_hard_blocked(h, _ok)
 
                 html_pages: list[str] = []
+                outcomes: list[tuple[str, str]] = []
                 warnings: list[str] = []
                 total = len(urls_with_labels)
 
                 try:
-                    # Проверяем живость существующего контекста или поднимаем новый
                     if ctx is not None:
                         try:
                             _ = ctx.pages
+                            if self._persistent and ctx_dir != want_dir:
+                                _close_ctx()  # гостевой профиль сменился после капчи
                         except Exception:
                             _close_ctx()
                     if ctx is None:
-                        _open_ctx(headless=True, proxy=proxy, block_media=bool(cfg.get("browser_block_media", True)))
+                        _open_ctx(headless=True, proxy=proxy, profile_dir=want_dir)
 
-                    page = ctx.pages[0] if ctx.pages else ctx.new_page()
                     deadline = float(payload.get("deadline") or 0.0)
                     errors_in_row = 0
-                    item_markers = ok_markers or ('data-marker="item"', "iva-item-root")
+                    stop_reason = ""
                     for i, (target_url, label) in enumerate(urls_with_labels):
+                        if stop_reason:
+                            outcomes.append(("skipped", ""))
+                            continue
                         if deadline and i and time.time() > deadline - 8:
                             warnings.append(f"{site}: лимит времени скана — загружено {len(html_pages)} из {total} страниц")
-                            break
+                            stop_reason = "deadline"
+                            outcomes.append(("skipped", ""))
+                            continue
                         if on_progress:
                             try:
-                                on_progress(i + 1, total, f"[{ch_name}] {label}")
+                                on_progress(i + 1, total, f"[{ch_name}{'·' + prof.name if prof else ''}] {label}")
                             except Exception:
                                 pass
                         goto_ms = 18000
                         if deadline:
                             goto_ms = int(max(6000, min(goto_ms, (deadline - time.time() - 4) * 1000)))
+                        page = None
+                        captured: list = []
                         try:
-                            if page.is_closed():
-                                page = ctx.new_page()
-                            content = ""
                             try:
-                                page.goto(target_url, wait_until="domcontentloaded", timeout=goto_ms)
-                            except Exception as ge:  # noqa: BLE001
-                                # v4.1: таймаут goto ≠ пустая страница — часто карточки уже в DOM, забираем их
-                                try:
-                                    content = page.content()
-                                except Exception:  # noqa: BLE001
+                                with guest_engine.limiter(site).slot():
+                                    page = ctx.new_page()
+                                    page.on("response", lambda r, _c=captured: _c.append(r) if (
+                                        r.request.resource_type in ("xhr", "fetch") and guest_engine.XHR_ITEM_URL_RE.search(r.url)
+                                    ) else None)
                                     content = ""
-                                if not any(m in content for m in item_markers):
-                                    raise ge
-                                log.info("goto по таймауту, но карточки уже на странице (%s) — берём", label)
-                            if not content:
-                                try:
-                                    page.wait_for_selector(wait_sel, timeout=4500)
-                                except Exception:
-                                    page.wait_for_timeout(900)
-
-                                # Плавный микро-скролл для догрузки цен и слайдера фото
-                                try:
-                                    page.evaluate("window.scrollBy(0, 480)")
-                                    page.wait_for_timeout(200)
-                                    page.evaluate("window.scrollBy(0, 520)")
-                                    page.wait_for_timeout(180)
-                                except Exception:
-                                    pass
-
-                                content = page.content()
+                                    try:
+                                        page.goto(target_url, wait_until="domcontentloaded", timeout=goto_ms)
+                                    except Exception as ge:  # noqa: BLE001
+                                        # таймаут goto ≠ пустая страница — часто карточки уже в DOM, забираем их
+                                        content = _safe_content(page)
+                                        if not _has_page_data(content, data_markers):
+                                            raise ge
+                                    if not content:
+                                        content = _safe_content(page)
+                                        # данные уже во встроенном JSON / SSR-разметке — не ждём отрисовку
+                                        if not _has_page_data(content, data_markers) and not _is_block(content):
+                                            try:
+                                                page.wait_for_selector(wait_sel, timeout=4500)
+                                            except Exception:
+                                                page.wait_for_timeout(600)
+                                            content = _safe_content(page)
+                                    extra = _xhr_scripts(_read_xhr(captured))
+                                    if extra:
+                                        content = content.replace("</body>", extra + "</body>") if "</body>" in content else content + extra
+                            finally:
+                                if page is not None:
+                                    try:
+                                        page.close()  # вкладку закрываем сразу после получения данных
+                                    except Exception:
+                                        pass
                             blocked_now = (
                                 is_blocked_html(content) if site == "avito"
                                 else looks_hard_blocked(content, ok_markers)
                             )
                             if blocked_now:
+                                outcomes.append(("captcha", content))
                                 warnings.append(
-                                    "Avito запросил капчу. Нажмите «🔓 Капча / Куки», один раз пройдите проверку в окне браузера — куки сохранятся."
+                                    f"Avito показал капчу гостевому профилю {prof.name if prof else ''} — профиль сменён, страница в очереди повторов."
                                     if site == "avito"
-                                    else f"{site}: сайт показал антибот-проверку в браузере — повторите позже или включите прокси."
+                                    else f"{site}: сайт показал антибот-проверку — страница в очереди повторов."
                                 )
-                                break
-
+                                stop_reason = "captcha"  # на «сгоревшем» профиле дальше не идём
+                                continue
                             html_pages.append(content)
+                            outcomes.append(("ok", content))
                             errors_in_row = 0
-                            if site == "avito":
-                                _sync_cookies_from_ctx(ctx)
-                            if i + 1 < total:
-                                time.sleep(random.uniform(0.8, 1.5) if site == "avito" else random.uniform(0.3, 0.7))
                         except Exception as e:  # noqa: BLE001
                             errors_in_row += 1
-                            log.info("Ошибка загрузки вкладки (%s), переоткрываем вкладку...", e)
+                            outcomes.append(("error", ""))
+                            log.info("Ошибка загрузки вкладки (%s)", e)
                             try:
-                                page.close()
-                            except Exception:
-                                pass
-                            try:
-                                page = ctx.new_page()
+                                _ = ctx.pages
                             except Exception:  # noqa: BLE001
                                 _close_ctx()
-                                _open_ctx(headless=True, proxy=proxy, block_media=bool(cfg.get("browser_block_media", True)))
-                                page = ctx.new_page()
+                                _open_ctx(headless=True, proxy=proxy, profile_dir=want_dir)
                             msg = str(e).strip().splitlines()[0][:90] if str(e).strip() else type(e).__name__
                             warnings.append(f"Таймаут страницы «{label}» ({msg}).")
-                            # v4.1: одна медленная страница больше не обрывает весь скан — идём к следующему запросу
                             if errors_in_row >= 2:
-                                warnings.append(f"{site}: две страницы подряд не загрузились — остальные пропущены")
-                                break
-
-                    res_q.put((True, (html_pages, f"browser:{ch_name}", warnings)))
+                                warnings.append(f"{site}: две страницы подряд не загрузились — остальные в очередь повторов")
+                                stop_reason = "errors"
+                    if site == "avito" and prof is not None and html_pages:
+                        _sync_cookies_from_ctx(ctx, prof)
+                    res_q.put((True, (html_pages, f"browser:{ch_name}", warnings, outcomes)))
                 except Exception as e:  # noqa: BLE001
                     _close_ctx()
-                    res_q.put((True, ([], "browser", [str(e)])))
+                    res_q.put((True, ([], "browser", [str(e)], [("error", "")] * total)))
 
 
 _BROWSER_WORKER = _BrowserWorker()
@@ -841,11 +908,16 @@ def _fetch_urls_via_browser(
     site: str = "avito",
     wait_selector: str | None = None,
     ok_markers: tuple[str, ...] = (),
-) -> tuple[list[str], str, list[str]]:
+    stage: str = "search",
+):
+    """
+    Возвращает (html_pages, engine_label, warnings, outcomes), где outcomes — исход по каждой ссылке
+    [(ok|captcha|error|skipped, html)] для очереди повторов. stage="search" — без картинок/CSS, "deep" — с картинками.
+    """
     try:
         import playwright  # noqa: F401
     except ImportError:
-        return [], "none", ["Пакет playwright не установлен (запустите start.bat)."]
+        return [], "none", ["Пакет playwright не установлен (запустите start.bat)."], [("error", "")] * len(urls_with_labels)
 
     deadline = fetcher.scan_deadline()
     wait_sec = 140.0
@@ -863,11 +935,12 @@ def _fetch_urls_via_browser(
                 "wait_selector": wait_selector,
                 "ok_markers": ok_markers,
                 "deadline": deadline,
+                "stage": stage,
             },
             timeout=wait_sec,
         )
     except Exception as e:  # noqa: BLE001
-        return [], "browser", [str(e)]
+        return [], "browser", [str(e)], [("error", "")] * len(urls_with_labels)
 
 
 def fetch_urls_via_browser(
@@ -876,12 +949,75 @@ def fetch_urls_via_browser(
     wait_selector: str | None = None,
     ok_markers: tuple[str, ...] = (),
     on_progress: Callable[[int, int, str], None] | None = None,
-) -> tuple[list[str], str, list[str]]:
-    """Общий браузерный фолбэк для Юлы и Мешка (тот же прогретый воркер, без синхронизации кук Avito)."""
+    stage: str = "search",
+):
+    """Браузер для Юлы и Мешка (отдельный «чистый» гостевой контекст, параллельно с Avito)."""
     return _fetch_urls_via_browser(
         urls_with_labels, headless=True, on_progress=on_progress,
-        site=site, wait_selector=wait_selector, ok_markers=ok_markers,
+        site=site, wait_selector=wait_selector, ok_markers=ok_markers, stage=stage,
     )
+
+
+def run_market_pages(
+    site: str,
+    urls_plan: list[tuple[str, str]],
+    *,
+    parse: Callable[[str, str], list[dict]],
+    base: str,
+    empty_markers: tuple[str, ...],
+    ok_markers: tuple[str, ...],
+    wait_selector: str,
+    engine_mode: str = "auto",
+    on_progress: Callable[[int, int, str], None] | None = None,
+    label: str = "",
+    extra_headers: dict | None = None,
+) -> tuple[list[dict], list[str], bool, str, dict]:
+    """
+    v4.2: общий гостевой конвейер для Юлы и Мешка — HTTP (до 2 потоков, лимитер 1.2–2.7 с) → «чистый» браузер
+    без картинок/CSS → очередь повторов с паузой 30 с → 2 мин → 5 мин. Возвращает (cards, warnings, blocked, engine, metrics).
+    """
+    referer = {"r": base + "/"}
+
+    def _http(url: str, _profile) -> tuple[int, str, str]:
+        resp = fetcher.market_get(site, url, referer=referer["r"], ok_markers=ok_markers, extra_headers=extra_headers, timeout=12)
+        referer["r"] = resp.url
+        return resp.status_code, resp.text, resp.url
+
+    def _browser(ts: list) -> list[tuple[str, str]]:
+        res = fetch_urls_via_browser([(t.url, t.label) for t in ts], site=site, wait_selector=wait_selector,
+                                     ok_markers=ok_markers, on_progress=on_progress)
+        return browser_outcomes(res, len(ts))
+
+    pf = guest_engine.PageFetcher(
+        site,
+        http_fetch=_http,
+        browser_fetch=_browser,
+        parse=lambda h, u: parse(h, u or base),
+        is_empty=lambda h: any(m in (h or "").lower() for m in empty_markers),
+        is_block=lambda h: looks_hard_blocked(h, ok_markers),
+        engine_mode=engine_mode if engine_mode in ("auto", "browser", "http") else "auto",
+        pool=guest_engine.pool_for(site),
+        on_progress=on_progress,
+        label=label or site,
+    )
+    tasks = [guest_engine.PageTask(url=u, label=lbl) for u, lbl in urls_plan]
+    tasks.extend(guest_engine.tasks_from_queue(site, limit=2))
+    pf.run(tasks)
+    cards = [c for t in tasks for c in t.cards]
+    blocked = bool(tasks) and not any(t.status in ("ok", "empty") for t in tasks)
+    engine = "+".join(dict.fromkeys(pf.engines)) or "chrome_tls"
+    return cards, pf.warnings, blocked, engine, pf.metrics.as_dict()
+
+
+def browser_outcomes(res, n: int) -> list[tuple[str, str]]:
+    """Совместимость: старый формат (pages, label, warnings) → исходы по ссылкам (пропавшие — skipped)."""
+    if len(res) > 3 and res[3] is not None:
+        out = list(res[3])
+        return (out + [("skipped", "")] * n)[:n]
+    pages = list(res[0] or [])
+    if not pages and (res[2] if len(res) > 2 else None):
+        return [("error", "")] * n
+    return ([("ok", h) for h in pages] + [("empty", "")] * n)[:n]
 
 
 def unlock_avito_interactive(timeout_sec: int = 120) -> dict:
@@ -913,6 +1049,7 @@ def reset_all_engines(clear_cookies: bool = False) -> dict:
             _MARKET_BROWSER.submit("reset", {}, timeout=10.0)
         except Exception:
             pass
+    guest_engine.reset_all(clear_cookies=clear_cookies)
     _clean_stale_profile_locks()
     return {"ok": True, "cookies_cleared": clear_cookies}
 
@@ -975,68 +1112,24 @@ def scan_avito_pipeline(
         if len(urls_plan) >= max_urls:
             break
 
-    raw_cards: list[dict] = []
+    # v4.2: гостевой движок — HTTP (2 потока, гостевые профили) → браузер без картинок/CSS → очередь повторов
     warnings: list[str] = []
-    blocked = False
-    engine_used = "chrome_tls"
-    total_steps = len(urls_plan)
-    remaining_for_browser: list[tuple[str, str]] = []
-
-    if engine_mode == "browser":
-        remaining_for_browser = list(urls_plan)
-    else:
-        http_sess = AvitoHttpSession()
-        try:
-            http_sess.warmup()
-            for idx, (u, label) in enumerate(urls_plan):
-                if idx and fetcher.out_of_time(15):
-                    warnings.append(f"Avito: лимит времени скана — обработано {idx} из {total_steps} страниц")
-                    break
-                if on_progress:
-                    on_progress(idx + 1, total_steps, f"Сканируем: {label}")
-                try:
-                    resp = http_sess.get(u)
-                    if resp.status_code == 200:
-                        parsed_page = _parse_search_html(resp.text, resp.url)
-                        if not parsed_page and not is_genuine_empty_search_html(resp.text):
-                            # Avito отдал пустую JS-оболочку без карточек — переключаемся на реальный браузер!
-                            if engine_mode == "auto":
-                                log.info("Пустой ответ без карточек на %s — добираем через браузер...", label)
-                                remaining_for_browser = urls_plan[idx:]
-                            else:
-                                blocked = True
-                                warnings.append("Avito потребовал JS-проверку браузера. Переключите движок на «Авто».")
-                            break
-                        raw_cards.extend(parsed_page)
-                    else:
-                        if engine_mode == "auto":
-                            remaining_for_browser = urls_plan[idx:]
-                        else:
-                            warnings.append(f"Avito вернул HTTP {resp.status_code}")
-                        break
-                    if idx + 1 < total_steps:
-                        fetcher.human_delay()
-                except BlockedError as be:
-                    if engine_mode == "auto":
-                        log.info("Прямой TLS ограничен (%s) — передаём оставшиеся запросы в браузер...", be)
-                        remaining_for_browser = urls_plan[idx:]
-                    else:
-                        blocked = True
-                        warnings.append(f"{be}. Включите режим «Авто / Браузер» или нажмите «Капча / Куки».")
-                    break
-        finally:
-            http_sess.close()
-
-    if remaining_for_browser:
-        html_pages, browser_label, b_warns = _fetch_urls_via_browser(
-            remaining_for_browser, headless=True, on_progress=on_progress
-        )
-        engine_used = browser_label if not raw_cards else f"chrome_tls+{browser_label}"
-        warnings.extend(b_warns)
-        for h in html_pages:
-            raw_cards.extend(_parse_search_html(h, AVITO_BASE))
-        if not raw_cards and not html_pages and b_warns:
-            blocked = True
+    tasks = [guest_engine.PageTask(url=u, label=lbl, query=query, item_type=item_type) for u, lbl in urls_plan]
+    tasks.extend(guest_engine.tasks_from_queue("avito", limit=3))  # не догруженные прошлым сканом страницы
+    pf = avito_page_fetcher(engine_mode, on_progress)
+    pf.run(tasks)
+    warnings.extend(pf.warnings)
+    raw_cards: list[dict] = []
+    foreign_cards: dict[tuple[str, str], list[dict]] = {}
+    for t in tasks:
+        if t.from_queue and (t.query != query or t.item_type != item_type):
+            foreign_cards.setdefault((t.query, t.item_type), []).extend(t.cards)
+        else:
+            raw_cards.extend(t.cards)
+    engine_used = "+".join(dict.fromkeys(pf.engines)) or "chrome_tls"
+    blocked = bool(tasks) and not any(t.status in ("ok", "empty") for t in tasks)
+    if blocked and engine_mode != "auto" and not pf.warnings:
+        warnings.append("Avito ограничил доступ. Включите движок «Авто» или нажмите «🔓 Капча / Куки».")
 
     deduped: list[dict] = []
     seen_ids: set[str] = set()
@@ -1058,6 +1151,19 @@ def scan_avito_pipeline(
         )
 
     clean_items, junk_filtered = _enrich_and_filter(deduped)
+    # страницы из очереди повторов от прошлых запросов — фильтруем по СВОЕМУ запросу
+    for (fq, ftype), fcards in foreign_cards.items():
+        fresh = [c for c in fcards if (c.get("external_id") or c.get("url")) not in seen_ids]
+        for c in fresh:
+            seen_ids.add(c.get("external_id") or c.get("url") or "")
+        if fresh:
+            extra_clean, extra_junk = enrich_and_filter(
+                fresh, query=fq, exclude_keywords=exclude_keywords, item_type=ftype or "both",
+                strict_junk=strict_junk, blocked_sellers=blocked_sellers,
+            )
+            deduped.extend(fresh)
+            clean_items.extend(extra_clean)
+            junk_filtered += extra_junk
 
     # Балансировка Одежда + Обувь по одиночному бренду
     if (
@@ -1078,21 +1184,11 @@ def scan_avito_pipeline(
                 reg, supp_q, sort_avito=sort_avito, page=1,
                 min_price=min_price, max_price=max_price, only_delivery=only_delivery,
             )
-            supp_cards: list[dict] = []
-            if "browser" in engine_used:
-                h_list, _, _ = _fetch_urls_via_browser([(supp_url, supp_q)], headless=True)
-                for h in h_list:
-                    supp_cards.extend(_parse_search_html(h, AVITO_BASE))
-            else:
-                s2 = AvitoHttpSession()
-                try:
-                    r2 = s2.get(supp_url)
-                    if r2.status_code == 200:
-                        supp_cards.extend(_parse_search_html(r2.text, r2.url))
-                except Exception:
-                    pass
-                finally:
-                    s2.close()
+            supp_task = guest_engine.PageTask(url=supp_url, label=supp_q, query=supp_q, item_type=item_type)
+            pf2 = avito_page_fetcher("browser" if engine_used == "browser" else engine_mode, None)
+            pf2.max_cycles = 1
+            pf2.run([supp_task])
+            supp_cards: list[dict] = list(supp_task.cards)
             new_supp = [c for c in supp_cards if (c.get("external_id") or c.get("url")) not in seen_ids]
             for c in new_supp:
                 seen_ids.add(c.get("external_id") or c.get("url") or "")
@@ -1119,7 +1215,37 @@ def scan_avito_pipeline(
         "blocked": blocked,
         "warnings": warnings,
         "urls_scanned": [u for u, _ in urls_plan],
+        "fetch": pf.metrics.as_dict(),
     }
+
+
+def _avito_http_fetch(url: str, profile) -> tuple[int, str, str]:
+    sess = AvitoHttpSession(profile)
+    try:
+        sess.warmup()
+        resp = sess.get(url)
+        return resp.status_code, resp.text, resp.url
+    finally:
+        sess.close()
+
+
+def _avito_browser_fetch(tasks: list, on_progress=None, stage: str = "search") -> list[tuple[str, str]]:
+    res = _fetch_urls_via_browser([(t.url, t.label) for t in tasks], headless=True, on_progress=on_progress, stage=stage)
+    return browser_outcomes(res, len(tasks))
+
+
+def avito_page_fetcher(engine_mode: str = "auto", on_progress=None) -> guest_engine.PageFetcher:
+    return guest_engine.PageFetcher(
+        "avito",
+        http_fetch=_avito_http_fetch,
+        browser_fetch=lambda ts: _avito_browser_fetch(ts, on_progress),
+        parse=lambda html, url: _parse_search_html(html, url or AVITO_BASE),
+        is_empty=is_genuine_empty_search_html,
+        is_block=is_blocked_html,
+        engine_mode=engine_mode if engine_mode in ("auto", "browser", "http") else "auto",
+        on_progress=on_progress,
+        label="Avito",
+    )
 
 
 def search_avito(
@@ -1145,16 +1271,20 @@ def search_avito(
 
 def fetch_avito_item(url: str) -> Optional[dict]:
     """Загружает карточку товара Avito целиком: все фото в высоком разрешении, полное описание, состояние и продавца."""
+    # v4.2: гостевой профиль по HTTP; при капче — профиль «остывает», карточка берётся браузером (2-я ступень:
+    # картинки разрешены — нужны для превью и фото-проверки оригинальности)
     sess = AvitoHttpSession()
     html = ""
     try:
         resp = sess.get(url)
         if resp.status_code == 200:
             html = resp.text
-    except BlockedError:
-        pages_html, _, _ = _fetch_urls_via_browser([(url, "карточка товара")], headless=True)
-        if pages_html:
-            html = pages_html[0]
+    except BlockedError as be:
+        if int(getattr(be, "status_code", 0) or 0) in (401, 403, 429, 439, 503):
+            guest_engine.POOL.report_block(sess.profile, "карточка: капча")
+        res = _fetch_urls_via_browser([(url, "карточка товара")], headless=True, stage="deep")
+        if res[0]:
+            html = res[0][0]
     except Exception as e:  # noqa: BLE001
         log.info("Не удалось загрузить карточку %s: %s", url, e)
         return None

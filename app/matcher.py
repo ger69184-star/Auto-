@@ -1609,19 +1609,32 @@ def assess_authenticity(listing: dict, econ: dict | None = None, brand: str = ""
 
     if high_fake:
         risk += 8
+    # v4.2: цена — СЛАБАЯ улика. Дёшево ≠ подделка: незнающие продавцы, разбор шкафа, срочная продажа —
+    # это и есть «жир». Штраф за цену маленький, а у ношеной вещи / частника / домашних фото — вдвое меньше;
+    # сама по себе цена больше никогда не даёт 🔴 и «высокий риск».
+    seller_type = listing.get("seller_type") or detect_seller_type(f"{title} {desc}", listing.get("seller") or "")
+    catalog = _to_int_or_none(listing.get("catalog_photo"))
+    cheap_soft = (
+        seller_type == "private"
+        or catalog == 0
+        or cond_grade in ("good", "fair")
+        or any(m in text for m in PRIVATE_WARDROBE_MARKERS)
+        or any(w in text for w in UNKNOWING_SELLER_WORDS)
+    )
+    price_mult = 0.5 if cheap_soft else 1.0
     if market_est and price:
         ratio = price / market_est
-        if high_fake and ratio < 0.18:
-            risk += 45
-            flags.append(f"цена в {int(1 / max(ratio, 0.01))}× ниже рынка")
-        elif high_fake and ratio < 0.28:
-            risk += 25
-            flags.append("подозрительно дёшево для оригинала")
-        elif ratio < 0.15:
-            risk += 18
-            flags.append("цена сильно ниже рынка")
-        if high_fake and cond_grade in ("new_tag", "like_new") and ratio < 0.33:
-            risk += 12
+        if high_fake and ratio < 0.15:
+            risk += int(18 * price_mult)
+            flags.append(f"цена в {int(1 / max(ratio, 0.01))}× ниже рынка — запросите фото бирок")
+        elif high_fake and ratio < 0.25:
+            risk += int(8 * price_mult)
+            flags.append("дешевле обычного для оригинала — уточните бирки")
+        elif not high_fake and ratio < 0.10:
+            risk += int(6 * price_mult)
+            flags.append("цена сильно ниже рынка — уточните состояние")
+        if high_fake and cond_grade in ("new_tag", "like_new") and ratio < 0.25:
+            risk += 8
             flags.append("«новая» вещь за бесценок")
 
     soft = [m for m in SOFT_FAKE_MARKERS if re.search(_B + re.escape(m), text)]
@@ -1636,7 +1649,6 @@ def assess_authenticity(listing: dict, econ: dict | None = None, brand: str = ""
         risk += 12
         flags.append("«качество люкс/премиум»")
 
-    seller_type = listing.get("seller_type") or detect_seller_type(f"{title} {desc}", listing.get("seller") or "")
     if seller_type == "shop":
         risk += 15
         flags.append("магазин / перекуп")
@@ -1670,14 +1682,18 @@ def assess_authenticity(listing: dict, econ: dict | None = None, brand: str = ""
     months = seller_account_months(listing.get("seller_since"))
     reviews = _to_int_or_none(listing.get("seller_reviews"))
     ratio = (price / market_est) if (market_est and price) else None
-    if high_fake and months is not None and months < 2 and (reviews or 0) == 0 and ratio is not None and ratio < 0.45:
+    if (high_fake and months is not None and months < 2 and (reviews or 0) == 0 and ratio is not None and ratio < 0.30
+            and catalog != 0):
         red.append("новый аккаунт без отзывов + дешёвый хайп-бренд")
         risk += 30
     retail_est = int(market_est * 1.25) if (market_est and cond_grade == "new_tag") else None
     if high_fake and retail_est and price and price < retail_est * 0.15:
-        red.append(f"«новое с биркой» дешевле 15% ритейла (~{retail_est} ₽)")
-        risk += 25
-    catalog = _to_int_or_none(listing.get("catalog_photo"))
+        if catalog == 1 or seller_type == "shop":
+            red.append(f"«новое с биркой» дешевле 15% ритейла (~{retail_est} ₽) + каталожное фото / магазин")
+            risk += 25
+        else:
+            flags.append(f"«новое с биркой» дешевле 15% ритейла (~{retail_est} ₽) — попросите фото бирок")
+            risk += 8
     if catalog == 1:
         flags.append("фото из каталога (белый студийный фон)")
         risk += 18 if high_fake else 8
@@ -1808,7 +1824,7 @@ def compute_fat(listing: dict, econ: dict, cond: dict, auth: dict, cfg: dict | N
             and not auth.get("strong_proof")
         )
         and (econ.get("sell_days_max") or 99) <= 24
-        and (listing.get("price") or 0) >= 500
+        and (listing.get("price") or 0) >= 300
     )
     if is_fat:
         reasons.append(f"+{profit} ₽ чистыми · ROI {roi}%")
@@ -2088,10 +2104,11 @@ def is_junk_listing(
             if b and (b == seller or (len(b) >= 4 and b in seller)):
                 return True, f"продавец в ЧС ({bs})"
 
-    if price is None or price < 300:
+    if price is None or price < 200:
         # Аукционы «от 1 рубля» на Мешке — не мусор, если это не фейковая цена фиксированного лота
+        # v4.2: порог 300 → 200 ₽ — дешёвые футболки/поло за 200–300 ₽ это находки, а не «договорная цена»
         if not (listing.get("deal_type") == "auction" and price and price >= 1):
-            return True, "фейковая/договорная цена (< 300 ₽)"
+            return True, "фейковая/договорная цена (< 200 ₽)"
     if price and price > 600_000:
         return True, "аномальная цена"
 

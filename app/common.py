@@ -264,7 +264,7 @@ def _junk_group(reason: str) -> str:
     if not r:
         return "другое"
     if r.startswith("фейковая/договорная цена"):
-        return "цена < 300 ₽"
+        return "цена < 200 ₽"
     if r.startswith("реплика/спам"):
         return "реплика / спам-фраза"
     if r.startswith("стоп-слово"):

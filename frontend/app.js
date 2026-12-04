@@ -229,14 +229,14 @@ async function refreshCounters() {
     if (sc.running) {
       side.textContent = `⏳ ${sc.progress_label || "Сканирование…"}`;
     } else if (appSettings.sniper_enabled && sc.sniper_last_at) {
-      side.textContent = `🎯 Снайпер: ${sc.sniper_last_at.slice(11, 19)} · новых +${sc.sniper_last_new || 0}${sc.sniper_last_error ? " · ⚠️ " + sc.sniper_last_error : ""}`;
+      side.textContent = `🎯${sc.sniper_night ? "🌙" : ""} Снайпер: ${sc.sniper_last_at.slice(11, 19)} · новых +${sc.sniper_last_new || 0}${sc.sniper_next_sec ? ` · след. через ~${sc.sniper_next_sec} с` : ""}${sc.sniper_last_error ? " · ⚠️ " + sc.sniper_last_error : ""}`;
     } else if (sc.last_scan_at) {
       const eng = sc.last_engine && sc.last_engine.includes("browser") ? "Браузер" : "Chrome TLS";
       const fatTxt = sc.last_fat ? ` · 🔥 ${sc.last_fat}` : "";
       side.textContent = `Скан: +${sc.last_found} годных${fatTxt} (${eng})`;
     } else {
       side.textContent = sc.has_cookies
-        ? "🟢 Куки Avito активны · готов"
+        ? `🟢 Гостевой режим (${sc.guest?.current || "p1"}) · готов`
         : `Готов: ${(sc.sources_enabled || ALL_SOURCES).map((x) => SOURCE_META[x]?.label || x).join(" · ")}`;
     }
   } catch (_) {}
@@ -1159,6 +1159,29 @@ function pipelineHtml(p, replicas) {
   </div>${ex ? `<details class="pipe-ex"><summary class="muted">Что отсеяла ступень 1</summary><ul>${ex}</ul></details>` : ""}`;
 }
 
+// v4.2: метрики гостевого движка загрузки
+function fetchPills(f) {
+  if (!f || !f.pages_total) return "";
+  const parts = [
+    `<span class="metric-pill" title="Страниц выдачи загружено с первой попытки">📄 С 1-й попытки: <b>${f.first_try || 0}</b>/${f.pages_total}</span>`,
+  ];
+  if (f.via_retry) parts.push(`<span class="metric-pill" style="color:var(--green)" title="Догружено через очередь повторов (другой гостевой профиль / браузер)">↻ Через повтор: <b>${f.via_retry}</b></span>`);
+  if (f.queued) parts.push(`<span class="metric-pill" style="color:var(--yellow)" title="Не успели в этот скан — догрузятся в начале следующего">⏳ В очереди: <b>${f.queued}</b></span>`);
+  if (f.captchas) parts.push(`<span class="metric-pill" style="color:var(--yellow)" title="Капчи / тихие блоки — профиль сменён">🛡️ Капч: <b>${f.captchas}</b> · смен профиля: <b>${f.rotations || 0}</b></span>`);
+  if (f.paused_sec) parts.push(`<span class="metric-pill" title="Адаптивная пауза после антибота (30 с → 2 мин → 5 мин)">💤 Пауза: <b>${Math.round(f.paused_sec)}</b> с</span>`);
+  return parts.join("");
+}
+
+function fetchLine(f) {
+  if (!f || !f.pages_total) return "";
+  const bits = [`📄 ${f.first_try || 0}/${f.pages_total} с 1-й попытки`];
+  if (f.via_retry) bits.push(`↻ ${f.via_retry} через повтор`);
+  if (f.queued) bits.push(`⏳ ${f.queued} в очереди`);
+  if (f.captchas) bits.push(`🛡️ капч ${f.captchas}`);
+  if (f.elapsed_sec) bits.push(`${f.elapsed_sec} с`);
+  return `<div class="muted" title="Гостевой движок: HTTP + браузер, профиль ${esc(f.profile || "")}">${bits.join(" · ")}</div>`;
+}
+
 function renderScanReport(r) {
   const box = document.getElementById("scan-report");
   box.classList.remove("hidden", "blocked");
@@ -1177,7 +1200,8 @@ function renderScanReport(r) {
       <span class="metric-pill">👕 <b>${r.clothing_count ?? 0}</b> · 👟 <b>${r.footwear_count ?? 0}</b></span>
       <span class="metric-pill" style="color:var(--fat)">🔥 Жир: <b>${r.fat_count ?? 0}</b></span>
       ${crossTxt}
-      ${r.elapsed_sec ? `<span class="muted">${r.elapsed_sec} с</span>` : ""}
+      ${fetchPills(r.fetch_metrics)}
+      ${r.elapsed_sec ? `<span class="metric-pill" title="Общее время скана: загрузка + оценка + сохранение">⏱️ <b>${r.elapsed_sec}</b> с</span>` : ""}
     </div>
   `;
 
@@ -1188,6 +1212,7 @@ function renderScanReport(r) {
         <span class="muted">${esc(engineLabel(v.engine))}</span></div>
       <div>Найдено <b>${v.raw_found ?? 0}</b> · мусор <b>${v.junk_filtered ?? 0}</b> · годных <b>${v.stored ?? v.found ?? 0}</b></div>
       ${v.clones_collapsed ? `<div class="muted">Клонов схлопнуто: ${v.clones_collapsed}</div>` : ""}
+      ${fetchLine(v.fetch)}
       ${(v.junk_reasons || []).length ? `<div class="muted" title="Почему отсеяно">🧹 ${v.junk_reasons.map((j) => `${esc(j.reason)}: ${j.count}`).join(" · ")}</div>` : ""}
       ${v.blocked ? `<div style="color:var(--yellow)">⚠️ Капча / блок</div>` : ""}
     </div>`).join("");
@@ -2282,6 +2307,8 @@ async function loadSettings() {
     document.getElementById("set-fast-browser").checked = s.browser_block_media !== false;
     document.getElementById("set-sniper").checked = !!s.sniper_enabled;
     document.getElementById("set-sniper-interval").value = s.sniper_interval_sec ?? 45;
+    document.getElementById("set-sniper-night").checked = s.sniper_night_mode !== false;
+    loadGuestStatus();
     document.getElementById("set-sniper-max").value = s.sniper_max_price ?? 1500;
     document.getElementById("set-sniper-queries").value = s.sniper_queries || "";
     document.getElementById("set-sniper-delivery").checked = s.sniper_only_delivery !== false;
@@ -2359,6 +2386,7 @@ document.getElementById("save-settings").addEventListener("click", async () => {
     browser_block_media: document.getElementById("set-fast-browser").checked,
     sniper_enabled: document.getElementById("set-sniper").checked,
     sniper_interval_sec: numOr(document.getElementById("set-sniper-interval").value, 45),
+    sniper_night_mode: document.getElementById("set-sniper-night").checked,
     sniper_max_price: numOr(document.getElementById("set-sniper-max").value, 1500),
     sniper_queries: document.getElementById("set-sniper-queries").value.trim(),
     sniper_only_delivery: document.getElementById("set-sniper-delivery").checked,
@@ -2463,6 +2491,25 @@ document.getElementById("tg-test-btn").addEventListener("click", async () => {
     toast(e.message, true);
   }
 });
+
+async function loadGuestStatus() {
+  const box = document.getElementById("guest-status");
+  if (!box) return;
+  try {
+    const sc = await api("GET", "/api/scan/status");
+    const g = sc.guest || {};
+    const profs = (g.profiles || []).map((p) => {
+      const state = p.cooling_sec > 0 ? `💤 остывает ${p.cooling_sec} с` : (p.name === g.current ? "▶️ активен" : "✅ готов");
+      return `<span class="metric-pill" title="TLS-отпечаток ${esc(p.fingerprint)} · капч: ${p.blocks} · страниц: ${p.ok_pages}">${esc(p.name)}: ${state}</span>`;
+    }).join("");
+    box.innerHTML = `${profs}
+      ${g.breaker_open_sec ? `<span class="metric-pill" style="color:var(--yellow)">🛡️ Avito на паузе ещё ${g.breaker_open_sec} с</span>` : ""}
+      ${g.retry_pending ? `<span class="metric-pill">⏳ В очереди повторов: <b>${g.retry_pending}</b></span>` : ""}
+      ${g.night ? `<span class="metric-pill">🌙 Ночной режим снайпера</span>` : ""}`;
+  } catch (_) {
+    box.textContent = "";
+  }
+}
 
 document.getElementById("sniper-run-btn").addEventListener("click", async (ev) => {
   const btn = ev.currentTarget;

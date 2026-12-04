@@ -241,65 +241,15 @@ def _fetch_pages(
     urls_plan: list[tuple[str, str]],
     engine_mode: str,
     on_progress: Callable[[int, int, str], None] | None = None,
-) -> tuple[list[dict], list[str], bool, str]:
-    cards: list[dict] = []
-    warnings: list[str] = []
-    blocked = False
-    engine = "chrome_tls"
-    remaining: list[tuple[str, str]] = []
-    referer = MESHOK_BASE + "/"
-    extra = {"Accept-Language": "ru-RU,ru;q=0.9"}
+) -> tuple[list[dict], list[str], bool, str, dict]:
+    """v4.2: гостевой конвейер (HTTP 2 потока → браузер без картинок → очередь повторов) — см. avito.run_market_pages."""
+    from app.avito import run_market_pages  # локальный импорт: общий браузерный воркер
 
-    if engine_mode == "browser":
-        remaining = list(urls_plan)
-    else:
-        for idx, (u, label) in enumerate(urls_plan):
-            if idx and fetcher.out_of_time(12):
-                warnings.append(f"Мешок: лимит времени скана — обработано {idx} из {len(urls_plan)} страниц")
-                break
-            if on_progress:
-                on_progress(idx + 1, len(urls_plan), f"Мешок: {label}")
-            try:
-                resp = fetcher.market_get(SITE, u, referer=referer, ok_markers=OK_MARKERS, extra_headers=extra, timeout=12)
-                referer = resp.url
-                if resp.status_code == 200:
-                    page_cards = parse_search_html(resp.text, resp.url)
-                    if not page_cards and not any(m in resp.text.lower() for m in EMPTY_MARKERS):
-                        if engine_mode == "auto":
-                            remaining = urls_plan[idx:]
-                        else:
-                            warnings.append("Мешок отдал пустую страницу без лотов.")
-                        break
-                    cards.extend(page_cards)
-                else:
-                    if engine_mode == "auto":
-                        remaining = urls_plan[idx:]
-                    else:
-                        warnings.append(f"Мешок вернул HTTP {resp.status_code}")
-                    break
-                if idx + 1 < len(urls_plan):
-                    fetcher.market_delay()
-            except BlockedError as be:
-                if engine_mode == "auto":
-                    remaining = urls_plan[idx:]
-                else:
-                    blocked = True
-                    warnings.append(str(be))
-                break
-
-    if remaining:
-        from app.avito import fetch_urls_via_browser
-
-        pages, label, b_warns = fetch_urls_via_browser(
-            remaining, site=SITE, wait_selector=BROWSER_WAIT_SELECTOR, ok_markers=OK_MARKERS, on_progress=on_progress,
-        )
-        engine = label if not cards else f"chrome_tls+{label}"
-        warnings.extend(b_warns)
-        for h in pages:
-            cards.extend(parse_search_html(h, MESHOK_BASE))
-        if not cards and not pages and b_warns:
-            blocked = True
-    return cards, warnings, blocked, engine
+    return run_market_pages(
+        SITE, urls_plan, parse=parse_search_html, base=MESHOK_BASE, empty_markers=EMPTY_MARKERS, ok_markers=OK_MARKERS,
+        wait_selector=BROWSER_WAIT_SELECTOR, engine_mode=engine_mode, on_progress=on_progress, label="Мешок",
+        extra_headers={"Accept-Language": "ru-RU,ru;q=0.9"},
+    )
 
 
 def scan_meshok(
@@ -326,7 +276,7 @@ def scan_meshok(
             break
     urls_plan = urls_plan[:6]
 
-    cards, warnings, blocked, engine = _fetch_pages(urls_plan, engine_mode, on_progress)
+    cards, warnings, blocked, engine, fetch_metrics = _fetch_pages(urls_plan, engine_mode, on_progress)
     deduped = dedup_by_id(cards)
 
     # pN — страница, а не цена: фильтр по цене делаем сами (аукционы оцениваем отдельно)
@@ -363,6 +313,7 @@ def scan_meshok(
         "clothing_count": sum(1 for x in clean if x.get("category") == "clothing"),
         "footwear_count": sum(1 for x in clean if x.get("category") == "footwear"),
         "engine": engine,
+        "fetch": fetch_metrics,
         "blocked": blocked,
         "warnings": warnings,
         "urls_scanned": [u for u, _ in urls_plan],
@@ -494,8 +445,9 @@ def fetch_meshok_item(url: str) -> Optional[dict]:
     except BlockedError:
         from app.avito import fetch_urls_via_browser
 
-        pages, _, _ = fetch_urls_via_browser([(target, "лот Мешка")], site=SITE, wait_selector="h1", ok_markers=OK_MARKERS)
-        html = pages[0] if pages else ""
+        res = fetch_urls_via_browser([(target, "лот Мешка")], site=SITE, wait_selector="h1", ok_markers=OK_MARKERS,
+                                     stage="deep")
+        html = res[0][0] if res[0] else ""
     except Exception as e:  # noqa: BLE001
         log.info("Мешок: не удалось загрузить %s: %s", url, e)
         return None

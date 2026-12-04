@@ -3,7 +3,7 @@ chcp 65001 >nul
 setlocal EnableExtensions
 cd /d "%~dp0"
 
-title Auto-Avito 4.1 Resale Practice — комбайн ресейлера одежды и обуви
+title Auto-Avito 4.2 Guest Engine — комбайн ресейлера одежды и обуви
 
 rem v3.5: проверки через "if errorlevel 1" вне скобок — %errorlevel% внутри ( ) раскрывается
 rem при разборе блока и давал ложные срабатывания / пропуски ошибок.

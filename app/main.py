@@ -1,5 +1,5 @@
 """
-FastAPI-приложение Auto-Avito v4.1 Resale Practice — Multi-Marketplace (антифейк-конвейер, траст продавца, снайпер, Telegram):
+FastAPI-приложение Auto-Avito v4.2 Guest Engine — Multi-Marketplace (антифейк-конвейер, траст продавца, снайпер, Telegram):
   * параллельный скан Avito + Юла + Мешок (каждая площадка в своём потоке и со своим таймаутом);
   * режим «🔥 Весь жир» — только лоты с максимальной чистой маржой/ROI на всех площадках;
   * оценка стоимости с учётом линейки/коллаборации/материала, риск подделки, аукционы Мешка;
@@ -18,7 +18,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from app import blacklist, db, fetcher, photo_match, scheduler, settings, telegram, vision
+from app import blacklist, db, fetcher, guest_engine, photo_match, scheduler, settings, telegram, vision
 from app.avito import unlock_avito_interactive
 from app.config import AVITO_BASE, BRAND_ALIASES, BRAND_EST_RESALE, SOURCES, known_brands, normalize_sources, source_from_url
 from app.importer import fetch_item_any, import_text
@@ -51,7 +51,7 @@ async def lifespan(app: FastAPI):
         pass
 
 
-app = FastAPI(title="Auto-Avito — комбайн ресейлера одежды и обуви", version="4.1.0", lifespan=lifespan)
+app = FastAPI(title="Auto-Avito — комбайн ресейлера одежды и обуви", version="4.2.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -72,7 +72,7 @@ def _comm() -> float:
 # ---------------------------------------------------------------------------
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "version": "4.1.0"}
+    return {"status": "ok", "version": "4.2.0"}
 
 
 @app.get("/api/brands")
@@ -149,6 +149,7 @@ def scan_status():
         "has_curl_cffi": fetcher.HAS_CURL_CFFI,
         "enabled_filters": len(db.list_filters(only_enabled=True)),
         "sources_enabled": normalize_sources(s.get("sources_enabled")),
+        "guest": guest_engine.status(),  # v4.2: гостевые профили, предохранитель, очередь повторов, ночной режим
         **scheduler.status(),
     }
 

@@ -134,7 +134,7 @@ _TAG_TONE = {
 STAGE1_LUX_BRANDS = {
     "Stone Island", "BAPE", "Rick Owens", "Rick Owens DRKSHDW", "Raf Simons", "CP Company", "Arc'teryx", "Miu Miu",
 }
-NEW_CHEAP_RATIO = 0.25  # «Новое» люкса/хайпа дешевле 25% медианы — оригинал с бирками так не сливают
+NEW_CHEAP_RATIO = 0.15  # v4.2: было 0.25; «Новое» люкса/хайпа дешевле 25% медианы — оригинал с бирками так не сливают
 _NEG = r"(?<!не\s)(?<!нет\s)(?<!без\s)"
 _STAGE1_SIZE_RES = (
     (re.compile(r"(?<![\d.,])(3[5-9])\s*[-–]\s*(4[0-5])(?![\d.,])(?!\s*(?:см|cm|кг|лет|год|мм|%|₽|р\b|руб))"), "ряд размеров обуви"),
@@ -402,25 +402,34 @@ def analyze(
         add(min(1.6, 0.8 * len(lux)), "lux", f"маркеры «{lux[0]}» в тексте")
     elif soft and hype:
         add(0.4, "shop", f"магазинная формулировка «{soft[0]}»")
-    if _SHOUTING_RE.search(text) and hype and ratio is not None and ratio < 0.45:
+    if _SHOUTING_RE.search(text) and hype and ratio is not None and ratio < 0.30:
         add(0.7, "shouting", "кричит «100% оригинал» при подозрительно низкой цене")
 
     # ---------------- цена ----------------
+    # v4.2: цена — слабая улика (дёшево ≠ реплика: незнающие продавцы и разбор шкафа — это и есть жир).
+    # Веса снижены в ~2 раза, а у ношеной вещи / частника / домашних фото / «вещи мужа» — ещё вдвое.
+    _st = auth.get("seller_type") or listing.get("seller_type") or ""
+    _cat = _to_int_or_none(listing.get("catalog_photo"))
+    cheap_soft = (
+        grade in ("good", "fair") or _st == "private" or _cat == 0
+        or any(m in text for m in PRIVATE_WARDROBE_MARKERS) or any(w in text for w in UNKNOWING_SELLER_WORDS)
+    )
+    pm = 0.5 if cheap_soft else 1.0
     if ratio is not None:
         pct = int(ratio * 100)
         if hype:
-            if ratio < 0.18:
-                add(2.7, "cheap", f"цена {pct}% рынка {brand} — оригинал так не продают")
-            elif ratio < 0.28:
-                add(1.8, "cheap", f"цена {pct}% рынка {brand} — подозрительно дёшево")
-            elif ratio < 0.40:
-                add(0.9, "cheap", f"цена {pct}% рынка — ниже обычного для оригинала")
+            if ratio < 0.15:
+                add(1.4 * pm, "cheap", f"цена {pct}% рынка {brand} — попросите фото бирок")
+            elif ratio < 0.25:
+                add(0.7 * pm, "cheap", f"цена {pct}% рынка {brand} — дешевле обычного")
+            elif ratio < 0.35:
+                add(0.25 * pm, "cheap", f"цена {pct}% рынка — ниже обычного для оригинала")
             elif ratio >= 0.55:
                 add(-0.6, "fair_price", f"цена {pct}% рынка — адекватна оригиналу")
-            if grade in ("new_tag", "like_new") and ratio < 0.33:
-                add(0.9, "cheap", "«новое» хайп-бренда за бесценок")
-        elif ratio < 0.15:
-            add(0.8, "cheap", f"цена {pct}% рынка — очень дёшево")
+            if grade in ("new_tag", "like_new") and ratio < 0.25:
+                add(0.6, "cheap", "«новое» хайп-бренда за бесценок")
+        elif ratio < 0.10:
+            add(0.3 * pm, "cheap", f"цена {pct}% рынка — очень дёшево")
 
     # ---------------- продавец ----------------
     seller_type = auth.get("seller_type") or listing.get("seller_type") or ""
@@ -438,8 +447,8 @@ def analyze(
     if months is not None:
         if months < 2:
             add(1.0, "new_acc", "аккаунту меньше 2 месяцев")
-            if hype and (reviews or 0) == 0 and ratio is not None and ratio < 0.45:
-                add(1.2, "new_acc", "новый аккаунт без отзывов + дешёвый хайп — классика реплик")
+            if hype and (reviews or 0) == 0 and ratio is not None and ratio < 0.30:
+                add(0.8, "new_acc", "новый аккаунт без отзывов + дешёвый хайп — классика реплик")
         elif months < 6:
             add(0.4, "new_acc", f"аккаунту {months} мес.")
         elif months >= 24:

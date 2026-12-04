@@ -240,7 +240,7 @@ class SpeedAndTimeoutTest(unittest.TestCase):
         self.assertEqual(len(clean), 1)
         self.assertEqual(junk, 1)
         reasons = common.junk_reasons_snapshot("meshok")
-        self.assertEqual(reasons[0]["reason"], "цена < 300 ₽")
+        self.assertEqual(reasons[0]["reason"], "цена < 200 ₽")
 
 
 if __name__ == "__main__":
