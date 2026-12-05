@@ -300,8 +300,38 @@ function aiBoxHtml(l) {
     ${aiTagsHtml(l)}
     ${a.summary ? `<div class="ai-summary">${esc(a.summary)}</div>` : ""}
     ${reasons ? `<details class="ai-details" open><summary>Почему так (вклад признаков)</summary><ul class="ai-reasons">${reasons}</ul></details>` : ""}
+    ${visionBoxHtml(l)}
     ${checklist ? `<div class="ai-check-h">📋 Что запросить у продавца перед покупкой:</div><ul class="ai-checklist">${checklist}</ul>` : ""}
   </div>`;
+}
+
+// v4.3: 👁️ что увидело зрение — локальный осмотр всех фото и вердикт vision-модели
+function visionBoxHtml(l) {
+  const vis = l.vision || {};
+  const loc = vis.local || {};
+  const ai = vis.ai || {};
+  const parts = [];
+  if (loc.photos) {
+    parts.push(`<div class="muted">🧪 Осмотр фото: ${(loc.notes || []).map(esc).join(" · ")}</div>`);
+  }
+  if (ai.error) {
+    parts.push(`<div class="muted">👁️ ИИ-зрение: ${esc(ai.error)}</div>`);
+  } else if (ai.verdict) {
+    const lbl = { original: "✅ похоже на оригинал", replica: "⛔ признаки подделки", unclear: "❔ ключевые детали не видны" }[ai.verdict] || ai.verdict;
+    const st = { ok: "✅", bad: "❌", unknown: "❔" };
+    const checks = (ai.checks || []).map((c) => `<li>${st[c.status] || "❔"} <b>${esc(c.point)}</b>${c.note ? ` — ${esc(c.note)}` : ""}</li>`).join("");
+    const flags = [...(ai.red_flags || []).map((x) => `<li class="neg">${esc(x)}</li>`), ...(ai.green_flags || []).map((x) => `<li class="pos">${esc(x)}</li>`)].join("");
+    parts.push(`<details class="ai-details" open><summary>👁️ ИИ-зрение (${esc(ai.model || "модель")}): <b>${lbl}</b>, уверенность ${ai.confidence ?? 0}%</summary>
+      ${ai.item ? `<div class="muted">На фото: ${esc(ai.item)}${ai.condition ? ` · состояние: ${esc(ai.condition)}` : ""}</div>` : ""}
+      ${flags ? `<ul class="ai-reasons">${flags}</ul>` : ""}
+      ${checks ? `<ul class="ai-checklist">${checks}</ul>` : ""}
+    </details>`);
+  }
+  const tw = (l.ai || {}).vision ? l.ai.vision.text_weight : 1;
+  if (parts.length && tw != null && tw < 1) {
+    parts.push(`<div class="muted">Текст объявления и цена учтены с весом ${Math.round(tw * 100)}% — решает то, что видно на фото.</div>`);
+  }
+  return parts.join("");
 }
 
 function condDetailsHtml(l) {
@@ -774,7 +804,8 @@ function renderInspectModal(l) {
         <button type="button" class="btn sm ${l.favorite ? "primary" : ""}" id="ins-fav">${l.favorite ? "★ На выкупе" : "☆ На выкуп"}</button>
         <button type="button" class="btn sm" id="ins-find-dups">📷 Похожие и тот же снимок в базе</button>
         ${appSettings.tg_enabled ? `<button type="button" class="btn sm" id="ins-tg">📲 В Telegram</button>` : ""}
-        <button type="button" class="btn sm" id="ins-photo-check" title="Белый студийный фон по краям = фото из каталога Poizon/1688/Weidian">🧪 Каталожное фото?</button>
+        <button type="button" class="btn sm" id="ins-photo-check" title="Осмотр всех фото: каталожные/живые, бирки крупно, коллаж, тот же снимок у другого продавца">🧪 Осмотреть фото</button>
+        <button type="button" class="btn sm" id="ins-vision-ai" title="Vision-модель смотрит на саму вещь: логотип, бирки, швы, фурнитуру (Настройки → 👁️ Зрение)">👁️ ИИ-зрение: проверить вещь</button>
         ${lensLinks(curImg) ? `<a class="btn sm" href="${esc(lensLinks(curImg).google)}" target="_blank" rel="noopener">🔍 Пробить: Google Lens ↗</a>
         <a class="btn sm" href="${esc(lensLinks(curImg).yandex)}" target="_blank" rel="noopener">🔍 Пробить: Яндекс ↗</a>` : ""}
         ${l.url ? `<a class="btn sm" href="${esc(l.url)}" target="_blank" rel="noopener">Открыть: ${esc(l.source_label || "площадка")} ↗</a>` : ""}
@@ -984,11 +1015,31 @@ function renderInspectModal(l) {
       listingsById.set(String(l.id), updated);
       renderInspectModal(updated);
       loadFeed();
-      toast(updated.catalog_photo === 1 ? "🧪 Фото похоже на каталожное (белый студийный фон) — попросите живые фото" : "🏠 Фото выглядит домашним");
+      const loc = (updated.vision || {}).local || {};
+      toast(loc.photos ? `🧪 Осмотрено фото: ${loc.photos}. ${(loc.notes || []).slice(1, 3).join("; ")}`
+        : updated.catalog_photo === 1 ? "🧪 Фото похоже на каталожное (белый студийный фон) — попросите живые фото" : "🏠 Фото выглядит домашним");
     } catch (err) {
       toast(err.message, true);
       btn.disabled = false;
-      btn.textContent = "🧪 Каталожное фото?";
+      btn.textContent = "🧪 Осмотреть фото";
+    }
+  });
+
+  document.getElementById("ins-vision-ai").addEventListener("click", async (ev) => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    btn.textContent = "👁️ Модель смотрит на вещь… (до 1–2 мин)";
+    try {
+      const updated = await api("POST", `/api/listings/${l.id}/vision-ai`);
+      listingsById.set(String(l.id), updated);
+      renderInspectModal(updated);
+      loadFeed();
+      const v = ((updated.vision || {}).ai) || {};
+      toast(`👁️ ИИ-зрение: ${{ original: "похоже на оригинал", replica: "признаки подделки", unclear: "деталей не видно" }[v.verdict] || "готово"} (${v.confidence ?? 0}%)`);
+    } catch (err) {
+      toast(err.message, true);
+      btn.disabled = false;
+      btn.textContent = "👁️ ИИ-зрение: проверить вещь";
     }
   });
 
@@ -2347,6 +2398,18 @@ async function loadSettings() {
     document.getElementById("set-ai-enabled").checked = s.replica_ai_enabled !== false;
     document.getElementById("set-ai-drop").checked = s.replica_ai_drop !== false;
     document.getElementById("set-ai-strictness").value = s.replica_ai_strictness || "max";
+    // v4.3: профиль скорости и 👁️ зрение
+    document.getElementById("set-speed-profile").value = s.speed_profile || "balanced";
+    document.getElementById("set-parallel").value = s.parallel_per_site ?? 2;
+    document.getElementById("set-photo-limit").value = s.photo_check_limit ?? 24;
+    document.getElementById("set-vision-local").checked = s.vision_local !== false;
+    document.getElementById("set-vai-enabled").checked = !!s.vision_ai_enabled;
+    document.getElementById("set-vai-provider").value = s.vision_ai_provider || "ollama";
+    document.getElementById("set-vai-url").value = s.vision_ai_base_url || "";
+    document.getElementById("set-vai-model").value = s.vision_ai_model || "";
+    document.getElementById("set-vai-key").value = s.vision_ai_key || "";
+    document.getElementById("set-vai-auto").value = s.vision_ai_auto ?? 3;
+    document.getElementById("set-vai-photos").value = s.vision_ai_photos ?? 4;
     fatSettings = { fat_min_profit: s.fat_min_profit ?? 4000, fat_min_roi: s.fat_min_roi ?? 40 };
     if (s.hide_high_fake && !hideFakesFeed) {
       hideFakesFeed = true;
@@ -2356,6 +2419,59 @@ async function loadSettings() {
     toast(e.message, true);
   }
 }
+
+// ---------- v4.3: профиль скорости и ИИ-зрение ----------
+let settingsPresets = null;
+const SPEED_FIELDS = {
+  delay_min: "set-dmin", delay_max: "set-dmax", parallel_per_site: "set-parallel", max_pages: "set-pages",
+  deep_fetch_limit: "set-deep-limit", sniper_interval_sec: "set-sniper-interval", photo_check_limit: "set-photo-limit",
+};
+async function loadPresets() {
+  if (settingsPresets) return settingsPresets;
+  try {
+    settingsPresets = await api("GET", "/api/settings/presets");
+  } catch (_) {
+    settingsPresets = { speed: {}, vision: {} };
+  }
+  return settingsPresets;
+}
+document.getElementById("set-speed-profile").addEventListener("change", async (e) => {
+  const p = (await loadPresets()).speed[e.target.value];
+  if (!p) return;
+  for (const [k, id] of Object.entries(SPEED_FIELDS)) {
+    const el = document.getElementById(id);
+    if (el && p[k] !== undefined) el.value = p[k];
+  }
+});
+for (const id of Object.values(SPEED_FIELDS)) {
+  const el = document.getElementById(id);
+  if (el) el.addEventListener("input", () => { document.getElementById("set-speed-profile").value = "custom"; });
+}
+document.getElementById("set-vai-provider").addEventListener("change", async (e) => {
+  const p = (await loadPresets()).vision[e.target.value];
+  if (!p || e.target.value === "custom") return;
+  document.getElementById("set-vai-url").value = p.base_url || "";
+  document.getElementById("set-vai-model").value = p.model || "";
+});
+function visionFormValues() {
+  return {
+    vision_ai_enabled: document.getElementById("set-vai-enabled").checked,
+    vision_ai_provider: document.getElementById("set-vai-provider").value || "ollama",
+    vision_ai_base_url: document.getElementById("set-vai-url").value.trim(),
+    vision_ai_model: document.getElementById("set-vai-model").value.trim(),
+    vision_ai_key: document.getElementById("set-vai-key").value.trim(),
+  };
+}
+document.getElementById("vai-test-btn").addEventListener("click", async () => {
+  const out = document.getElementById("vai-test-result");
+  out.textContent = "⏳ Отправляю тестовую картинку…";
+  try {
+    const r = await api("POST", "/api/vision-ai/test", visionFormValues());
+    out.textContent = r.ok ? `✅ Модель ${r.model || ""} ответила за ${r.sec} с` : `❌ ${r.error || "нет ответа"}`;
+  } catch (e) {
+    out.textContent = `❌ ${e.message}`;
+  }
+});
 
 // Пустое поле -> значение по умолчанию, но «0» — это осознанный ноль (а не «по умолчанию»)
 function numOr(raw, def) {
@@ -2413,6 +2529,14 @@ document.getElementById("save-settings").addEventListener("click", async () => {
     replica_ai_enabled: document.getElementById("set-ai-enabled").checked,
     replica_ai_drop: document.getElementById("set-ai-drop").checked,
     replica_ai_strictness: document.getElementById("set-ai-strictness").value || "max",
+    // v4.3
+    speed_profile: document.getElementById("set-speed-profile").value || "balanced",
+    parallel_per_site: numOr(document.getElementById("set-parallel").value, 2),
+    photo_check_limit: numOr(document.getElementById("set-photo-limit").value, 24),
+    vision_local: document.getElementById("set-vision-local").checked,
+    ...visionFormValues(),
+    vision_ai_auto: numOr(document.getElementById("set-vai-auto").value, 3),
+    vision_ai_photos: numOr(document.getElementById("set-vai-photos").value, 4),
   };
   if (!payload.sources_enabled.length) {
     toast("Оставьте включённой хотя бы одну площадку", true);

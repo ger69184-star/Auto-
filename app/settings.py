@@ -10,6 +10,38 @@ from app.config import ALL_SOURCES, DATA_DIR, DEFAULT_REGION, MAX_PAGES, SOURCES
 
 SETTINGS_PATH = DATA_DIR / "settings.json"
 
+# v4.3: готовые профили «скорость ↔ безопасность» подбора лотов. «balanced» — рекомендуемый по умолчанию:
+# ~1 запрос/с на площадку суммарно (2 потока × пауза 1.3–2.8 с) — антибот Avito почти не срабатывает,
+# а скан 2 страниц × 3 площадок укладывается в 40–70 с. Ручные значения — профиль «custom».
+SPEED_PROFILES = {
+    "safe": {
+        "label": "🛡️ Бережный — минимум капч (медленно, 1 поток)",
+        "delay_min": 2.4, "delay_max": 4.8, "parallel_per_site": 1, "max_pages": 2, "deep_fetch_limit": 6,
+        "sniper_interval_sec": 90, "photo_check_limit": 16,
+    },
+    "balanced": {
+        "label": "⚖️ Сбалансированный — рекомендуется",
+        "delay_min": 1.3, "delay_max": 2.8, "parallel_per_site": 2, "max_pages": 2, "deep_fetch_limit": 8,
+        "sniper_interval_sec": 60, "photo_check_limit": 24,
+    },
+    "fast": {
+        "label": "⚡ Быстрый — больше лотов, выше риск капчи",
+        "delay_min": 0.9, "delay_max": 2.0, "parallel_per_site": 2, "max_pages": 3, "deep_fetch_limit": 12,
+        "sniper_interval_sec": 40, "photo_check_limit": 32,
+    },
+}
+SPEED_KEYS = ("delay_min", "delay_max", "parallel_per_site", "max_pages", "deep_fetch_limit", "sniper_interval_sec",
+              "photo_check_limit")
+DEFAULT_SPEED_PROFILE = "balanced"
+
+# v4.3: 👁️ ИИ-зрение — пресеты подключения (OpenAI-совместимый API или локальная Ollama)
+VISION_PRESETS = {
+    "ollama": {"label": "Ollama на этом ПК (бесплатно, офлайн)", "base_url": "http://localhost:11434", "model": "qwen3-vl:8b"},
+    "proxyapi": {"label": "ProxyAPI.ru (оплата в рублях)", "base_url": "https://api.proxyapi.ru/openai/v1", "model": "gpt-4.1-mini"},
+    "openrouter": {"label": "OpenRouter", "base_url": "https://openrouter.ai/api/v1", "model": "google/gemini-2.5-flash"},
+    "custom": {"label": "Свой OpenAI-совместимый сервер", "base_url": "", "model": ""},
+}
+
 
 def _env_proxies() -> list[str]:
     raw = os.getenv("AVITO_PROXIES", "")
@@ -72,6 +104,19 @@ def defaults() -> dict:
         "my_shoe_size": "",
         "buy_budget": 5000,
         "my_city": "",  # v4.1: лоты в моём городе — забираю сам, без ПВЗ/пересылки
+        # v4.3: профиль скорости/безопасности и параметры, которые он задаёт
+        "speed_profile": DEFAULT_SPEED_PROFILE,
+        "parallel_per_site": 2,
+        "photo_check_limit": 24,
+        # v4.3: 👁️ зрение — осмотр всех фото кандидатов (локально) и ИИ-зрение (vision-модель)
+        "vision_local": True,
+        "vision_ai_enabled": False,
+        "vision_ai_provider": "ollama",
+        "vision_ai_base_url": VISION_PRESETS["ollama"]["base_url"],
+        "vision_ai_model": VISION_PRESETS["ollama"]["model"],
+        "vision_ai_key": "",
+        "vision_ai_auto": 3,
+        "vision_ai_photos": 4,
     }
 
 
@@ -97,7 +142,7 @@ def _to_bool(v) -> bool:
 
 def _normalize(s: dict) -> dict:
     s["region"] = normalize_region(s.get("region"))
-    s["max_pages"] = max(1, min(10, _to_int(s.get("max_pages"), 2)))
+    s["max_pages"] = max(1, min(5, _to_int(s.get("max_pages"), 2)))  # v4.3: как в avito.py (>5 стр. — капчи)
     s["max_retries"] = max(1, min(5, _to_int(s.get("max_retries"), 2)))
     s["delay_min"] = max(0.5, _to_float(s.get("delay_min"), 1.4))
     s["delay_max"] = max(s["delay_min"], _to_float(s.get("delay_max"), 3.2))
@@ -154,6 +199,24 @@ def _normalize(s: dict) -> dict:
     s["buy_budget"] = max(0, min(10_000_000, _to_int(s.get("buy_budget"), 5000)))
     s["my_city"] = str(s.get("my_city") or "").strip()[:60]
 
+    # v4.3: профиль скорости — выбранный пресет перезаписывает свои параметры (custom — ручные значения)
+    prof = str(s.get("speed_profile") or DEFAULT_SPEED_PROFILE).strip().lower()
+    s["speed_profile"] = prof if prof in SPEED_PROFILES or prof == "custom" else DEFAULT_SPEED_PROFILE
+    s["parallel_per_site"] = max(1, min(2, _to_int(s.get("parallel_per_site"), 2)))
+    s["photo_check_limit"] = max(0, min(60, _to_int(s.get("photo_check_limit"), 24)))
+    if s["speed_profile"] in SPEED_PROFILES:
+        for k in SPEED_KEYS:
+            s[k] = SPEED_PROFILES[s["speed_profile"]][k]
+    s["vision_local"] = _to_bool(s.get("vision_local", True))
+    s["vision_ai_enabled"] = _to_bool(s.get("vision_ai_enabled", False))
+    vp = str(s.get("vision_ai_provider") or "ollama").strip().lower()
+    s["vision_ai_provider"] = vp if vp in VISION_PRESETS else "custom"
+    s["vision_ai_base_url"] = str(s.get("vision_ai_base_url") or "").strip().rstrip("/")[:200]
+    s["vision_ai_model"] = str(s.get("vision_ai_model") or "").strip()[:120]
+    s["vision_ai_key"] = str(s.get("vision_ai_key") or "").strip()[:300]
+    s["vision_ai_auto"] = max(0, min(15, _to_int(s.get("vision_ai_auto"), 3)))
+    s["vision_ai_photos"] = max(1, min(8, _to_int(s.get("vision_ai_photos"), 4)))
+
     mode = str(s.get("engine_mode") or "auto").lower()
     if mode not in ("auto", "browser", "http"):
         mode = "auto"
@@ -199,7 +262,17 @@ def save_settings(data: dict) -> dict:
         "sniper_max_price", "sniper_only_delivery", "tg_enabled", "tg_token", "tg_chat_id", "tg_min_profit",
         "tg_only_green", "my_size", "my_shoe_size", "buy_budget", "my_city",
         "browser_block_media",
+        "speed_profile", "parallel_per_site", "photo_check_limit",
+        "vision_local", "vision_ai_enabled", "vision_ai_provider", "vision_ai_base_url", "vision_ai_model",
+        "vision_ai_key", "vision_ai_auto", "vision_ai_photos",
     )
+    # v4.3: ручная правка параметра пресета без явного выбора профиля → профиль «custom»
+    if "speed_profile" not in data and s.get("speed_profile") in SPEED_PROFILES:
+        preset = SPEED_PROFILES[s["speed_profile"]]
+        for k in SPEED_KEYS:
+            if k in data and str(data[k]).strip() != "" and _to_float(data[k], preset[k]) != float(preset[k]):
+                data = {**data, "speed_profile": "custom"}
+                break
     for k in allowed_keys:
         if k in data:
             s[k] = data[k]

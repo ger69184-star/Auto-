@@ -80,7 +80,7 @@ GRAY_MAX_STD = 9.0
 def _analysis_image(img: Image.Image) -> Image.Image:
     im = img.convert("RGB")
     w, h = im.size
-    k = ANALYSIS_SIDE / max(1, max(w, h))
+    k = ANALYSIS_SIDE / max(1, w, h)
     if k < 1:
         im = im.resize((max(24, int(w * k)), max(24, int(h * k))), Image.Resampling.BILINEAR)
     return im

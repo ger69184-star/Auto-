@@ -44,7 +44,7 @@ from app.matcher import (
     strip_comparison_mentions,
 )
 
-AI_VERSION = "4.1"
+AI_VERSION = "4.3"
 
 # v4.1: Ralph Lauren — «городские»/хайповые ретро-серии (Chicago, London, Tokyo, Chief Keef, Big Pony) подделывают массово
 RL_HYPE_SERIES_RE = re.compile(
@@ -117,6 +117,14 @@ TAGS = {
     "new_ads": ("📦", "Магазин «новых» вещей"),
     "household": ("🛋️", "Обычный человек (бытовые лоты)"),
     "low_trust": ("⛔", "Низкое доверие к продавцу"),
+    # v4.3: 👁️ зрение
+    "vision_ok": ("👁️", "ИИ-зрение: похоже на оригинал"),
+    "vision_bad": ("👁️", "ИИ-зрение: признаки подделки"),
+    "vision_unclear": ("👁️", "ИИ-зрение: деталей не видно"),
+    "tag_photo": ("🏷️", "Бирка на фото"),
+    "detail_photo": ("🔬", "Крупные планы деталей"),
+    "collage": ("🧩", "Коллаж как у магазинов"),
+    "few_photos": ("🖼️", "Мало/мелкие фото"),
 }
 _TAG_TONE = {
     "catalog": "red", "cheap": "red", "new_acc": "yellow", "size_run": "red", "colors": "red", "ask_tag": "info",
@@ -126,6 +134,8 @@ _TAG_TONE = {
     "worn": "green", "unknowing": "green", "fair_price": "green", "low_data": "info", "hype": "info",
     "bait": "red", "stuffing": "red", "new_cheap": "red", "photo_dup": "red", "nick": "red", "new_ads": "red",
     "household": "green", "low_trust": "red",
+    "vision_ok": "green", "vision_bad": "red", "vision_unclear": "info", "tag_photo": "green", "detail_photo": "green",
+    "collage": "yellow", "few_photos": "yellow",
 }
 
 # ---------------------------------------------------------------------------
@@ -300,6 +310,75 @@ def _mixed_script_tokens(text: str) -> list[str]:
     return out
 
 
+def vision_of(listing: dict) -> tuple[dict, dict]:
+    """(локальный осмотр фото, вердикт ИИ-зрения) из listing['vision'] (база) или listing['vision_local'] (скан)."""
+    vis = listing.get("vision") if isinstance(listing.get("vision"), dict) else {}
+    loc = vis.get("local") if isinstance(vis.get("local"), dict) else None
+    if not loc and isinstance(listing.get("vision_local"), dict):
+        loc = listing["vision_local"]
+    vai = vis.get("ai") if isinstance(vis.get("ai"), dict) else {}
+    return loc or {}, vai
+
+
+def local_vision_evidence(loc: dict, hype: bool) -> list[tuple[float, str, str]]:
+    """v4.3: улики из локального осмотра всех фото лота."""
+    out: list[tuple[float, str, str]] = []
+    n = int(loc.get("photos") or 0)
+    uniq = int(loc.get("unique") or n)
+    studio = int(loc.get("studio") or 0)
+    live = int(loc.get("live") or 0)
+    if n >= 2 and studio >= n:
+        out.append((1.5 if hype else 0.7, "catalog", f"все {n} фото студийные/каталожные — самой вещи у продавца не видно"))
+    elif studio and live and studio >= live:
+        out.append((0.6, "catalog", f"каталожные фото ({studio}) вперемешку с живыми ({live}) — часть фото может быть чужой"))
+    if live >= 3 and loc.get("same_setting"):
+        out.append((-1.1, "home_photo", f"{live} живых фото в одной обстановке — вещь снята самим продавцом"))
+    elif live >= 2 and not studio:
+        out.append((-0.7, "home_photo", f"{live} живых фото — не каталожные кадры"))
+    elif live == 1 and not studio:
+        out.append((-0.4, "home_photo", "живое фото"))
+    if int(loc.get("tags") or 0):
+        out.append((-0.8, "tag_photo", "крупный план бирки/этикетки — продавец показывает детали"))
+    if int(loc.get("details") or 0) >= 2:
+        out.append((-0.4, "detail_photo", f"крупные планы деталей ({loc['details']})"))
+    if int(loc.get("collage") or 0):
+        out.append((0.5, "collage", "коллаж из нескольких фото — стиль магазинов и байеров"))
+    if int(loc.get("people_studio") or 0) >= 2:
+        out.append((0.4, "catalog", "модель на студийных фото — как в каталоге магазина"))
+    foreign = loc.get("foreign") or []
+    if foreign:
+        out.append((2.0, "photo_dup", f"фото взято из чужого объявления («{str(foreign[0].get('title') or '')[:40]}»)"))
+    small = max(int(loc.get("lowres") or 0), int(loc.get("blurry") or 0))
+    if uniq <= 2 and hype:
+        out.append((0.3, "few_photos", f"всего {uniq} разных фото — деталей не разглядеть"))
+    elif uniq and small >= max(2, uniq * 0.6):
+        out.append((0.3, "few_photos", "фото мелкие/размытые — бирки и швы не разглядеть"))
+    return out
+
+
+def ai_vision_evidence(vai: dict, hype: bool) -> list[tuple[float, str, str]]:
+    """v4.3: улики из вердикта vision-модели (смотрела на саму вещь)."""
+    out: list[tuple[float, str, str]] = []
+    verdict = vai.get("verdict")
+    c = max(0, min(100, int(vai.get("confidence") or 0))) / 100
+    reds = vai.get("red_flags") or []
+    greens = vai.get("green_flags") or []
+    bad_checks = [x for x in (vai.get("checks") or []) if x.get("status") == "bad"]
+    if verdict == "replica":
+        why = reds[0] if reds else (bad_checks[0]["point"] + ": " + bad_checks[0]["note"] if bad_checks else "визуальные признаки подделки")
+        out.append((1.2 + 2.8 * c, "vision_bad", f"👁️ ИИ-зрение ({int(c * 100)}%): {why}"[:200]))
+    elif verdict == "original":
+        why = greens[0] if greens else "детали соответствуют оригиналу"
+        out.append((-(0.8 + 2.4 * c), "vision_ok", f"👁️ ИИ-зрение ({int(c * 100)}%): {why}"[:200]))
+    else:
+        out.append((0.0, "vision_unclear", "👁️ ИИ-зрение: ключевые детали (бирки, логотип) на фото не видны"))
+    if vai.get("brand_match") == "no":
+        out.append((0.9, "vision_bad", "👁️ ИИ-зрение: логотип/бирки не похожи на заявленный бренд"))
+    elif hype and verdict != "original" and not vai.get("brand_visible"):
+        out.append((0.3, "few_photos", "👁️ логотип и бирки бренда на фото не видно"))
+    return out
+
+
 def normalize_strictness(v) -> str:
     v = str(v or "").strip().lower()
     return v if v in STRICTNESS_LEVELS else DEFAULT_STRICTNESS
@@ -354,9 +433,15 @@ def analyze(
     grade = cond.get("grade") or ""
 
     contrib: list[tuple[float, str, str]] = []  # (вес, тег, объяснение)
+    kinds: list[str] = []  # v4.3: «text» — улики из описания/цены (их вес снижается, если ИИ видел саму вещь)
 
     def add(w: float, tag: str, why: str) -> None:
         contrib.append((w, tag, why))
+        kinds.append("other")
+
+    def add_t(w: float, tag: str, why: str) -> None:
+        contrib.append((w, tag, why))
+        kinds.append("text")
 
     # ---------------- априорная вероятность по бренду ----------------
     prior = -1.1 if hype else (-2.3 if brand else -1.8)
@@ -365,9 +450,9 @@ def analyze(
     hard = False
     if rl_series:
         if RL_EVIDENCE_RE.search(text):
-            add(-0.6, "proof", "Ralph Lauren: есть RN 41381 / QR / чек / история покупки")
+            add_t(-0.6, "proof", "Ralph Lauren: есть RN 41381 / QR / чек / история покупки")
         else:
-            add(1.4, "hype", f"Ralph Lauren «{rl_series.group(0).strip().title()}» — серию массово подделывают, бирок/доказательств нет")
+            add_t(1.4, "hype", f"Ralph Lauren «{rl_series.group(0).strip().title()}» — серию массово подделывают, бирок/доказательств нет")
     stop = replica_hit(text)
     if stop:
         if stop in HARD_REPLICA_LABELS:
@@ -375,8 +460,16 @@ def analyze(
             add(4.5, "stop", f"стоп-фраза «{stop}» — продавец сам признаёт копию")
         else:
             add(2.4, "stop", f"стоп-фраза перекупа: {stop}")
+    hard_text = hard  # продавец сам признал копию (до ступени 1)
     s1 = stage1_check(listing, market=econ.get("market_est"), cond=cond)
-    if s1["hit"]:
+    loc, vai = vision_of(listing)
+    _seen_item = (vai.get("verdict") == "original" and int(vai.get("confidence") or 0) >= 55) or (
+        int(loc.get("live") or 0) >= 2 and not int(loc.get("studio") or 0) and not loc.get("foreign"))
+    if s1["hit"] and s1["rule"] == "new_cheap" and _seen_item:
+        # v4.3: «новое за копейки» — это только цена; если вещь видно на живых фото / ИИ-зрение видит оригинал,
+        # это не приговор, а повод проверить
+        add_t(1.6, "new_cheap", s1["text"] + " — но на фото видна сама вещь")
+    elif s1["hit"]:
         hard = True
         add(4.0, {"size_run": "size_run", "china": "china", "bait": "bait", "stuffing": "stuffing", "new_cheap": "new_cheap"}[s1["rule"]],
             s1["text"] + " (ступень 1 конвейера)")
@@ -399,11 +492,11 @@ def analyze(
     soft = [m for m in SOFT_FAKE_MARKERS if re.search(_B + re.escape(m) + _E, text)]
     lux = [m for m in soft if m in ("lux", "люкс", "premium", "премиум", "vip", "турция", "турецк", "производство турция", "китай качество")]
     if lux:
-        add(min(1.6, 0.8 * len(lux)), "lux", f"маркеры «{lux[0]}» в тексте")
+        add_t(min(1.6, 0.8 * len(lux)), "lux", f"маркеры «{lux[0]}» в тексте")
     elif soft and hype:
-        add(0.4, "shop", f"магазинная формулировка «{soft[0]}»")
+        add_t(0.4, "shop", f"магазинная формулировка «{soft[0]}»")
     if _SHOUTING_RE.search(text) and hype and ratio is not None and ratio < 0.30:
-        add(0.7, "shouting", "кричит «100% оригинал» при подозрительно низкой цене")
+        add_t(0.7, "shouting", "кричит «100% оригинал» при подозрительно низкой цене")
 
     # ---------------- цена ----------------
     # v4.2: цена — слабая улика (дёшево ≠ реплика: незнающие продавцы и разбор шкафа — это и есть жир).
@@ -419,17 +512,17 @@ def analyze(
         pct = int(ratio * 100)
         if hype:
             if ratio < 0.15:
-                add(1.4 * pm, "cheap", f"цена {pct}% рынка {brand} — попросите фото бирок")
+                add_t(1.4 * pm, "cheap", f"цена {pct}% рынка {brand} — попросите фото бирок")
             elif ratio < 0.25:
-                add(0.7 * pm, "cheap", f"цена {pct}% рынка {brand} — дешевле обычного")
+                add_t(0.7 * pm, "cheap", f"цена {pct}% рынка {brand} — дешевле обычного")
             elif ratio < 0.35:
-                add(0.25 * pm, "cheap", f"цена {pct}% рынка — ниже обычного для оригинала")
+                add_t(0.25 * pm, "cheap", f"цена {pct}% рынка — ниже обычного для оригинала")
             elif ratio >= 0.55:
-                add(-0.6, "fair_price", f"цена {pct}% рынка — адекватна оригиналу")
+                add_t(-0.6, "fair_price", f"цена {pct}% рынка — адекватна оригиналу")
             if grade in ("new_tag", "like_new") and ratio < 0.25:
-                add(0.6, "cheap", "«новое» хайп-бренда за бесценок")
+                add_t(0.6, "cheap", "«новое» хайп-бренда за бесценок")
         elif ratio < 0.10:
-            add(0.3 * pm, "cheap", f"цена {pct}% рынка — очень дёшево")
+            add_t(0.3 * pm, "cheap", f"цена {pct}% рынка — очень дёшево")
 
     # ---------------- продавец ----------------
     seller_type = auth.get("seller_type") or listing.get("seller_type") or ""
@@ -490,36 +583,63 @@ def analyze(
 
     # ---------------- фото ----------------
     catalog = _to_int_or_none(listing.get("catalog_photo"))
-    if catalog == 1:
-        add(1.6 if hype else 0.6, "catalog", "фото из каталога (белый студийный фон Poizon/1688)")
-    elif catalog == 0:
-        add(-0.8, "home_photo", "живые домашние фото")
     imgs = listing.get("images") if isinstance(listing.get("images"), list) else []
-    if len(imgs) == 1 and hype and len(desc) >= 20:
-        add(0.3, "catalog", "всего одно фото")
+    n_loc = int(loc.get("photos") or 0)
+    if n_loc >= 2:
+        # v4.3: 👁️ осмотрены ВСЕ фото — смотрим на то, как показана вещь, а не на одно первое фото
+        for w, tid, why in local_vision_evidence(loc, hype):
+            add(w, tid, why)
+    else:
+        if catalog == 1:
+            add(1.6 if hype else 0.6, "catalog", "фото из каталога (белый студийный фон Poizon/1688)")
+        elif catalog == 0:
+            add(-0.8, "home_photo", "живые домашние фото")
+        if n_loc == 1 and loc.get("tags"):
+            add(-0.6, "tag_photo", "на фото крупно видна бирка/этикетка")
+        if len(imgs) == 1 and hype and len(desc) >= 20:
+            add(0.3, "catalog", "всего одно фото")
+    # v4.3: 👁️ ИИ-зрение — вердикт vision-модели по самой вещи (логотип, бирки, швы, фурнитура)
+    vai_ok = bool(vai.get("verdict")) and not vai.get("error")
+    vconf = int(vai.get("confidence") or 0) if vai_ok else 0
+    if vai_ok:
+        for w, tid, why in ai_vision_evidence(vai, hype):
+            add(w, tid, why)
 
     # ---------------- доказательства оригинала ----------------
     strong = [w for w in STRONG_AUTH_WORDS if w in text]
     if strong:
-        add(-2.2, "proof", f"есть доказательство: {strong[0]}")
+        add_t(-2.2, "proof", f"есть доказательство: {strong[0]}")
     if _STORE_RE.search(text):
-        add(-1.4, "store", "указано, где куплено (магазин / за границей)")
+        add_t(-1.4, "store", "указано, где куплено (магазин / за границей)")
     if _LEGIT_CHECK_RE.search(text):
-        add(-1.6, "legit_check", "легит-чек / согласен на любые проверки")
+        add_t(-1.6, "legit_check", "легит-чек / согласен на любые проверки")
     if _ARTICLE_RE.search(text):
-        add(-0.5, "article", "указан артикул — можно сверить")
+        add_t(-0.5, "article", "указан артикул — можно сверить")
     if any(m in text for m in PRIVATE_WARDROBE_MARKERS) or seller_type == "private":
-        add(-1.0, "wardrobe", "вещь из личного гардероба")
+        add_t(-1.0, "wardrobe", "вещь из личного гардероба")
     unk = next((w for w in UNKNOWING_SELLER_WORDS if w in text), "")
     if unk and not stop:
-        add(-1.3, "unknowing", f"«{unk}» — продаёт вещь родственника / разбирает шкаф")
+        add_t(-1.3, "unknowing", f"«{unk}» — продаёт вещь родственника / разбирает шкаф")
     slang = [s for s in detect_slang(raw_text) if re.search(r"\sсо?\s", s[1])]  # описательные: «кофта с очками»
     if slang and not stop:
-        add(-0.8, "unknowing", f"бренд не назван, описан как {slang[0][1]} — перекупы реплик всегда пишут бренд для поиска")
+        add_t(-0.8, "unknowing", f"бренд не назван, описан как {slang[0][1]} — перекупы реплик всегда пишут бренд для поиска")
     if hype and grade in ("good", "fair"):
-        add(-0.4, "worn", "ношеная вещь — реплики обычно продают новыми")
+        add_t(-0.4, "worn", "ношеная вещь — реплики обычно продают новыми")
     if len(desc) >= 250 and seller_type != "shop" and not stop:
-        add(-0.3, "wardrobe", "подробное «живое» описание")
+        add_t(-0.3, "wardrobe", "подробное «живое» описание")
+
+    # ---------------- v4.3: «смотрим на вещь, а не на описание» ----------------
+    # Если вещь осмотрена (ИИ-зрение уверено или локально разобраны 3+ фото), улики из текста и цены весят меньше.
+    if vai_ok and vai.get("verdict") in ("original", "replica") and vconf >= 55:
+        text_k = 0.35
+    elif n_loc >= 3:
+        text_k = 0.6
+    elif n_loc >= 1 or vai_ok:
+        text_k = 0.8
+    else:
+        text_k = 1.0
+    if text_k < 1.0:
+        contrib = [(round(w * text_k, 2) if k == "text" else w, t, why) for (w, t, why), k in zip(contrib, kinds, strict=True)]
 
     # ---------------- итог ----------------
     z = prior + sum(w for w, _, _ in contrib)
@@ -542,18 +662,24 @@ def analyze(
         coverage += 5
     if len(imgs) >= 3:
         coverage += 5
+    if n_loc >= 3:
+        coverage += 10
+    if vai_ok and vai.get("verdict") != "unclear":
+        coverage += 10 + vconf // 6
     decisive = abs(z)
     confidence = min(97, coverage + int(min(20, decisive * 4)))
     if hard:
         confidence = max(confidence, 92)
 
-    positive_evidence = any(w < 0 and tag in ("proof", "store", "legit_check", "wardrobe", "home_photo", "trusted")
+    positive_evidence = any(w < 0 and tag in ("proof", "store", "legit_check", "wardrobe", "home_photo", "trusted",
+                                              "vision_ok", "tag_photo")
                             for w, tag, _ in contrib)
     # Осознанность: «явная реплика» без стоп-фразы — только когда сходятся минимум 2 независимых группы улик
     red_groups = {tid for w, tid, _ in contrib if w >= 0.8}
     # (поведенческие улики продавца — шифрование бренда, размерный/цветовой ряд, Китай — достаточно и одной при p ≥ 90%)
-    behavioral = red_groups & {"obfuscated", "size_run", "stop", "colors", "china", "nick", "new_ads", "photo_dup"}
-    if hard or (prob >= t_rep and (len(red_groups) >= 2 or (behavioral and prob >= 0.9))):
+    behavioral = red_groups & {"obfuscated", "size_run", "stop", "colors", "china", "nick", "new_ads", "photo_dup", "vision_bad"}
+    vision_strong_bad = vai_ok and vai.get("verdict") == "replica" and vconf >= 75
+    if hard or (prob >= t_rep and (len(red_groups) >= 2 or (behavioral and prob >= 0.9) or vision_strong_bad)):
         verdict = "replica"
     elif prob >= t_chk:
         verdict = "check"
@@ -616,6 +742,11 @@ def analyze(
             checklist.append("Попроси фото чека / письма с заказом из магазина")
         if months is None:
             checklist.append("Открой профиль: возраст аккаунта, отзывы, другие лоты (кнопка «Догрузить»)")
+    if vai_ok:
+        for a in (vai.get("ask_seller") or [])[:2]:
+            item = f"👁️ ИИ-зрение просит: {a}"
+            if item not in checklist:
+                checklist.append(item)
     pos_cnt = sum(1 for w, _, _ in contrib if w < 0)
     neg_cnt = sum(1 for w, _, _ in contrib if w > 0)
     if verdict == "replica":
@@ -644,4 +775,18 @@ def analyze(
         "tag_hint": hint,
         "stage1": s1,
         "trust": trust,
+        # v4.3: реплика только из-за цены («новое за копейки») — такой лот ещё можно спасти осмотром фото
+        "price_only": bool(verdict == "replica" and not hard_text and s1.get("hit") and s1.get("rule") == "new_cheap"
+                           and not (red_groups & {"obfuscated", "size_run", "china", "photo_dup", "vision_bad"})),
+        # v4.3: 👁️ зрение
+        "vision": {
+            "local_photos": n_loc,
+            "local_notes": (loc.get("notes") or [])[:6],
+            "ai_verdict": vai.get("verdict") if vai_ok else "",
+            "ai_confidence": vconf,
+            "ai_error": vai.get("error") or "",
+            "text_weight": text_k,
+        },
+        # ИИ-зрение уверенно видит оригинал → «жёсткие» текстовые флаги (дёшево + каталог) не красят светофор в 🔴
+        "vision_override": bool(vai_ok and vai.get("verdict") == "original" and vconf >= 70 and not hard),
     }

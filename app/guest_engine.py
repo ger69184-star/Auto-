@@ -110,8 +110,46 @@ def _time_left() -> float:
         return float("inf")
 
 
-def request_gap() -> float:
-    lo, hi = GAP_RANGE_RUSH if _time_left() < 40 else GAP_RANGE
+_CFG_CACHE: list = [0.0, {}]
+
+
+def speed_cfg() -> dict:
+    """Настройки скорости (профиль «Сбалансированный» / «Бережный» / «Быстрый» / ручной) — кеш 3 с."""
+    now = time.time()
+    if now - _CFG_CACHE[0] > 3.0:
+        try:
+            _CFG_CACHE[1] = settings.load_settings()
+        except Exception:  # noqa: BLE001
+            _CFG_CACHE[1] = {}
+        _CFG_CACHE[0] = now
+    return _CFG_CACHE[1]
+
+
+def gap_range(site: str = "avito") -> tuple[float, float]:
+    """
+    v4.3: пауза между запросами одного потока берётся из профиля скорости (Настройки → «Пауза мин./макс.»),
+    раньше эти поля ни на что не влияли. Юла и Мешок мягче Avito — им 60 % от паузы.
+    """
+    cfg = speed_cfg()
+    try:
+        lo = max(0.5, float(cfg.get("delay_min", GAP_RANGE[0])))
+        hi = max(lo + 0.2, float(cfg.get("delay_max", GAP_RANGE[1])))
+    except (TypeError, ValueError):
+        lo, hi = GAP_RANGE
+    if site != "avito":
+        lo, hi = max(0.4, lo * 0.6), max(0.6, hi * 0.6)
+    return lo, hi
+
+
+def parallel_limit() -> int:
+    try:
+        return max(1, min(MAX_PARALLEL_PER_SITE, int(speed_cfg().get("parallel_per_site", MAX_PARALLEL_PER_SITE))))
+    except (TypeError, ValueError):
+        return MAX_PARALLEL_PER_SITE
+
+
+def request_gap(site: str = "avito") -> float:
+    lo, hi = GAP_RANGE_RUSH if _time_left() < 40 else gap_range(site)
     return random.uniform(lo, hi)
 
 
@@ -317,11 +355,17 @@ class SiteLimiter:
     последнего — одиночная догрузка не ждёт впустую.
     """
 
-    def __init__(self, slots: int = MAX_PARALLEL_PER_SITE):
+    def __init__(self, slots: int = MAX_PARALLEL_PER_SITE, site: str = "avito"):
         self.slots = slots
-        self._sem = threading.BoundedSemaphore(slots)
+        self.site = site
+        self._cond = threading.Condition()
+        self._active = 0
         self._lock = threading.Lock()
         self._next: dict[int, float] = {}  # поток → когда ему можно следующий запрос
+
+    def max_slots(self) -> int:
+        """Профиль «Бережный» — 1 поток, остальные — 2 (но не больше slots)."""
+        return max(1, min(self.slots, parallel_limit()))
 
     @contextmanager
     def slot(self):
@@ -330,25 +374,30 @@ class SiteLimiter:
             ready_at = self._next.get(ident, 0.0)
         wait = ready_at - time.time()
         if wait > 0:
-            time.sleep(min(wait, 5.0))
-        self._sem.acquire()
+            time.sleep(min(wait, 6.0))
+        with self._cond:
+            while self._active >= self.max_slots():
+                self._cond.wait(0.5)
+            self._active += 1
         try:
             yield
         finally:
             with self._lock:
                 now = time.time()
-                self._next[ident] = now + request_gap()
+                self._next[ident] = now + request_gap(self.site)
                 if len(self._next) > 64:
                     self._next = {k: v for k, v in self._next.items() if v > now}
-            self._sem.release()
+            with self._cond:
+                self._active -= 1
+                self._cond.notify()
 
 
-LIMITERS: dict[str, SiteLimiter] = {s: SiteLimiter() for s in ("avito", "youla", "meshok")}
+LIMITERS: dict[str, SiteLimiter] = {s: SiteLimiter(site=s) for s in ("avito", "youla", "meshok")}
 
 
 def limiter(site: str) -> SiteLimiter:
     if site not in LIMITERS:
-        LIMITERS[site] = SiteLimiter()
+        LIMITERS[site] = SiteLimiter(site=site)
     return LIMITERS[site]
 
 
@@ -491,7 +540,7 @@ class PageFetcher:
     def __init__(self, site: str, *, http_fetch, browser_fetch, parse, is_empty, is_block,
                  engine_mode: str = "auto", pool: GuestPool | None = None, queue: RetryQueue | None = None,
                  on_progress: Callable[[int, int, str], None] | None = None, label: str = "",
-                 max_cycles: int = 3, parallel: int = MAX_PARALLEL_PER_SITE, sleep: Callable[[float], None] = time.sleep):
+                 max_cycles: int = 3, parallel: int | None = None, sleep: Callable[[float], None] = time.sleep):
         self.site = site
         self.http_fetch = http_fetch
         self.browser_fetch = browser_fetch
@@ -504,7 +553,7 @@ class PageFetcher:
         self.on_progress = on_progress
         self.label = label or site
         self.max_cycles = max_cycles
-        self.parallel = max(1, min(MAX_PARALLEL_PER_SITE, parallel))
+        self.parallel = max(1, min(MAX_PARALLEL_PER_SITE, parallel or parallel_limit()))  # v4.3: из профиля скорости
         self.sleep = sleep
         self.metrics = FetchMetrics()
         self.warnings: list[str] = []

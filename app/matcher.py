@@ -455,6 +455,9 @@ STRONG_AUTH_WORDS = (
     "чек из магазина", "есть чек", "с чеком", "чек имеется", "куплен в цум", "куплена в цум",
     "куплен в длт", "куплен в бутике", "куплен в официальном", "официальный магазин бренда",
     "nfc", "qr-код на бирке", "qr код на бирке", "кассовый чек", "электронный чек",
+    # v4.3: «чек есть» / «бирки и чек» — раньше не распознавались (ловилось только «есть чек»)
+    "чек есть", "чеки есть", "чек сохранился", "сохранился чек", "чек прилагается", "чек в наличии", "чек приложу",
+    "бирки и чек", "бирка и чек", "чек и бирки", "с биркой и чеком", "с бирками и чеком", "оригинальный чек",
 )
 
 BARGAIN_WORDS = (
@@ -1900,8 +1903,8 @@ def full_assessment(
     ai = replica_ai.analyze({**listing, "brand": brand, "category": cat}, auth, econ, brand, cat, cond, cfg)
     if ai.get("enabled"):
         light = {"replica": "red", "check": "yellow", "original": "green"}[ai["verdict"]]
-        if auth.get("red_flags"):
-            light = "red"  # жёсткие красные флаги v3.5 (каталожное фото на хайпе и т.п.) — всегда 🔴 в светофоре
+        if auth.get("red_flags") and not ai.get("vision_override"):
+            light = "red"  # жёсткие красные флаги v3.5 (каталожное фото на хайпе и т.п.) — 🔴, если ИИ-зрение не видит оригинал
         legit = {
             "light": light,
             "label": {"red": "🔴 Высокий риск подделки", "yellow": "🟡 Проверьте оригинальность",
@@ -2406,6 +2409,8 @@ def score_against_filter(
     ai = analysis.get("ai") or {}
     listing["ai_verdict"] = ai.get("verdict") or ""
     listing["ai_prob"] = ai.get("prob") or 0
+    # v4.3: реплика «только по цене» («новое за копейки», без признания продавца) — её ещё можно спасти фото
+    listing["ai_price_only"] = bool(ai.get("price_only"))
     if src_note:
         reasons.append(src_note)
 

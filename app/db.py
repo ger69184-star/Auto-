@@ -203,6 +203,8 @@ def init_db() -> None:
             ("listings", "fav_at", "TEXT DEFAULT ''"),
             ("listings", "notified_at", "TEXT DEFAULT ''"),
             ("listings", "deep_fetched", "INTEGER DEFAULT 0"),
+            # v4.3: 👁️ зрение — локальный осмотр всех фото + вердикт vision-модели (JSON)
+            ("listings", "vision_json", "TEXT DEFAULT ''"),
             ("scan_logs", "fat_count", "INTEGER DEFAULT 0"),
             ("scan_logs", "sources", "TEXT DEFAULT ''"),
         )
@@ -529,6 +531,7 @@ def _hydrate_listing_raw(row: sqlite3.Row | dict, commission_pct: float = 7.0, c
     d = dict(row)
     d["reasons"] = _parse_json(d.get("reasons"))
     d["nuances"] = _parse_json(d.get("nuances"))
+    d["vision"] = parse_vision(d.pop("vision_json", ""))
     imgs = _parse_json(d.get("images"))
     if not imgs and d.get("image_url"):
         imgs = [d["image_url"]]
@@ -805,6 +808,12 @@ def _apply_v4_fields(conn: sqlite3.Connection, lid: int, data: dict) -> None:
         vals.append(int(data["photo_dupes"]))
     if data.get("deep_fetched"):
         sets.append("deep_fetched=1")
+    if isinstance(data.get("vision_local"), dict) and data["vision_local"].get("photos"):
+        cur = conn.execute("SELECT vision_json FROM listings WHERE id=?", (lid,)).fetchone()
+        vis = parse_vision(cur["vision_json"] if cur else "")
+        vis["local"] = data["vision_local"]
+        sets.append("vision_json=?")
+        vals.append(json.dumps(vis, ensure_ascii=False))
     if sets:
         conn.execute(f"UPDATE listings SET {', '.join(sets)} WHERE id=?", (*vals, lid))
 
@@ -1365,3 +1374,84 @@ def _parse_json(value):
         return json.loads(value)
     except (json.JSONDecodeError, TypeError):
         return []
+
+
+# ---------------------------------------------------------------------------
+# v4.3: 👁️ зрение (локальный осмотр фото + ИИ-зрение) и повторное использование догруженных данных
+# ---------------------------------------------------------------------------
+def parse_vision(value) -> dict:
+    if isinstance(value, dict):
+        return value
+    if not value:
+        return {}
+    try:
+        v = json.loads(value)
+        return v if isinstance(v, dict) else {}
+    except (json.JSONDecodeError, TypeError):
+        return {}
+
+
+def save_vision(lid: int, patch: dict) -> bool:
+    """Дописывает в vision_json ключи patch ({"local": ...} и/или {"ai": ...}), остальное сохраняет."""
+    conn = _connect()
+    try:
+        row = conn.execute("SELECT vision_json FROM listings WHERE id=?", (lid,)).fetchone()
+        if not row:
+            return False
+        vis = parse_vision(row["vision_json"])
+        for k, v in (patch or {}).items():
+            if v is None:
+                vis.pop(k, None)
+            else:
+                vis[k] = v
+        conn.execute("UPDATE listings SET vision_json=?, updated_at=? WHERE id=?",
+                     (json.dumps(vis, ensure_ascii=False), _now(), lid))
+        conn.commit()
+        return True
+    finally:
+        conn.close()
+
+
+def known_photo_hashes(limit: int = 20000) -> list[tuple]:
+    """[(id, image_hash, seller_key, title, "source:external_id")] — для поиска «чужих» фото (тот же снимок у другого продавца)."""
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            "SELECT id, image_hash, seller_id, seller_url, seller, title, source, external_id FROM listings "
+            "WHERE image_hash <> '' AND image_hash IS NOT NULL ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        return [(r["id"], r["image_hash"], str(r["seller_id"] or r["seller_url"] or r["seller"] or "").strip().lower(),
+                 r["title"] or "", f"{r['source'] or 'avito'}:{r['external_id'] or ''}") for r in rows]
+    finally:
+        conn.close()
+
+
+_DEEP_REUSE_FIELDS = ("description", "params", "images", "image_url", "seller", "seller_rating", "seller_since",
+                      "seller_reviews", "seller_type", "seller_id", "seller_url", "seller_active_ads", "seller_new_ads",
+                      "seller_household", "has_delivery", "vision_json", "id")
+
+
+def deep_fetched_rows(items: list[dict]) -> dict[tuple[str, str], dict]:
+    """
+    v4.3: для лотов, уже догруженных раньше, — сохранённые полные данные (описание, все фото, продавец, зрение).
+    Раньше повторный скан оценивал такие лоты по короткому сниппету выдачи и мог ошибочно выкинуть их как реплику.
+    """
+    keys = [((it.get("source") or "avito"), str(it.get("external_id") or "")) for it in items if it.get("external_id")]
+    if not keys:
+        return {}
+    conn = _connect()
+    try:
+        out: dict[tuple[str, str], dict] = {}
+        for i in range(0, len(keys), 400):
+            ids = [k[1] for k in keys[i:i + 400]]
+            rows = conn.execute(
+                f"SELECT source, external_id, {', '.join(_DEEP_REUSE_FIELDS)} FROM listings "
+                f"WHERE COALESCE(deep_fetched,0)=1 AND external_id IN ({','.join('?' * len(ids))})", ids).fetchall()
+            for r in rows:
+                d = {k: r[k] for k in _DEEP_REUSE_FIELDS}
+                d["images"] = _parse_json(d.get("images"))
+                d["vision"] = parse_vision(d.pop("vision_json", ""))
+                d["listing_id"] = d.pop("id")
+                out[((r["source"] or "avito"), r["external_id"])] = d
+        return out
+    finally:
+        conn.close()

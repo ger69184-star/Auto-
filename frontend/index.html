@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Auto-Avito 4.2 — Avito · Юла · Мешок · комбайн ресейлера</title>
+  <title>Auto-Avito 4.3 — Avito · Юла · Мешок · комбайн ресейлера</title>
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
@@ -572,9 +572,31 @@
                 <input type="checkbox" id="set-photo-check" />
                 <div>
                   <div class="check-title">Проверять главное фото при скане (ступень 3 антифейка)</div>
-                  <div class="muted">Рамка 10 px: &gt;65% белого (RGB &gt; 242) или однородного студийного серого = фото из каталога Poizon / 1688 / Weidian. Тот же снимок у разных продавцов (pHash) — копии скрываются. Хайп-бренды проверяются первыми, до 24 фото за скан</div>
+                  <div class="muted">Рамка 10 px: &gt;65% белого (RGB &gt; 242) или однородного студийного серого = фото из каталога Poizon / 1688 / Weidian. Тот же снимок у разных продавцов (pHash) — копии скрываются. Хайп-бренды проверяются первыми, лимит фото — в профиле скорости</div>
                 </div>
               </label>
+
+              <h3 class="section-title">⚙️ Скорость и безопасность сбора лотов (v4.3)</h3>
+              <div class="field">
+                <label for="set-speed-profile">Профиль скорости</label>
+                <select id="set-speed-profile">
+                  <option value="safe">🛡️ Бережный — минимум капч (1 поток, пауза 2.4–4.8 с)</option>
+                  <option value="balanced">⚖️ Сбалансированный — рекомендуется (2 потока, 1.3–2.8 с ≈ 1 запрос/с)</option>
+                  <option value="fast">⚡ Быстрый — 3 страницы, 0.9–2.0 с, выше риск капчи</option>
+                  <option value="custom">✍️ Свои значения</option>
+                </select>
+                <div class="muted" id="speed-profile-hint">Профиль заполняет паузы, потоки, страницы, догрузку, снайпер и лимит фото. Правка любого из этих полей переключает на «Свои значения».</div>
+              </div>
+              <div class="form-grid-2">
+                <div class="field">
+                  <label for="set-parallel">Параллельных запросов на площадку (1–2)</label>
+                  <input id="set-parallel" type="number" min="1" max="2" step="1" />
+                </div>
+                <div class="field">
+                  <label for="set-photo-limit">Проверять фото за скан (0–60)</label>
+                  <input id="set-photo-limit" type="number" min="0" max="60" step="1" />
+                </div>
+              </div>
 
               <h3 class="section-title">Параметры парсинга и экономики</h3>
               <div class="form-grid-2">
@@ -583,8 +605,8 @@
                   <input id="set-region" type="text" placeholder="all / moskva / sankt-peterburg / bryansk" />
                 </div>
                 <div class="field">
-                  <label for="set-pages">Страниц за прогон фильтра (1–10)</label>
-                  <input id="set-pages" type="number" min="1" max="10" />
+                  <label for="set-pages">Страниц за прогон фильтра (1–5)</label>
+                  <input id="set-pages" type="number" min="1" max="5" />
                 </div>
               </div>
 
@@ -664,6 +686,61 @@
               <div class="field">
                 <label>👤 Гостевой режим (без входа в аккаунт): 3 профиля, смена при капче, пауза 30 с → 2 мин → 5 мин</label>
                 <div id="guest-status" class="report-metrics"></div>
+              </div>
+
+              <h3 class="section-title">👁️ Зрение: проверка оригинальности по фото (v4.3)</h3>
+              <label class="check-card">
+                <input type="checkbox" id="set-vision-local" />
+                <div>
+                  <div class="check-title">Осматривать ВСЕ фото у лучших лотов (локально, бесплатно)</div>
+                  <div class="muted">До 5 фото у каждого догруженного кандидата: каталожные/студийные кадры, живые фото в одной обстановке, крупные планы бирок и деталей, коллажи, тот же снимок у другого продавца. ИИ-антиреплика смотрит на это сильнее, чем на текст объявления</div>
+                </div>
+              </label>
+              <label class="check-card">
+                <input type="checkbox" id="set-vai-enabled" />
+                <div>
+                  <div class="check-title">ИИ-зрение: vision-модель смотрит на саму вещь (логотип, бирки, швы, фурнитуру)</div>
+                  <div class="muted">Модели отправляются только фото, бренд и тип вещи — без цены и описания, чтобы вердикт был чисто визуальным. Уверенный вердикт модели весит больше любых слов в объявлении</div>
+                </div>
+              </label>
+              <div class="form-grid-2">
+                <div class="field">
+                  <label for="set-vai-provider">Где работает модель</label>
+                  <select id="set-vai-provider">
+                    <option value="ollama">Ollama на этом ПК — бесплатно, офлайн (ollama pull qwen3-vl:8b)</option>
+                    <option value="proxyapi">ProxyAPI.ru — облако, оплата в рублях (~0.1–0.3 ₽ за лот)</option>
+                    <option value="openrouter">OpenRouter — облако</option>
+                    <option value="custom">Свой OpenAI-совместимый сервер</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="set-vai-model">Модель</label>
+                  <input id="set-vai-model" type="text" placeholder="qwen3-vl:8b / gpt-4.1-mini" />
+                </div>
+              </div>
+              <div class="form-grid-2">
+                <div class="field">
+                  <label for="set-vai-url">Адрес сервера (base URL)</label>
+                  <input id="set-vai-url" type="text" placeholder="http://localhost:11434" />
+                </div>
+                <div class="field">
+                  <label for="set-vai-key">API-ключ (для Ollama не нужен)</label>
+                  <input id="set-vai-key" type="password" autocomplete="off" placeholder="sk-..." />
+                </div>
+              </div>
+              <div class="form-grid-2">
+                <div class="field">
+                  <label for="set-vai-auto">Авто-проверка лучших лотов после скана (0–15, 0 = только кнопкой)</label>
+                  <input id="set-vai-auto" type="number" min="0" max="15" step="1" />
+                </div>
+                <div class="field">
+                  <label for="set-vai-photos">Фото на один лот (1–8)</label>
+                  <input id="set-vai-photos" type="number" min="1" max="8" step="1" />
+                </div>
+              </div>
+              <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:6px 0 12px">
+                <button type="button" class="btn sm" id="vai-test-btn">🔌 Проверить подключение</button>
+                <span class="muted" id="vai-test-result"></span>
               </div>
 
               <h3 class="section-title">🎯 Снайпер и 🧹 Пылесос</h3>

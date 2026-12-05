@@ -1,5 +1,5 @@
 """
-FastAPI-приложение Auto-Avito v4.2 Guest Engine — Multi-Marketplace (антифейк-конвейер, траст продавца, снайпер, Telegram):
+FastAPI-приложение Auto-Avito v4.3 Vision — Multi-Marketplace (антифейк-конвейер, траст продавца, снайпер, Telegram):
   * параллельный скан Avito + Юла + Мешок (каждая площадка в своём потоке и со своим таймаутом);
   * режим «🔥 Весь жир» — только лоты с максимальной чистой маржой/ROI на всех площадках;
   * оценка стоимости с учётом линейки/коллаборации/материала, риск подделки, аукционы Мешка;
@@ -18,7 +18,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from app import blacklist, db, fetcher, guest_engine, photo_match, scheduler, settings, telegram, vision
+from app import blacklist, db, fetcher, guest_engine, photo_match, scheduler, settings, telegram, vision, vision_ai, vision_local
 from app.avito import unlock_avito_interactive
 from app.config import AVITO_BASE, BRAND_ALIASES, BRAND_EST_RESALE, SOURCES, known_brands, normalize_sources, source_from_url
 from app.importer import fetch_item_any, import_text
@@ -51,7 +51,7 @@ async def lifespan(app: FastAPI):
         pass
 
 
-app = FastAPI(title="Auto-Avito — комбайн ресейлера одежды и обуви", version="4.2.0", lifespan=lifespan)
+app = FastAPI(title="Auto-Avito — комбайн ресейлера одежды и обуви", version="4.3.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -72,7 +72,7 @@ def _comm() -> float:
 # ---------------------------------------------------------------------------
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "version": "4.2.0"}
+    return {"status": "ok", "version": "4.3.0"}
 
 
 @app.get("/api/brands")
@@ -402,7 +402,10 @@ async def enrich_listing(lid: int):
 
 @app.post("/api/listings/{lid}/photo-check")
 async def photo_check_listing(lid: int):
-    """v3.5: проверка главного фото — студийный белый фон (Poizon/1688/Weidian) или домашнее фото."""
+    """
+    v3.5: проверка главного фото — студийный белый фон (Poizon/1688/Weidian) или домашнее фото.
+    v4.3: 👁️ плюс локальный осмотр ВСЕХ фото лота (бирки крупно, живые/каталожные, коллаж, чужие снимки).
+    """
     l = db.get_listing(lid, commission_pct=_comm())
     if not l:
         raise HTTPException(404, "Лот не найден")
@@ -415,9 +418,55 @@ async def photo_check_listing(lid: int):
     db.update_listing(lid, {"image_hash": res["image_hash"], "catalog_photo": res["catalog_photo"],
                             "image_sig": res.get("image_sig") or ""})
     await asyncio.to_thread(db.refresh_photo_dupes)
+    try:
+        known = await asyncio.to_thread(db.known_photo_hashes)
+        loc = await asyncio.to_thread(vision_local.inspect_listing, l, 8, known)
+        if loc.get("photos"):
+            db.save_vision(lid, {"local": loc})
+    except Exception as e:  # noqa: BLE001
+        logging.getLogger("main").info("осмотр фото: %s", e)
     out = db.get_listing(lid, commission_pct=_comm()) or {}
     out["photo_check"] = {k: v for k, v in res.items() if k != "image_sig"}
     return out
+
+
+@app.post("/api/listings/{lid}/vision-ai")
+async def vision_ai_listing(lid: int):
+    """v4.3: 👁️ ИИ-зрение — vision-модель смотрит на фото вещи (логотип, бирки, швы) и выносит вердикт."""
+    l = db.get_listing(lid, commission_pct=_comm())
+    if not l:
+        raise HTTPException(404, "Лот не найден")
+    cfg = settings.load_settings()
+    if not cfg.get("vision_ai_base_url") or not cfg.get("vision_ai_model"):
+        raise HTTPException(400, "ИИ-зрение не настроено: Настройки → 👁️ ИИ-зрение (Ollama на ПК или ключ ProxyAPI)")
+    res = await asyncio.to_thread(vision_ai.analyze_listing, l, cfg)
+    if not (res.get("error") and ((l.get("vision") or {}).get("ai") or {}).get("verdict")):
+        db.save_vision(lid, {"ai": res})  # ошибка не затирает прошлый успешный вердикт
+    if res.get("error"):
+        raise HTTPException(502, res["error"])
+    return db.get_listing(lid, commission_pct=_comm())
+
+
+@app.get("/api/vision-ai/status")
+def vision_ai_status():
+    return vision_ai.status()
+
+
+@app.post("/api/vision-ai/test")
+async def vision_ai_test(payload: dict | None = None):
+    """Проверка подключения к vision-модели (можно передать несохранённые поля из формы настроек)."""
+    cfg = settings.load_settings()
+    for k in ("vision_ai_provider", "vision_ai_base_url", "vision_ai_model", "vision_ai_key"):
+        if payload and payload.get(k) is not None:
+            cfg[k] = payload[k]
+    return await asyncio.to_thread(vision_ai.test_connection, cfg)
+
+
+@app.get("/api/settings/presets")
+def settings_presets():
+    """v4.3: профили скорости/безопасности сбора и пресеты ИИ-зрения."""
+    return {"speed": settings.SPEED_PROFILES, "speed_keys": list(settings.SPEED_KEYS),
+            "default_speed": settings.DEFAULT_SPEED_PROFILE, "vision": settings.VISION_PRESETS}
 
 
 @app.delete("/api/listings/{lid}")

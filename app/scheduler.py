@@ -8,7 +8,7 @@ import re
 import time
 from datetime import datetime, timezone
 
-from app import blacklist, db, fetcher, guest_engine, settings, telegram, vision
+from app import blacklist, db, fetcher, guest_engine, settings, telegram, vision, vision_ai, vision_local
 from app.common import stage1_reset, stage1_snapshot
 from app.avito import reset_all_engines
 from app.config import HIGH_FAKE_RISK_BRANDS, SOURCES, resolve_scan_sources
@@ -87,6 +87,42 @@ def force_reset(clear_cookies: bool = False) -> dict:
 DEEP_FETCH_BUDGET_SEC = 35.0
 
 
+def reuse_stored_pages(items: list[dict]) -> int:
+    """
+    v4.3: лоты, которые уже догружали раньше, берут из базы полное описание, все фото, продавца и осмотр фото —
+    ДО предварительной оценки. Раньше повторный скан оценивал их по короткому сниппету выдачи (терялся траст
+    продавца, «чек есть» из описания), и лот мог ошибочно уйти в «реплики».
+    """
+    cands = items
+    try:
+        stored_rows = db.deep_fetched_rows(cands)
+    except Exception:  # noqa: BLE001
+        stored_rows = {}
+    reused = 0
+    for c in cands:
+        row = stored_rows.get(((c.get("source") or "avito"), str(c.get("external_id") or "")))
+        if not row:
+            continue
+        # v4.3: уже догружали раньше — берём сохранённое полное описание, все фото, продавца и осмотр фото,
+        # иначе лот оценивался по короткому сниппету выдачи (терялся траст продавца, мог уйти в «реплики»)
+        for k in ("description", "params"):
+            if len(str(row.get(k) or "")) > len(str(c.get(k) or "")):
+                c[k] = row[k]
+        if len(row.get("images") or []) > len(c.get("images") or []):
+            c["images"] = row["images"]
+        for k, v in row.items():
+            if k in ("description", "params", "images", "listing_id", "vision", "image_url"):
+                continue
+            if v not in (None, "", -1) and c.get(k) in (None, "", -1):
+                c[k] = v
+        if row.get("vision"):
+            c["vision"] = row["vision"]
+        c["deep_fetched"] = 1
+        c["deep_reused"] = 1
+        reused += 1
+    return reused
+
+
 def _deep_fetch_candidates(cands: list[dict], cfg: dict) -> int:
     """
     v4.0, вторая ступень парсинга: из выдачи открываем страницы ТОЛЬКО у кандидатов (прошли текстовые фильтры
@@ -100,21 +136,19 @@ def _deep_fetch_candidates(cands: list[dict], cfg: dict) -> int:
 
     from app.importer import fetch_item_any
 
-    try:
-        done_keys = db.deep_fetched_keys(cands)
-    except Exception:  # noqa: BLE001
-        done_keys = set()
-    todo = [c for c in cands if ((c.get("source") or "avito"), str(c.get("external_id") or "")) not in done_keys
-            and str(c.get("url") or "").startswith("http")]
-    todo.sort(key=lambda x: (-(x.get("est_profit") or -10**6), -(x.get("score") or 0)))
+    reused = sum(1 for c in cands if c.get("deep_reused"))
+    todo = [c for c in cands if not c.get("deep_fetched") and str(c.get("url") or "").startswith("http")]
+    todo.sort(key=lambda x: (0 if x.get("vision_pending") else 1, -(x.get("est_profit") or -10**6), -(x.get("score") or 0)))
     todo = todo[:limit]
     if not todo:
-        return 0
+        return reused
 
-    def _one(it: dict) -> bool:
+    def _one(orig: dict) -> dict | None:
+        # v4.3: работаем с копией — по таймауту поток может продолжать работу, а лот уже пишется в базу
+        it = dict(orig)
         full = fetch_item_any(it["url"])
         if not full:
-            return False
+            return None
         for k in ("description", "params"):
             if len(full.get(k) or "") > len(it.get(k) or ""):
                 it[k] = full[k]
@@ -141,21 +175,47 @@ def _deep_fetch_candidates(cands: list[dict], cfg: dict) -> int:
             except Exception as e:  # noqa: BLE001
                 log.debug("профиль продавца: %s", e)
         it["deep_fetched"] = 1
-        return True
+        return it
 
-    ok = 0
-    pool = ThreadPoolExecutor(max_workers=guest_engine.MAX_PARALLEL_PER_SITE, thread_name_prefix="deep")  # v4.2: ≤ 2 потока на площадку
+    ok = reused
+    pool = ThreadPoolExecutor(max_workers=guest_engine.parallel_limit(), thread_name_prefix="deep")  # v4.2: ≤ 2 потока на площадку
     try:
-        futs = [pool.submit(_one, it) for it in todo]
-        done, _ = wait(futs, timeout=DEEP_FETCH_BUDGET_SEC)
+        futs = {pool.submit(_one, it): it for it in todo}
+        done, _ = wait(list(futs), timeout=DEEP_FETCH_BUDGET_SEC)
         for fu in done:
             try:
-                ok += 1 if fu.result() else 0
+                res = fu.result()
             except Exception as e:  # noqa: BLE001
                 log.debug("deep fetch: %s", e)
+                continue
+            if res:
+                futs[fu].update(res)
+                ok += 1
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
     return ok
+
+
+VISION_BUDGET_SEC = 18.0
+
+
+def _inspect_candidates(cands: list[dict], cfg: dict) -> int:
+    """Локальный осмотр фото: только догруженные кандидаты (у них все фото), лучшие по прибыли, в пределах бюджета."""
+    todo = [c for c in cands if c.get("deep_fetched") and len(c.get("images") or []) >= 1
+            and not ((c.get("vision") or {}).get("local") or {}).get("photos")]
+    if not todo:
+        return 0
+    todo.sort(key=lambda x: (0 if x.get("vision_pending") else 1, 0 if x.get("brand") in HIGH_FAKE_RISK_BRANDS else 1,
+                             -(x.get("est_profit") or 0)))
+    budget = min(VISION_BUDGET_SEC, max(0.0, fetcher.time_left() - 20))
+    if budget < 4:
+        return 0
+    try:
+        known = db.known_photo_hashes()
+    except Exception:  # noqa: BLE001
+        known = []
+    limit = max(1, int(cfg.get("deep_fetch_limit", 8) or 8))
+    return vision_local.batch_inspect(todo, limit_items=limit, photos=5, budget_sec=budget, known_hashes=known)
 
 
 def store_items_for_filter(
@@ -180,7 +240,9 @@ def store_items_for_filter(
     drop_replicas = bool(cfg.get("replica_ai_enabled", True)) and bool(cfg.get("replica_ai_drop", True))
     replicas = 0
     comm = float(cfg.get("commission_pct", 7.0) or 7.0)
-    pipe = {"banned": 0, "photo_dupes": 0, "deep_fetched": 0, "candidates": 0, "trust_red": 0, "notified": 0}
+    pipe = {"banned": 0, "photo_dupes": 0, "deep_fetched": 0, "candidates": 0, "trust_red": 0, "notified": 0,
+            "vision_checked": 0, "vision_ai_queued": 0}
+    stored_rows: list[dict] = []
 
     # ЧС продавцов (на случай лотов, пришедших не через enrich_and_filter — импорт, снайпер)
     before = len(items)
@@ -190,21 +252,33 @@ def store_items_for_filter(
     # Ступень 3: фото — каталожный фон (рамка 10 px) + pHash; хайп-бренды в приоритете
     if cfg.get("photo_check_scan", True):
         try:
-            vision.check_items_inplace(items, limit=24, max_workers=10, priority_brands=HIGH_FAKE_RISK_BRANDS)
+            vision.check_items_inplace(items, limit=int(cfg.get("photo_check_limit", 24) or 0), max_workers=10,
+                                       priority_brands=HIGH_FAKE_RISK_BRANDS)
         except Exception as e:  # noqa: BLE001
             log.info("Проверка фото пропущена: %s", e)
         if drop_replicas:
             items, pipe["photo_dupes"] = vision.collapse_photo_dupes(items)
 
+    try:
+        reuse_stored_pages(items)
+    except Exception as e:  # noqa: BLE001
+        log.info("Повторное использование догруженных лотов пропущено: %s", e)
+
     # Предварительная оценка по выдаче → кандидаты на догрузку страницы
     passed_items: list[tuple[dict, int, list]] = []
+    vision_rescue = bool(cfg.get("vision_local", True)) and bool(cfg.get("deep_fetch", True))
+    rescue_left = [max(0, int(cfg.get("deep_fetch_limit", 8) or 0) // 2)]
     for raw in items:
         score, reasons, passed = score_against_filter(raw, f, commission_pct=comm, cfg=cfg)
         if not passed:
             continue
         if drop_replicas and raw.get("ai_verdict") == "replica":
-            replicas += 1
-            continue
+            # v4.3: «реплика» только по цене — даём шанс фото: догрузка и осмотр, потом окончательное решение
+            if not (raw.get("ai_price_only") and vision_rescue and rescue_left[0] > 0 and not raw.get("deep_fetched")):
+                replicas += 1
+                continue
+            rescue_left[0] -= 1
+            raw["vision_pending"] = 1
         raw["score"] = score
         passed_items.append((raw, score, reasons))
     pipe["candidates"] = len(passed_items)
@@ -215,8 +289,18 @@ def store_items_for_filter(
     except Exception as e:  # noqa: BLE001
         log.info("Догрузка кандидатов пропущена: %s", e)
 
+    # v4.3: 👁️ осмотр ВСЕХ фото у догруженных кандидатов (бирки крупно, живые фото, каталог, чужие снимки)
+    if cfg.get("vision_local", True):
+        try:
+            pipe["vision_checked"] = _inspect_candidates([r for r, _, _ in passed_items], cfg)
+        except Exception as e:  # noqa: BLE001
+            log.info("Осмотр фото пропущен: %s", e)
+
     new_ids: list[int] = []
     for raw, score, reasons in passed_items:
+        if raw.get("vision_pending") and not (raw.get("deep_fetched") and raw.get("vision_local")):
+            replicas += 1  # фото так и не осмотрели — остаётся «реплика по цене»
+            continue
         if raw.get("deep_fetched"):
             # после догрузки (описание, продавец, профиль) — пересчитываем оценку и вердикт ИИ
             if blacklist.is_blocked(raw):
@@ -233,6 +317,7 @@ def store_items_for_filter(
         raw["filter_id"] = fid
         lid, is_new = db.upsert_listing(raw)
         stored += 1
+        stored_rows.append({**raw, "id": lid})
         src = raw.get("source") or "avito"
         by_src[src] = by_src.get(src, 0) + 1
         if is_new:
@@ -252,6 +337,13 @@ def store_items_for_filter(
         db.refresh_photo_dupes()
     except Exception as e:  # noqa: BLE001
         log.info("Поиск дублей фото пропущен: %s", e)
+
+    # v4.3: 👁️ ИИ-зрение — топ-кандидатов проверяет vision-модель в фоне (скан не ждёт)
+    if vision_ai.configured(cfg) and int(cfg.get("vision_ai_auto") or 0) > 0:
+        try:
+            pipe["vision_ai_queued"] = vision_ai.enqueue(vision_ai.auto_candidates(stored_rows, int(cfg["vision_ai_auto"])))
+        except Exception as e:  # noqa: BLE001
+            log.info("ИИ-зрение: %s", e)
 
     if new_ids and cfg.get("tg_enabled"):
         try:
@@ -285,6 +377,8 @@ def pipeline_report(replicas: int) -> dict:
         "candidates": int(LAST_PIPELINE.get("candidates") or 0),
         "deep_fetched": int(LAST_PIPELINE.get("deep_fetched") or 0),
         "notified": int(LAST_PIPELINE.get("notified") or 0),
+        "vision_checked": int(LAST_PIPELINE.get("vision_checked") or 0),
+        "vision_ai_queued": int(LAST_PIPELINE.get("vision_ai_queued") or 0),
     }
 
 

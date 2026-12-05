@@ -131,7 +131,8 @@ class GuestModeTest(TmpBase):
                 t.join()
         self.assertEqual(peak[0], 2)
         g = guest_engine.request_gap()
-        self.assertTrue(1.2 <= g <= 2.7)
+        lo, hi = guest_engine.gap_range()  # v4.3: пауза берётся из профиля скорости (по умолчанию 1.3–2.8 с)
+        self.assertTrue(min(lo, 0.5) <= g <= hi, (g, lo, hi))
 
     def test_05_sniper_night_mode(self):
         night = datetime(2026, 12, 2, 3, 15)

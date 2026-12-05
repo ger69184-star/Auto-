@@ -1287,3 +1287,117 @@ AUTH_TAG_HINTS.setdefault(
     "бирка ворота: у ретро-серий 2010-х (Chicago / London / Tokyo …) — тёмно-синяя «Polo by Ralph Lauren», "
     "у современных — сине-жёлтая; боковая бирка ухода с RN 41381, ровная вышивка всадника",
 )
+
+# ---------------------------------------------------------------------------
+# v4.3: расширенный список брендов — российский стритвир/аутдор/обувь + недостающие мировые марки.
+# Алиасы — только однозначные (никаких «рассвет», «волчок», «сплав», «coach» — это обычные слова).
+# Русские склонения прописаны явно: алиасы сравниваются по границам слова.
+# ---------------------------------------------------------------------------
+_V43_BRANDS = (
+    # --- Россия: стритвир ---
+    ("Питерский Щит", ("питерский щит", "питерского щита", "питерскому щиту", "питерским щитом", "питерском щите",
+                       "питерские щит", "spb shield", "spbshield", "spb-shield", "piterskiy shchit", "piterskiy shit",
+                       "питерский щит x зенит"), 4500),
+    ("Gosha Rubchinskiy", ("gosha rubchinskiy", "gosha rubchinsky", "гоша рубчинский", "гоши рубчинского", "рубчинский",
+                           "рубчинского"), 9000),
+    ("PACCBET", ("paccbet", "rassvet paccbet", "paccbet rassvet", "рассвет paccbet", "rassvet"), 6500),
+    ("Anteater", ("anteater", "антитер", "антеатер"), 3500),
+    ("Ushatava", ("ushatava", "ушатава"), 7000),
+    ("Walk of Shame", ("walk of shame",), 8000),
+    ("Volchok", ("volchok",), 3500),
+    ("Zaporozhets Heritage", ("zaporozhets heritage", "zaporozhets"), 3500),
+    ("Sputnik 1985", ("sputnik 1985", "sputnik1985", "спутник 1985"), 3500),
+    ("GJO.E", ("gjo.e", "gjoe", "grunge john orchestra explosion", "grunge john orchestra"), 4000),
+    ("Bosco Sport", ("bosco sport", "bosco di ciliegi", "боско спорт", "боско"), 3500),
+    ("Zasport", ("zasport", "заспорт"), 3500),
+    ("12 Storeez", ("12 storeez", "12storeez"), 3500),
+    # --- Россия: аутдор / тактика ---
+    ("Krakatau", ("krakatau", "кракатау"), 9000),
+    ("Bask", ("bask",), 6000),
+    ("Red Fox", ("red fox", "redfox", "ред фокс", "редфокс"), 5000),
+    ("Sivera", ("sivera", "сивера"), 6000),
+    ("Splav", ("splav",), 4000),
+    ("Finntrail", ("finntrail", "финтрейл", "финнтрейл"), 5000),
+    # --- Россия: обувь ---
+    ("Ralf Ringer", ("ralf ringer", "ральф рингер", "ральфринге"), 2500),
+    ("Carlo Pazolini", ("carlo pazolini", "pazolini", "карло пазолини", "пазолини"), 3500),
+    ("Ekonika", ("ekonika", "эконика"), 3000),
+    # --- мировые марки, которых не хватало ---
+    ("Max Mara", ("max mara", "maxmara", "макс мара", "максмара"), 15000),
+    ("Klattermusen", ("klattermusen", "klättermusen", "клаттермусен"), 15000),
+    ("Houdini", ("houdini sportswear", "houdini"), 9000),
+    ("Montane", ("montane",), 6000),
+    ("Outdoor Research", ("outdoor research",), 6000),
+    ("Black Diamond", ("black diamond",), 5500),
+    ("Arc'teryx Veilance", ("veilance", "arcteryx veilance", "arc'teryx veilance"), 30000),
+    ("Marc Jacobs", ("marc jacobs", "марк джейкобс"), 6000),
+    ("Michael Kors", ("michael kors", "майкл корс"), 4000),
+    ("Guess", ("guess",), 2500),
+    ("Liu Jo", ("liu jo", "лиу джо"), 3500),
+    ("MLB", ("mlb",), 2500),
+    ("New Era", ("new era", "нью эра"), 1800),
+    ("DC Shoes", ("dc shoes",), 2500),
+    ("Quiksilver", ("quiksilver", "квиксильвер"), 2500),
+    ("Billabong", ("billabong", "биллабонг"), 2500),
+    ("Burton", ("burton", "бертон"), 5000),
+    ("Volcom", ("volcom",), 2500),
+    ("Etnies", ("etnies",), 2500),
+    ("Karrimor", ("karrimor", "карримор"), 2500),
+    ("Regatta", ("regatta",), 2500),
+    ("Craghoppers", ("craghoppers",), 3000),
+    ("John Richmond", ("john richmond", "джон ричмонд"), 5000),
+    ("Cerruti 1881", ("cerruti 1881", "cerruti", "черрути"), 4500),
+    ("Trussardi", ("trussardi", "труссарди"), 4500),
+    ("Roberto Cavalli", ("roberto cavalli", "роберто кавалли"), 7000),
+    ("Just Cavalli", ("just cavalli",), 4500),
+    ("Moschino", ("love moschino",), 0),
+    ("Stone Island", ("stone island shadow project", "shadow project"), 0),
+    ("Daks", ("daks",), 6000),
+    ("Harmont & Blaine", ("harmont & blaine", "harmont and blaine", "harmont blaine"), 5000),
+    ("La Martina", ("la martina",), 4000),
+    ("Refrigiwear", ("refrigiwear",), 7000),
+    ("EA7", ("ea7", "ea7 emporio armani", "emporio armani ea7"), 3500),
+    ("Armani Exchange", ("armani exchange", "a|x armani"), 3000),
+    ("Everlast", ("everlast",), 2000),
+    ("Weekday", ("weekday",), 2000),
+    ("Arket", ("arket",), 3000),
+    ("Baldinini", ("baldinini", "балдинини"), 6000),
+)
+
+for _canon, _aliases, _price in _V43_BRANDS:
+    BRAND_ALIASES.setdefault(_canon.lower(), _canon)
+    for _a in _aliases:
+        BRAND_ALIASES.setdefault(_a.lower(), _canon)
+    if _price and _canon not in BRAND_EST_RESALE:
+        BRAND_EST_RESALE[_canon] = _price
+
+for _lat, _cyr in {
+    "spb shield": "питерский щит", "gosha rubchinskiy": "гоша рубчинский", "krakatau": "кракатау", "red fox": "ред фокс",
+    "ralf ringer": "ральф рингер", "carlo pazolini": "карло пазолини", "baldinini": "балдинини", "max mara": "макс мара",
+    "michael kors": "майкл корс", "ushatava": "ушатава", "sivera": "сивера", "finntrail": "финнтрейл",
+}.items():
+    BRAND_CYRILLIC_EQUIV.setdefault(_lat, _cyr)
+
+FAST_LIQUIDITY_BRANDS.update({"Питерский Щит", "Gosha Rubchinskiy", "Max Mara", "Krakatau", "Ralf Ringer"})
+NICHE_ARCHIVE_BRANDS.update({"Arc'teryx Veilance", "Klattermusen"})
+HIGH_FAKE_RISK_BRANDS.update({"Gosha Rubchinskiy", "Max Mara", "Michael Kors", "Arc'teryx Veilance"})
+LIGHT_CAP_BRANDS.update({"Питерский Щит", "Anteater", "Volchok", "Zaporozhets Heritage", "Sputnik 1985", "Bosco Sport",
+                         "Zasport", "Guess", "MLB", "Quiksilver", "Billabong", "Volcom", "EA7", "Armani Exchange",
+                         "Everlast", "Weekday", "Karrimor", "Regatta"})
+BRAND_FOLK_QUERIES.update({
+    "Питерский Щит": ("питерский щит", "spb shield", "бомбер питерский щит"),
+    "Gosha Rubchinskiy": ("гоша рубчинский", "gosha rubchinskiy"),
+})
+FOLK_QUERY_ALIASES.update({
+    "питерский щит": "Питерский Щит", "spb shield": "Питерский Щит", "gosha rubchinskiy": "Gosha Rubchinskiy",
+    "гоша рубчинский": "Gosha Rubchinskiy",
+})
+AUTH_TAG_HINTS.setdefault(
+    "Питерский Щит",
+    "бирка ворота с щитом и надписью «Питерский Щит», ровная шелкография/вышивка щита, бирка состава с производителем",
+)
+AUTH_TAG_HINTS.setdefault(
+    "Gosha Rubchinskiy",
+    "бирка ворота «Гоша Рубчинский» + бирка Comme des Garcons Co. Ltd на боковом шве (коллекции 2014–2018), "
+    "ровная печать кириллицы",
+)
