@@ -1147,6 +1147,26 @@ def update_listing(lid: int, data: dict) -> bool:
         conn.close()
 
 
+def purge_part_listings() -> int:
+    """
+    v4.6: удалить из базы уже сохранённые «детали отдельно» и «не одежду» (бирки, патчи, бегунки, коробки, носки,
+    постельное…), которые попали туда до новых фильтров. Избранное не трогаем.
+    """
+    from app.matcher import non_clothing_title, part_title
+
+    conn = _connect()
+    try:
+        rows = conn.execute("SELECT id, title FROM listings WHERE COALESCE(favorite, 0) = 0").fetchall()
+        ids = [int(r["id"]) for r in rows if part_title(r["title"] or "") or non_clothing_title(r["title"] or "")]
+        for i in range(0, len(ids), 500):
+            chunk = ids[i:i + 500]
+            conn.execute(f"DELETE FROM listings WHERE id IN ({','.join('?' * len(chunk))})", chunk)
+        conn.commit()
+        return len(ids)
+    finally:
+        conn.close()
+
+
 def delete_listing(lid: int) -> bool:
     conn = _connect()
     try:

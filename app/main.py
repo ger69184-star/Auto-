@@ -1,5 +1,5 @@
 """
-FastAPI-приложение Auto-Avito v4.5 Smart Pick — Multi-Marketplace (антифейк-конвейер, траст продавца, снайпер, Telegram):
+FastAPI-приложение Auto-Avito v4.6 Smart Pick — Multi-Marketplace (антифейк-конвейер, траст продавца, снайпер, Telegram):
   * параллельный скан Avito + Юла + Мешок (каждая площадка в своём потоке и со своим таймаутом);
   * режим «🔥 Весь жир» — только лоты с максимальной чистой маржой/ROI на всех площадках;
   * оценка стоимости с учётом линейки/коллаборации/материала, риск подделки, аукционы Мешка;
@@ -45,6 +45,12 @@ async def lifespan(app: FastAPI):
     task = scheduler.start()
     # v4.5: пересобрать группы «одно фото» по новым правилам — лоты, которые 4.0–4.4 ошибочно спрятали, вернутся
     try:
+        n = await asyncio.to_thread(db.purge_part_listings)
+        if n:
+            log.info("Удалено из базы деталей/не-одежды (бирки, патчи, бегунки, носки…): %d", n)
+    except Exception as e:  # noqa: BLE001
+        log.info("Очистка деталей при запуске пропущена: %s", e)
+    try:
         await asyncio.to_thread(db.refresh_photo_dupes)
     except Exception as e:  # noqa: BLE001
         log.info("Пересчёт дублей фото при запуске пропущен: %s", e)
@@ -56,7 +62,7 @@ async def lifespan(app: FastAPI):
         pass
 
 
-app = FastAPI(title="Auto-Avito — комбайн ресейлера одежды и обуви", version="4.5.0", lifespan=lifespan)
+app = FastAPI(title="Auto-Avito — комбайн ресейлера одежды и обуви", version="4.6.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -77,7 +83,7 @@ def _comm() -> float:
 # ---------------------------------------------------------------------------
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "version": "4.5.0"}
+    return {"status": "ok", "version": "4.6.0"}
 
 
 @app.get("/api/brands")
