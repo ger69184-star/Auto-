@@ -377,10 +377,22 @@ def deep_reseller_reason(item: dict) -> str:
     if base:
         return base
     new_ads, active, household = _i("seller_new_ads"), _i("seller_active_ads"), _i("seller_household")
-    if new_ads is not None and new_ads > 12:
+    # v5.0: Hidden Gem (бренд с ошибкой/сленгом) — порог мягче: незнающий продавец часто «разбирает всё подряд»
+    from app import hunter
+
+    hc = hunter.hcfg()
+    gem = bool(hc.get("hunter_enabled", True)) and bool(hunter.gem_hit(item))
+    if new_ads is not None and new_ads > (18 if gem else 12):
         return f"{new_ads} объявлений «новое» в профиле"
-    if active is not None and active > 40 and not household:
+    if active is not None and active > (60 if gem else 40) and not household:
         return f"{active} активных объявлений в профиле"
+    # v5.0, этап 4: концентрация бренда/категории. > N — флаг «Перекуп/Магазин» (скрыт из «Жира», не удаляется);
+    # > 2N без бытовых вещей — однозначно магазин, отсеиваем
+    if hc.get("hunter_enabled", True):
+        lim = int(hc.get("hunter_profile_same_max", 5)) * 2
+        b_ads, c_ads = _i("seller_brand_ads"), _i("seller_cat_ads")
+        if not household and ((b_ads or 0) > lim or (c_ads or 0) > lim):
+            return f"в профиле {max(b_ads or 0, c_ads or 0)} объявл. одного бренда/вида вещи"
     marks = nick_markers(item.get("seller") or "")
     if marks:
         return "ник байера: " + ", ".join(marks[:2])
@@ -400,7 +412,7 @@ def enrich_and_filter(
     Обогащает карточки и отсекает мусор/реплики/аксессуары/не тот тип. Возвращает (чистые, отсеяно).
     v4.0: ступень 1 антифейк-конвейера (размерные ряды, цены-приманки, спам брендами) + ЧС продавцов из blacklist.json.
     """
-    from app import blacklist
+    from app import blacklist, hunter
     from app.replica_ai import stage1_check
 
     if antifake is None:
@@ -454,6 +466,14 @@ def enrich_and_filter(
                 _stage1_count("china", item.get("title") or "", _reason)
             elif "реплик" in r or "копи" in r or "люкс" in r:
                 _stage1_count("replica_words", item.get("title") or "", _reason)
+            continue
+        # v5.0 🎯 Smart Hunter, этап 2 — фильтр на лету: «только деталь», размерная сетка, эмодзи-спам,
+        # цена магазина у «Новое» (…99/…49/…90)
+        hk, hwhy = hunter.prefilter(item)
+        if hk:
+            junk_cnt += 1
+            hunter.count(hk)
+            count_junk_reason(item.get("source") or "", "Smart Hunter: " + hwhy)
             continue
         if blacklist.is_blocked(item):
             junk_cnt += 1

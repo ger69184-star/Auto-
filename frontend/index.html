@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Auto-Avito 4.6 — Avito · Юла · Мешок · комбайн ресейлера</title>
+  <title>Auto-Avito 5.0 — Avito · Юла · Мешок · комбайн ресейлера</title>
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
@@ -279,6 +279,16 @@
                 <option value="red">🔴 Подозрительные</option>
                 <option value="unknown">⚪ Неизвестно (не догружены)</option>
               </select>
+              <select id="filter-hunter" title="🎯 Smart Hunter v5: триггеры умного подбора">
+                <option value="">🎯 Все находки</option>
+                <option value="instant">⚡ Мгновенный выкуп</option>
+                <option value="gem">💎 Hidden Gems</option>
+                <option value="arbitrage">❄ Арбитраж (несезон)</option>
+                <option value="household">🏠 Бытовой профиль</option>
+                <option value="uninformed">🙈 Незнающий продавец</option>
+                <option value="sliv">🧾 Слив</option>
+                <option value="geo">📍 Регион</option>
+              </select>
               <select id="filter-status" title="Статус лота">
                 <option value="">Все статусы</option>
                 <option value="new">Новые</option>
@@ -292,6 +302,7 @@
               <select id="sort" title="Сортировка ленты">
                 <option value="score">По выгоде ↓</option>
                 <option value="fat">🔥 По «жирности»</option>
+                <option value="hunter">🎯 Smart Hunter (⚡ + Enrichment)</option>
                 <option value="profit">По чистой марже 💰</option>
                 <option value="roi">По ROI %</option>
                 <option value="fast_sell">По скорости продажи ⚡</option>
@@ -806,6 +817,125 @@
                   <div class="muted">Все площадки (Avito, Юла, Мешок), глубокие страницы — раз в 10–15 минут (интервал выше: «Интервал авто-скана»). По умолчанию выключен</div>
                 </div>
               </label>
+            </div>
+
+            <div class="panel form-stack" id="hunter-panel">
+              <h3 class="section-title">🎯 Smart Hunter v5 — умный подбор</h3>
+              <label class="check-card">
+                <input type="checkbox" id="hk-hunter_enabled" data-hk="hunter_enabled" />
+                <div>
+                  <div class="check-title">Включить Smart Hunter</div>
+                  <div class="muted">3 потока запросов (🎯 свежие · 💎 опечатки и сленг · ❄ несезон), фильтр на лету, очередь догрузки по Enrichment_Score, поведенческий антифрод продавца и ⚡ Мгновенный выкуп. Если выключить, подбор работает как в v4.6</div>
+                </div>
+              </label>
+
+              <div class="muted hk-sub">Этап 1 — матрица запросов</div>
+              <div class="scan-options-row">
+                <label class="inline-check" title="Сортировка по дате (s=104), окно цены 15–65 % от медианы бренда"><input type="checkbox" id="hk-hunter_fresh" data-hk="hunter_fresh" /><span>🎯 Свежие (сначала новые, стр. 1–2)</span></label>
+                <label class="inline-check" title="раф симонс, стон айленд, арктерикс, кархарт, марджела, «кофта с компасом», «кроссовки таби» …"><input type="checkbox" id="hk-hunter_gems" data-hk="hunter_gems" /><span>💎 Hidden Gems (опечатки, сленг, без бренда)</span></label>
+                <label class="inline-check" title="Часть запросов уходит на противоположный сезон (зимой шорты и футболки, летом пуховики); такие лоты помечены «❄ Арбитраж» и не попадают в «Жир»"><input type="checkbox" id="hk-hunter_offseason" data-hk="hunter_offseason" /><span>❄ Межсезонный арбитраж</span></label>
+              </div>
+              <div class="form-grid-3">
+                <div class="field">
+                  <label for="hk-hunter_fresh_lo">Окно свежих: от, % медианы</label>
+                  <input id="hk-hunter_fresh_lo" data-hk="hunter_fresh_lo" data-pct="1" type="number" min="0" max="60" step="5" />
+                </div>
+                <div class="field">
+                  <label for="hk-hunter_fresh_hi">до, % медианы</label>
+                  <input id="hk-hunter_fresh_hi" data-hk="hunter_fresh_hi" data-pct="1" type="number" min="30" max="150" step="5" />
+                </div>
+                <div class="field">
+                  <label for="hk-hunter_gems_per_brand">Опечаток на бренд (0–2)</label>
+                  <input id="hk-hunter_gems_per_brand" data-hk="hunter_gems_per_brand" type="number" min="0" max="2" step="1" />
+                </div>
+                <div class="field">
+                  <label for="hk-hunter_offseason_share">Доля бюджета на несезон, %</label>
+                  <input id="hk-hunter_offseason_share" data-hk="hunter_offseason_share" data-pct="1" type="number" min="0" max="50" step="5" />
+                </div>
+                <div class="field">
+                  <label for="hk-hunter_offseason_discount">❄ Скидка к рынку от, %</label>
+                  <input id="hk-hunter_offseason_discount" data-hk="hunter_offseason_discount" data-pct="1" type="number" min="20" max="90" step="5" />
+                </div>
+              </div>
+
+              <div class="muted hk-sub">Этап 2 — фильтр на лету (до записи в базу)</div>
+              <div class="scan-options-row">
+                <label class="inline-check"><input type="checkbox" id="hk-hunter_retail_price_filter" data-hk="hunter_retail_price_filter" /><span>🏷 «Новое» с ценой магазина (…99 / …90 / …49)</span></label>
+              </div>
+              <div class="form-grid-3">
+                <div class="field" title="Больше — это спам магазина">
+                  <label for="hk-hunter_emoji_max">Макс. эмодзи в заголовке</label>
+                  <input id="hk-hunter_emoji_max" data-hk="hunter_emoji_max" type="number" min="0" max="10" step="1" />
+                </div>
+                <div class="field" title="Не Москва и не СПб плюс Авито Доставка: меньше конкуренции, чаще уступают">
+                  <label for="hk-hunter_geo_bonus">📍 Бонус за регион с доставкой, ₽</label>
+                  <input id="hk-hunter_geo_bonus" data-hk="hunter_geo_bonus" type="number" min="0" max="5000" step="100" />
+                </div>
+              </div>
+
+              <div class="muted hk-sub">Этап 3 — очередь догрузки: прибыль × ликвидность + незнающий продавец − риск</div>
+              <div class="form-grid-3">
+                <div class="field">
+                  <label for="hk-hunter_liq_hype">Ликвидность хайпа (SI, Carhartt, ACG, Salomon, RL; M–XL, 41–44)</label>
+                  <input id="hk-hunter_liq_hype" data-hk="hunter_liq_hype" type="number" min="1" max="2" step="0.05" />
+                </div>
+                <div class="field">
+                  <label for="hk-hunter_liq_niche">Ликвидность авангарда и XS / XXL+</label>
+                  <input id="hk-hunter_liq_niche" data-hk="hunter_liq_niche" type="number" min="0.3" max="1" step="0.05" />
+                </div>
+                <div class="field">
+                  <label for="hk-hunter_uninformed_bonus">🙈 Бонус «вещи мужа / разбираю гардероб», ₽</label>
+                  <input id="hk-hunter_uninformed_bonus" data-hk="hunter_uninformed_bonus" type="number" min="0" max="10000" step="100" />
+                </div>
+                <div class="field">
+                  <label for="hk-hunter_risk_penalty">⚠️ Штраф «новое с биркой» без чека, ₽</label>
+                  <input id="hk-hunter_risk_penalty" data-hk="hunter_risk_penalty" type="number" min="0" max="20000" step="100" />
+                </div>
+                <div class="field">
+                  <label for="hk-hunter_risk_price_share">…если цена ниже, % рынка</label>
+                  <input id="hk-hunter_risk_price_share" data-hk="hunter_risk_price_share" data-pct="1" type="number" min="10" max="80" step="5" />
+                </div>
+                <div class="field">
+                  <label for="hk-hunter_reseller_margin_cut">📏 Замеры по пунктам: маржа ×</label>
+                  <input id="hk-hunter_reseller_margin_cut" data-hk="hunter_reseller_margin_cut" type="number" min="0.3" max="1" step="0.05" />
+                </div>
+              </div>
+
+              <div class="muted hk-sub">Этап 4 — продавец после догрузки</div>
+              <div class="form-grid-3">
+                <div class="field" title="Больше N: «Перекуп/Магазин», скрыт из «Жира». Больше 2N без бытовых вещей: отсеивается">
+                  <label for="hk-hunter_profile_same_max">🏪 Перекуп: больше N объявлений одного бренда или вида</label>
+                  <input id="hk-hunter_profile_same_max" data-hk="hunter_profile_same_max" type="number" min="2" max="30" step="1" />
+                </div>
+                <div class="field" title="В профиле есть мебель, детские или бытовые вещи и 1–2 брендовые">
+                  <label for="hk-hunter_household_bonus">🏠 Бытовой профиль, + к доверию</label>
+                  <input id="hk-hunter_household_bonus" data-hk="hunter_household_bonus" type="number" min="0" max="60" step="5" />
+                </div>
+              </div>
+
+              <div class="muted hk-sub">Этап 5 — ⚡ Мгновенный выкуп</div>
+              <div class="form-grid-3">
+                <div class="field">
+                  <label for="hk-hunter_floor_samples">Нижняя граница: средняя N самых дешёвых</label>
+                  <input id="hk-hunter_floor_samples" data-hk="hunter_floor_samples" type="number" min="3" max="10" step="1" />
+                </div>
+                <div class="field">
+                  <label for="hk-hunter_instant_discount">⚡ Дешевле границы (после доставки и комиссии) на, %</label>
+                  <input id="hk-hunter_instant_discount" data-hk="hunter_instant_discount" data-pct="1" type="number" min="10" max="80" step="5" />
+                </div>
+                <div class="field">
+                  <label for="hk-hunter_instant_trust">…и доверие продавцу от</label>
+                  <input id="hk-hunter_instant_trust" data-hk="hunter_instant_trust" type="number" min="0" max="100" step="5" />
+                </div>
+              </div>
+              <div class="scan-options-row">
+                <label class="inline-check"><input type="checkbox" id="hk-hunter_instant_vision" data-hk="hunter_instant_vision" /><span>👁️ Сразу ИИ-осмотр фото</span></label>
+                <label class="inline-check"><input type="checkbox" id="hk-hunter_instant_tg" data-hk="hunter_instant_tg" /><span>📲 Сразу в Telegram: «Цена + Доставка = Итого»</span></label>
+              </div>
+              <div class="field">
+                <label for="hk-hunter_msg_template">✉️ Первое сообщение продавцу (в Telegram-уведомлении ⚡)</label>
+                <textarea id="hk-hunter_msg_template" data-hk="hunter_msg_template" rows="2" maxlength="500"></textarea>
+              </div>
             </div>
 
             <div class="panel form-stack">

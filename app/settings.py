@@ -5,7 +5,7 @@
 import json
 import os
 
-from app.config import DEFAULT_PACKAGING_COST, DEFAULT_PVZ_COST
+from app.config import DEFAULT_PACKAGING_COST, DEFAULT_PVZ_COST, HUNTER_DEFAULTS, HUNTER_LIMITS
 from app.config import ALL_SOURCES, DATA_DIR, DEFAULT_REGION, MAX_PAGES, SOURCES, normalize_region, normalize_sources
 
 SETTINGS_PATH = DATA_DIR / "settings.json"
@@ -44,7 +44,7 @@ VISION_PRESETS = {
 
 
 
-SETTINGS_REV = 45  # v4.5: версия схемы настроек (миграции в _migrate)
+SETTINGS_REV = 50  # v5.0: версия схемы настроек (миграции в _migrate)
 
 def _env_proxies() -> list[str]:
     raw = os.getenv("AVITO_PROXIES", "")
@@ -96,6 +96,8 @@ def defaults() -> dict:
         "folk_queries": False,
         "smart_price_cap": True,  # v4.5: потолок цены в запросе ≈ 1.6× рынка бренда — на странице только потенциальные сделки
         "settings_rev": SETTINGS_REV,
+        # v5.0: 🎯 Smart Hunter — веса 5-этапного алгоритма (config.HUNTER_DEFAULTS)
+        **HUNTER_DEFAULTS,
         "deep_fetch": True,
         "browser_block_media": True,  # v4.1: не грузить картинки/шрифты в браузере при скане
         "deep_fetch_limit": 8,
@@ -244,7 +246,26 @@ def _normalize(s: dict) -> dict:
             val = [str(x).strip() for x in val if str(x).strip()]
         s[list_key] = val
 
+    _normalize_hunter(s)
     return s
+
+
+def _normalize_hunter(s: dict) -> None:
+    """v5.0: веса Smart Hunter — булевы, числа в пределах HUNTER_LIMITS, шаблон сообщения ≤ 500 символов."""
+    for k, dv in HUNTER_DEFAULTS.items():
+        v = s.get(k, dv)
+        if isinstance(dv, bool):
+            s[k] = _to_bool(v)
+        elif isinstance(dv, int):
+            lo, hi = HUNTER_LIMITS.get(k, (0, 10**6))
+            s[k] = int(max(lo, min(hi, _to_int(v, dv))))
+        elif isinstance(dv, float):
+            lo, hi = HUNTER_LIMITS.get(k, (0.0, 10.0))
+            s[k] = round(float(max(lo, min(hi, _to_float(v, dv)))), 3)
+        else:
+            s[k] = (str(v).strip() or dv)[:500]
+    if s["hunter_fresh_hi"] <= s["hunter_fresh_lo"]:
+        s["hunter_fresh_hi"] = round(min(1.5, s["hunter_fresh_lo"] + 0.3), 3)
 
 
 def load_settings() -> dict:
@@ -291,6 +312,7 @@ def save_settings(data: dict) -> dict:
         "speed_profile", "parallel_per_site", "photo_check_limit",
         "vision_local", "vision_ai_enabled", "vision_ai_provider", "vision_ai_base_url", "vision_ai_model",
         "vision_ai_key", "vision_ai_auto", "vision_ai_photos",
+        *HUNTER_DEFAULTS.keys(),
     )
     # v4.3: ручная правка параметра пресета без явного выбора профиля → профиль «custom»
     if "speed_profile" not in data and s.get("speed_profile") in SPEED_PROFILES:
@@ -304,4 +326,10 @@ def save_settings(data: dict) -> dict:
             s[k] = data[k]
     s = _normalize(s)
     SETTINGS_PATH.write_text(json.dumps(s, ensure_ascii=False, indent=2), encoding="utf-8")
+    try:
+        from app import hunter
+
+        hunter.reset_cfg_cache()
+    except Exception:  # noqa: BLE001
+        pass
     return s

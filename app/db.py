@@ -205,6 +205,13 @@ def init_db() -> None:
             ("listings", "deep_fetched", "INTEGER DEFAULT 0"),
             # v4.3: 👁️ зрение — локальный осмотр всех фото + вердикт vision-модели (JSON)
             ("listings", "vision_json", "TEXT DEFAULT ''"),
+            # v5.0: 🎯 Smart Hunter — теги/⚡ выкуп (JSON), концентрация бренда/категории в профиле продавца
+            ("listings", "hunter_json", "TEXT DEFAULT ''"),
+            ("listings", "instant_buy", "INTEGER DEFAULT 0"),
+            ("listings", "seller_brand_ads", "INTEGER DEFAULT -1"),
+            ("listings", "seller_cat_ads", "INTEGER DEFAULT -1"),
+            ("listings", "seller_branded_ads", "INTEGER DEFAULT -1"),
+            ("scan_logs", "hunter_stats", "TEXT DEFAULT ''"),
             ("scan_logs", "fat_count", "INTEGER DEFAULT 0"),
             ("scan_logs", "sources", "TEXT DEFAULT ''"),
         )
@@ -401,8 +408,8 @@ def add_scan_log(entry: dict) -> None:
             """
             INSERT INTO scan_logs
                 (mode, query_label, engine, raw_found, junk_filtered, stored,
-                 clothing_count, footwear_count, fat_count, sources, blocked, warning_text)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 clothing_count, footwear_count, fat_count, sources, blocked, warning_text, hunter_stats)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 entry.get("mode", "manual"),
@@ -417,6 +424,7 @@ def add_scan_log(entry: dict) -> None:
                 str(entry.get("sources", "")),
                 1 if entry.get("blocked") else 0,
                 entry.get("warning_text", ""),
+                str(entry.get("hunter_stats", "") or ""),
             ),
         )
         conn.execute("DELETE FROM scan_logs WHERE id NOT IN (SELECT id FROM scan_logs ORDER BY id DESC LIMIT 100)")
@@ -532,6 +540,11 @@ def _hydrate_listing_raw(row: sqlite3.Row | dict, commission_pct: float = 7.0, c
     d["reasons"] = _parse_json(d.get("reasons"))
     d["nuances"] = _parse_json(d.get("nuances"))
     d["vision"] = parse_vision(d.pop("vision_json", ""))
+    try:
+        stored_h = json.loads(d.pop("hunter_json", "") or "{}")
+    except (TypeError, ValueError):
+        stored_h = {}
+    stored_h = stored_h if isinstance(stored_h, dict) else {}
     imgs = _parse_json(d.get("images"))
     if not imgs and d.get("image_url"):
         imgs = [d["image_url"]]
@@ -600,6 +613,22 @@ def _hydrate_listing_raw(row: sqlite3.Row | dict, commission_pct: float = 7.0, c
     d["favorite"] = bool(d.get("favorite"))
     d["photo_dupes"] = int(d.get("photo_dupes") or 0)
     d.pop("image_sig", None)
+    # v5.0 🎯 Smart Hunter: теги по свежим данным + ⚡/нижняя граница рынка, сохранённые при скане
+    try:
+        from app import hunter
+
+        h = hunter.annotate(d, cfg, trust)
+        for k in ("instant", "floor", "floor_n", "floor_kind", "discount", "total", "ship"):
+            if k in stored_h:
+                h[k] = stored_h[k]
+        d["hunter"] = h
+        d["instant_buy"] = bool(h.get("instant"))
+        if hunter.blocks_fat(h):
+            d["is_fat"] = False
+            d["fat_score"] = min(int(d.get("fat_score") or 0), 49)
+    except Exception:  # noqa: BLE001
+        d["hunter"] = stored_h
+        d["instant_buy"] = bool(stored_h.get("instant"))
     return d
 
 
@@ -786,7 +815,8 @@ def upsert_listing(data: dict) -> tuple[int, bool]:
         conn.close()
 
 
-_V4_INT_FIELDS = ("seller_active_ads", "seller_new_ads", "seller_household")
+_V4_INT_FIELDS = ("seller_active_ads", "seller_new_ads", "seller_household",
+                  "seller_brand_ads", "seller_cat_ads", "seller_branded_ads")
 _V4_TEXT_FIELDS = ("seller_id", "seller_url", "image_sig")
 
 
@@ -808,6 +838,12 @@ def _apply_v4_fields(conn: sqlite3.Connection, lid: int, data: dict) -> None:
         vals.append(int(data["photo_dupes"]))
     if data.get("deep_fetched"):
         sets.append("deep_fetched=1")
+    if isinstance(data.get("hunter"), dict):
+        h = {k: v for k, v in data["hunter"].items() if k != "enrich"}
+        sets.append("hunter_json=?")
+        vals.append(json.dumps(h, ensure_ascii=False))
+        sets.append("instant_buy=?")
+        vals.append(1 if h.get("instant") else 0)
     if isinstance(data.get("vision_local"), dict) and data["vision_local"].get("photos"):
         cur = conn.execute("SELECT vision_json FROM listings WHERE id=?", (lid,)).fetchone()
         vis = parse_vision(cur["vision_json"] if cur else "")
@@ -859,6 +895,7 @@ def list_listings(
     favorite: bool = False,
     trust: str | None = None,
     include_banned: bool = False,
+    hunter: str | None = None,
 ) -> list[dict]:
     from app import blacklist
 
@@ -890,6 +927,8 @@ def list_listings(
             params.append(filter_id)
         if only_delivery:
             sql += " AND has_delivery = 1"
+        if hunter == "instant":
+            sql += " AND COALESCE(instant_buy, 0) = 1"
         if only_price_drop:
             sql += " AND prev_price IS NOT NULL AND price < prev_price"
         if fat_only:
@@ -918,7 +957,8 @@ def list_listings(
         size = (size or "").strip()
         banned_any = bool(blacklist.list_entries()) and not include_banned
         needs_python = (bool(min_condition) or fat_only or hide_fakes or bool(ai_verdict) or auto_hide_replicas
-                        or bool(size) or bool(trust) or banned_any or sort in ("profit", "fast_sell", "fat", "roi"))
+                        or bool(size) or bool(trust) or banned_any or bool(hunter)
+                        or sort in ("profit", "fast_sell", "fat", "roi", "hunter"))
         params.append(max(limit, 2000) if needs_python else limit)
 
         rows = conn.execute(sql, params).fetchall()
@@ -945,6 +985,9 @@ def list_listings(
             out = [x for x in out if x.get("condition_grade") != "fair"]
         if fat_only:
             out = [x for x in out if x.get("is_fat")]
+        # v5.0: 🎯 Smart Hunter — ⚡ выкуп / ❄ арбитраж / 💎 опечатки / 🏠 бытовой профиль / 📍 регионы / 🧾 слив
+        if hunter in ("arbitrage", "gem", "household", "geo", "sliv", "uninformed"):
+            out = [x for x in out if (x.get("hunter") or {}).get(hunter)]
         if hide_fakes:
             # v3.5/3.6: прячем всё «красное»: вердикт ИИ «явная реплика», стоп-фразы, каталожные фото на хайпе
             # v4.1: кроме сохранённых пользователем (⭐ «На выкуп», Закуп / Слежу / Оригинал) — они не «исчезают» после скана
@@ -964,6 +1007,10 @@ def list_listings(
             out.sort(key=lambda x: (x.get("sell_days_max") or 99, -(x.get("est_profit") or -999999)))
         elif sort == "fat":
             out.sort(key=lambda x: (x.get("is_fat", False), x.get("fat_score") or 0, x.get("est_profit") or -999999), reverse=True)
+        elif sort == "hunter":
+            # v5.0: ⚡ сначала, дальше по Enrichment_Score (прибыль × ликвидность + незнающий продавец − риск)
+            out.sort(key=lambda x: (bool((x.get("hunter") or {}).get("instant")), (x.get("hunter") or {}).get("enrich") or -999999),
+                     reverse=True)
 
         return out[:limit]
     finally:
@@ -1145,6 +1192,63 @@ def update_listing(lid: int, data: dict) -> bool:
         return cur.rowcount > 0
     finally:
         conn.close()
+
+
+def market_floor_rows(brand: str, category: str, days: int = 30, limit: int = 120) -> list[tuple[int, str, str]]:
+    """
+    v5.0 (Smart Hunter, этап 5): актуальные предложения бренда + категории в базе — [(цена, заголовок, ключ)],
+    без «реплик», копий фото, проданных/скрытых, обновлённые за последние `days` дней, самые дешёвые первыми.
+    """
+    if not brand:
+        return []
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            """
+            SELECT price, title, COALESCE(NULLIF(source, ''), 'avito') || ':' || COALESCE(NULLIF(external_id, ''), url) AS k
+            FROM listings
+            WHERE brand = ? AND category = ? AND price > 0 AND dup_of IS NULL
+              AND status NOT IN ('fake', 'skipped', 'sold') AND COALESCE(fake_risk, 0) < 70
+              AND updated_at >= datetime('now', ?)
+            ORDER BY price ASC LIMIT ?
+            """,
+            (brand, category or "", f"-{int(days)} days", int(limit)),
+        ).fetchall()
+        return [(int(r["price"]), r["title"] or "", r["k"] or "") for r in rows]
+    finally:
+        conn.close()
+
+
+def attach_market_floors(items: list[dict], cfg: dict | None = None) -> int:
+    """
+    v5.0 (этап 5): нижняя граница рынка (средняя 5 самых дешёвых того же бренда и вида вещи) → ⚡ Мгновенный выкуп.
+    Пишет в лот hunter_floor (dict) и hunter_instant (bool). Возвращает число ⚡.
+    """
+    from app import hunter
+    from app.config import BRAND_EST_RESALE
+
+    hc = hunter.hcfg(cfg)
+    if not hc.get("hunter_enabled", True):
+        return 0
+    cache: dict[tuple[str, str], list] = {}
+    n_instant = 0
+    for it in items:
+        brand, cat = it.get("brand") or "", it.get("category") or ""
+        if not brand or cat not in ("clothing", "footwear"):
+            continue
+        key = (brand, cat)
+        if key not in cache:
+            try:
+                cache[key] = market_floor_rows(brand, cat)
+            except Exception:  # noqa: BLE001
+                cache[key] = []
+        fl = hunter.floor_from_rows(cache[key], it, int(hc["hunter_floor_samples"]), BRAND_EST_RESALE.get(brand))
+        info = hunter.instant_check(it, fl, cfg)
+        if info:
+            it["hunter_floor"] = info
+            it["hunter_instant"] = bool(info.get("instant"))
+            n_instant += 1 if info.get("instant") else 0
+    return n_instant
 
 
 def purge_part_listings() -> int:

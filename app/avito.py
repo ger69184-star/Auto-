@@ -1281,6 +1281,7 @@ def scan_avito_pipeline(
     expand_cyrillic: bool | None = None,
     on_progress: Callable[[int, int, str], None] | None = None,
     folk: bool | None = None,
+    mode: str = "normal",
 ) -> dict:
     cfg = settings.load_settings()
     engine_mode = cfg.get("engine_mode", "auto")
@@ -1294,23 +1295,20 @@ def scan_avito_pipeline(
     queries = _plan_queries(
         query, item_type=item_type, include_keywords=include_keywords, expand_cyrillic=use_cyr, folk=folk
     )
-    urls_plan: list[tuple[str, str]] = []
-    # v4.5: как в 3.x — один запрос сканируется на всю выбранную глубину, несколько — по 2 страницы каждый
-    # (в 4.0–4.4 дополнительные запросы получали 1 страницу, а «народные» вытесняли страницы основного)
-    max_urls = max(6, pages) if len(queries) == 1 else 8
-    for q in queries:
-        per_q_pages = pages if len(queries) == 1 else min(pages, 2)
-        q_max = smart_price_cap(q, max_price)
-        for pg in range(1, per_q_pages + 1):
-            u = _build_avito_search_url(
-                reg, q, sort_avito=sort_avito, page=pg,
-                min_price=min_price, max_price=q_max, only_delivery=only_delivery,
-            )
-            urls_plan.append((u, f"{q} (стр. {pg})"))
-            if len(urls_plan) >= max_urls:
-                break
-        if len(urls_plan) >= max_urls:
-            break
+    # v5.0 🎯 Smart Hunter, этап 1 — матрица запросов: «Свежий улов» (сначала новые + коридор цены),
+    # основной поиск на всю глубину (как в 4.5), «Опечатки и сленг», «Несезонный арбитраж» (20 % бюджета).
+    # При выключенном Smart Hunter — план 4.5 без изменений.
+    from app import hunter
+
+    def _build(q: str, pg: int, pmin: int | None, pmax: int | None, fresh: bool = False) -> str:
+        # «Свежий улов» и несезон — всегда «сначала новые» (s=104); основной поиск — сортировка пользователя
+        return _build_avito_search_url(reg, q, sort_avito="date" if fresh else sort_avito, page=pg, min_price=pmin,
+                                       max_price=pmax, only_delivery=only_delivery)
+
+    urls_plan: list[tuple[str, str]] = hunter.build_plan(
+        queries, pages=pages, build=_build, cap=smart_price_cap, min_price=min_price, max_price=max_price,
+        item_type=item_type, mode=mode, cfg=cfg, step=rotation_step(),
+    )
 
     warnings: list[str] = []
     raw_cards: list[dict] = []
@@ -1795,6 +1793,7 @@ def fetch_avito_seller_profile(seller_url: str) -> dict:
     titles = [_clean_text(n) for n in soup.select('[data-marker="item-title"], [itemprop="name"], h3')][:120]
     cls = classify_profile_titles(titles)
     out = parse_profile_counters(soup.get_text(" ", strip=True)[:30000])
+    out["profile_titles"] = titles[:80]  # v5.0: концентрация бренда/категории в профиле (Smart Hunter, этап 4)
     meta = parse_seller_meta(soup.get_text(" ", strip=True)[:20000])
     out.update({k: v for k, v in meta.items() if v not in (None, "", -1)})
     if cls["profile_ads"]:

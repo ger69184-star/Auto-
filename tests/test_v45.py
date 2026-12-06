@@ -92,9 +92,11 @@ class QueryPlanTest(TmpBase):
 
         with patch.object(avito, "classic_avito_pages", side_effect=fake):
             avito.scan_avito_pipeline(query="stone island", pages=4)
-        self.assertEqual(len(urls), 4)
-        self.assertTrue(all("q=stone%20island" in u for u, _ in urls))
-        self.assertIn("p=4", urls[3][0])
+        # v5.0: основной запрос по-прежнему на всю глубину (4 стр.); сверху — потоки Smart Hunter
+        main = [(u, lbl) for u, lbl in urls if lbl.startswith("stone island (стр.")]
+        self.assertEqual(len(main), 4)
+        self.assertTrue(all("q=stone%20island" in u for u, _ in main))
+        self.assertIn("p=4", main[3][0])
 
     def test_05_folk_never_evicts_brands(self):
         q = avito._plan_queries("carhartt, stussy, nike, stone island, ralph lauren, barbour", item_type="both", folk=True)

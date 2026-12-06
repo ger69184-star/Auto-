@@ -1420,3 +1420,122 @@ ROTATION_FOOTWEAR_QUERIES = list(dict.fromkeys(DEFAULT_FOOTWEAR_QUERIES + [
     "Nike Air Max", "Nike Dunk", "Adidas Samba", "Dr. Martens ботинки", "Timberland ботинки", "Hoka кроссовки",
     "On Running кроссовки", "New Balance 990", "Salomon XT-6", "Asics Gel", "Converse Chuck 70", "Vans Old Skool",
 ]))
+
+
+# ---------------------------------------------------------------------------
+# v5.0 · Smart Hunter — веса и словари 5-этапного алгоритма (значения по умолчанию; всё меняется в Настройках)
+# ---------------------------------------------------------------------------
+HUNTER_DEFAULTS: dict = {
+    "hunter_enabled": True,
+    # Этап 1 — матрица запросов
+    "hunter_fresh": True,              # поток «Свежий улов»: сначала новые + коридор цены
+    "hunter_fresh_lo": 0.15,           # нижняя граница коридора (доля медианы бренда) — отсекаем пустые приманки
+    "hunter_fresh_hi": 0.65,           # верхняя граница — отсекаем оверпрайс магазинов
+    "hunter_gems": True,               # поток «Опечатки и сленг» (Hidden Gems)
+    "hunter_gems_per_brand": 1,        # 1–2 опечатки на бренд
+    "hunter_offseason": True,          # поток «Несезонный арбитраж»
+    "hunter_offseason_share": 0.2,     # доля бюджета запросов
+    "hunter_offseason_discount": 0.55, # дисконт к рынку для ❄ Арбитраж
+    # Этап 2 — фильтр на лету
+    "hunter_emoji_max": 2,             # больше эмодзи в заголовке — спам магазина
+    "hunter_retail_price_filter": True,  # «Новое» + цена на 99/49/90 — товарный бизнес
+    "hunter_geo_bonus": 500,           # баллы очереди догрузки за лот с доставкой из региона
+    # Этап 3 — очередь догрузки
+    "hunter_liq_hype": 1.3,
+    "hunter_liq_niche": 0.8,
+    "hunter_uninformed_bonus": 1500,
+    "hunter_risk_penalty": 2000,
+    "hunter_risk_price_share": 0.35,
+    # Этап 4 — антифрод продавца
+    "hunter_profile_same_max": 5,      # > N объявлений одного бренда / категории — перекуп
+    "hunter_household_bonus": 30,
+    "hunter_reseller_margin_cut": 0.7, # описание с замерами по пунктам — ожидаемая маржа × 0.7
+    # Этап 5 — динамическая цена и выкуп
+    "hunter_floor_samples": 5,         # средняя 5 самых дешёвых предложений бренд + вид вещи в базе
+    "hunter_instant_discount": 0.35,
+    "hunter_instant_trust": 65,
+    "hunter_instant_tg": True,
+    "hunter_instant_vision": True,
+    "hunter_msg_template": "Здравствуйте! Готов оформить Авито Доставкой прямо сейчас, если нет дырок и пятен. Отправите?",
+}
+# (мин, макс) для числовых весов — нормализация настроек
+HUNTER_LIMITS: dict = {
+    "hunter_fresh_lo": (0.0, 0.6), "hunter_fresh_hi": (0.3, 1.5), "hunter_gems_per_brand": (0, 2),
+    "hunter_offseason_share": (0.0, 0.5), "hunter_offseason_discount": (0.2, 0.9), "hunter_emoji_max": (0, 10),
+    "hunter_geo_bonus": (0, 5000), "hunter_liq_hype": (1.0, 2.0), "hunter_liq_niche": (0.3, 1.0),
+    "hunter_uninformed_bonus": (0, 10000), "hunter_risk_penalty": (0, 20000), "hunter_risk_price_share": (0.1, 0.8),
+    "hunter_profile_same_max": (2, 30), "hunter_household_bonus": (0, 60), "hunter_reseller_margin_cut": (0.3, 1.0),
+    "hunter_floor_samples": (3, 10), "hunter_instant_discount": (0.1, 0.8), "hunter_instant_trust": (0, 100),
+}
+
+# Масс-маркет хайп — продаётся быстрее всего (Liquidity × 1.3)
+HUNTER_HYPE_BRANDS = (
+    "Stone Island", "Carhartt", "Nike ACG", "Salomon", "Ralph Lauren", "The North Face", "Arc'teryx", "CP Company",
+    "Stussy", "Patagonia", "Nike", "Adidas", "New Balance", "Lacoste", "Fred Perry", "Barbour", "Levi's", "Asics",
+    "Moncler", "Supreme", "Fear of God Essentials", "Dr. Martens", "Tommy Hilfiger", "Napapijri", "Columbia",
+)
+
+# Частые опечатки / транслит (поток Hidden Gems) — бренд → запросы. Только то, что реально пишут незнающие продавцы.
+HIDDEN_GEM_TYPOS: dict = {
+    "Stone Island": ("стон айленд", "стоун айленд", "стон исланд"),
+    "Raf Simons": ("раф симонс", "раф симмонс"),
+    "Arc'teryx": ("арктерикс", "арктерекс"),
+    "Carhartt": ("кархарт", "кархартт"),
+    "Maison Margiela": ("марджела", "маржела"),
+    "Lacoste": ("лакост", "лакосте"),
+    "Ralph Lauren": ("поло ральф", "ральф лаурен"),
+    "CP Company": ("си пи компани", "сп компани"),
+    "The North Face": ("норт фейс", "north fase"),
+    "Moncler": ("монклер", "монклэр"),
+    "Stussy": ("стусси", "стуси"),
+    "Salomon": ("саломон", "соломон кроссовки"),
+    "Nike ACG": ("найк асг", "nike acg"),
+    "Barbour": ("барбур", "барбор"),
+    "Patagonia": ("патагония", "патагониа"),
+    "Burberry": ("барбери", "бербери"),
+    "Fred Perry": ("фред перри", "фрэд пери"),
+    "Levi's": ("левис", "левайс"),
+    "New Balance": ("нью беланс", "нью баланс"),
+    "Comme des Garcons": ("комме де гарсон", "комм де гарсон"),
+    "Yohji Yamamoto": ("йоджи ямамото", "ямамото"),
+    "Rick Owens": ("рик оуэнс", "рик овенс"),
+    "Dr. Martens": ("мартинсы", "доктор мартинс"),
+    "Canada Goose": ("канада гус", "канада гуз"),
+    "Napapijri": ("напапири", "напапджири"),
+    "Helly Hansen": ("хелли хансен", "хели хансен"),
+    "Supreme": ("суприм", "суприме"),
+    "Off-White": ("офф вайт", "оф вайт"),
+    "Balenciaga": ("баленсиага", "баленсияга"),
+    "Hugo Boss": ("хуго босс", "хьюго босс"),
+    "Tommy Hilfiger": ("томми хилфигер", "томи хилфигер"),
+    "Asics": ("асикс", "асикс гель"),
+    "Columbia": ("коламбия", "коламбия куртка"),
+    "Diesel": ("дизель джинсы", "дизель куртка"),
+    "Prada": ("прада",),
+}
+# Безопасные опечатки — добавляем в словарь брендов, чтобы лоты из потока Hidden Gems сохраняли бренд
+# (без общеупотребительных слов: «акне», «колумбия», «адик», «прадо» и т.п. сюда не попадают)
+_GEM_ALIAS_SAFE = (
+    ("stone islend", "Stone Island"), ("раф симмонс", "Raf Simons"), ("raf simmons", "Raf Simons"),
+    ("арктерекс", "Arc'teryx"), ("arcterix", "Arc'teryx"), ("кархартт", "Carhartt"), ("carhart", "Carhartt"),
+    ("маржела", "Maison Margiela"), ("маржиела", "Maison Margiela"), ("margela", "Maison Margiela"),
+    ("лакосте", "Lacoste"), ("lacost", "Lacoste"), ("поло ральф", "Ralph Lauren"), ("ральф лаурен", "Ralph Lauren"),
+    ("ralf lauren", "Ralph Lauren"), ("сп компани", "CP Company"), ("north fase", "The North Face"),
+    ("монклэр", "Moncler"), ("стусси", "Stussy"), ("стуси", "Stussy"), ("stusy", "Stussy"), ("salamon", "Salomon"),
+    ("соломон", "Salomon"), ("патагониа", "Patagonia"), ("барбери", "Burberry"), ("бербери", "Burberry"),
+    ("burbery", "Burberry"), ("фрэд пери", "Fred Perry"), ("нью беланс", "New Balance"),
+    ("комме де гарсон", "Comme des Garcons"), ("комм де гарсон", "Comme des Garcons"), ("ямамото", "Yohji Yamamoto"),
+    ("доктор мартинс", "Dr. Martens"), ("канада гуз", "Canada Goose"), ("напапджири", "Napapijri"),
+    ("суприме", "Supreme"), ("оф вайт", "Off-White"), ("баленсияга", "Balenciaga"), ("хуго босс", "Hugo Boss"),
+    ("томи хилфигер", "Tommy Hilfiger"), ("коламбия", "Columbia"),
+)
+for _a, _canon in _GEM_ALIAS_SAFE:
+    BRAND_ALIASES.setdefault(_a, _canon)
+
+# Несезонный арбитраж: что искать в «противоположный» сезон (месяц → виды вещей)
+OFFSEASON_KINDS: dict = {
+    "winter": ("шорты", "футболка", "ветровка", "поло"),        # дек–фев: летнее и демисезон дешевле всего
+    "spring": ("пуховик", "парка", "свитер шерсть"),             # мар–май: зима уже никому не нужна
+    "summer": ("пуховик", "свитер шерсть", "парка", "пальто"),   # июн–авг
+    "autumn": ("шорты", "футболка", "поло"),                     # сен–ноя
+}

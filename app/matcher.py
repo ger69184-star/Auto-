@@ -1408,8 +1408,24 @@ def value_adjustments(brand: str, title: str, description: str = "", category: s
             mult *= m_up
             tags.append(best_up[1])
 
+    # v5.0 (Smart Hunter, этап 2): нет детали — вещь не мусор, но дешевле. «Без патча» у Stone Island / C.P. Company
+    # теряет до трети цены, кроссовки «без коробки» — ~5 %
+    if brand in ("Stone Island", "CP Company") and _NO_BADGE_RE.search(t_full):
+        mult *= 0.7
+        tags.append("без патча −30%")
+    elif category == "footwear" and _NO_BOX_RE.search(t_full):
+        mult *= 0.95
+        tags.append("без коробки −5%")
+
     mult = max(0.35, min(3.2, mult))
     return round(mult, 3), tags
+
+
+_NO_BADGE_RE = re.compile(
+    r"без\s+(?:патча|компаса|нашивки|бейджа|шеврона)|(?:патч|компас|нашивк\w*|бейдж)\s+(?:отпорот\w*|оторван\w*|срезан\w*|"
+    r"снят\w*|отсутствует|нет)(?![а-я])|нет\s+(?:патча|компаса|нашивки|бейджа)"
+)
+_NO_BOX_RE = re.compile(r"без\s+(?:коробки|короба|упаковки)|коробки\s+нет|нет\s+коробки|коробка\s+не\s+сохранил\w*")
 
 
 def _is_golden_size(size_str: str, category: str) -> int:
@@ -2531,6 +2547,37 @@ def score_against_filter(
     listing["ai_price_only"] = bool(ai.get("price_only"))
     if src_note:
         reasons.append(src_note)
+
+    # v5.0 🎯 Smart Hunter: экономика на лоте (очередь догрузки, ⚡), теги этапов 2–5 и поправка балла
+    listing["est_profit"] = est_profit
+    listing["est_roi"] = est_roi
+    listing["market_est"] = econ.get("market_est")
+    listing["inbound_cost"] = econ.get("inbound_cost")
+    season_d = analysis.get("season") or {}
+    listing["season"] = {"status": season_d.get("status"), "tag": season_d.get("tag")}
+    trust = ai.get("trust") or {}
+    listing["trust_score"] = trust.get("score")
+    try:
+        from app import hunter
+
+        h = hunter.annotate(listing, cfg, trust)
+        if h:
+            if isinstance(listing.get("hunter_floor"), dict):
+                h.update(listing["hunter_floor"])
+            delta, h_reasons = hunter.score_adjust(h)
+            score += delta
+            for r in h_reasons:
+                if r.startswith("⚡"):
+                    reasons.insert(0, r)
+                else:
+                    reasons.append(r)
+            if hunter.blocks_fat(h):
+                listing["fat_score"] = min(int(listing.get("fat_score") or 0), 49)
+                reasons = [r for r in reasons if not r.startswith("🔥 Весь жир")]
+            listing["hunter"] = h
+            listing["hunter_enrich"] = h.get("enrich", 0)
+    except Exception:  # noqa: BLE001 — Smart Hunter не должен ломать базовую оценку
+        pass
 
     return max(0, min(100, score)), reasons, True
 

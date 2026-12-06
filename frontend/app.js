@@ -434,7 +434,26 @@ function stageBadgesHtml(l) {
   const out = [];
   if (l.stage1 && l.stage1.hit) out.push(`<span class="nuance-badge stage1" title="Ступень 1 антифейка (текст): ${esc(l.stage1.text)}">⛔ ${esc(l.stage1.text)}</span>`);
   if (l.photo_dupes > 0) out.push(`<span class="nuance-badge dup" title="Этот же снимок найден у других продавцов (pHash) — фото украдено или партия реплик">🪞 Фото у ${l.photo_dupes} др. продавц.</span>`);
+  out.push(hunterBadgesHtml(l));
   return out.join("");
+}
+
+// v5.0: 🎯 Smart Hunter — бейджи триггеров
+function hunterBadgesHtml(l) {
+  const h = l.hunter || {};
+  const b = [];
+  const pct = (x) => Math.round((x || 0) * 100);
+  if (h.instant) b.push(`<span class="nuance-badge hk-instant" title="Цена ${fmtPrice(l.price)} + доставка ${fmtPrice(h.ship || 0)} = ${fmtPrice(h.total || l.price)} · нижняя граница рынка (средняя ${h.floor_n || 5} самых дешёвых${h.floor_kind ? ", " + esc(h.floor_kind) : ""}): ${fmtPrice(h.floor)} — после комиссии дешевле на ${pct(h.discount)}%">⚡ Мгновенный выкуп −${pct(h.discount)}%</span>`);
+  if (h.gem) b.push(`<span class="nuance-badge hk-gem" title="Hidden Gem: бренд написан как ${esc(h.gem)} — такие лоты видят немногие">💎 ${esc(h.gem)}</span>`);
+  if (h.arbitrage) b.push(`<span class="nuance-badge hk-arb" title="Межсезонный арбитраж: несезонная вещь со скидкой ≥ 55 % к рынку. Не смешивается с «Жиром»: купить сейчас, продать в сезон">❄ Арбитраж</span>`);
+  if (h.household) b.push(`<span class="nuance-badge hk-good" title="В профиле бытовые вещи и 1–2 брендовые: гарантированный частник">🏠 Бытовой профиль</span>`);
+  if (h.uninformed) b.push(`<span class="nuance-badge hk-good" title="Признак незнающего продавца: ${esc(h.uninformed)}">🙈 Частник</span>`);
+  if (h.sliv) b.push(`<span class="nuance-badge hk-good" title="Короткое описание, мало фото и низкая цена: похоже на слив">🧾 Слив</span>`);
+  if (h.geo) b.push(`<span class="nuance-badge hk-good" title="Регион (не Москва и не СПб) с Авито Доставкой: меньше конкуренции, чаще уступают">📍 Регион</span>`);
+  if (h.reseller_desc) b.push(`<span class="nuance-badge hk-bad" title="Замеры по пунктам и идеальное оформление: почерк реселлера, маржа ниже">📏 Реселлер</span>`);
+  if (h.reseller_profile) b.push(`<span class="nuance-badge hk-bad" title="В профиле много объявлений того же бренда или вида вещи: скрыт из «Жира»">🏪 Перекуп/Магазин</span>`);
+  if (h.risk) b.push(`<span class="nuance-badge hk-bad" title="«Новое с биркой» сильно ниже рынка, а чека или Certilogo нет">⚠️ Новое за копейки</span>`);
+  return b.join("");
 }
 
 function cardHtml(l) {
@@ -1196,6 +1215,35 @@ function engineLabel(engRaw) {
 // v4.0: отчёт антифейк-конвейера (3 ступени + двухступенчатый парсинг)
 const STAGE1_RULE_LABEL = { size_run: "размерные ряды", china: "«под заказ / из Китая»", bait: "цены-приманки", stuffing: "спам брендами", new_cheap: "«новое» за копейки", replica_words: "слова «реплика/копия/люкс»" };
 
+// v5.0: 🎯 Smart Hunter — настройки (все поля с data-hk; data-pct — доля 0..1 показывается в %)
+function fillHunterForm(s) {
+  document.querySelectorAll("[data-hk]").forEach((el) => {
+    const v = s[el.dataset.hk];
+    if (v === undefined || v === null) return;
+    if (el.type === "checkbox") el.checked = v !== false;
+    else if (el.dataset.pct) el.value = Math.round(Number(v) * 100);
+    else el.value = v;
+  });
+}
+function hunterFormValues() {
+  const out = {};
+  document.querySelectorAll("[data-hk]").forEach((el) => {
+    const k = el.dataset.hk;
+    if (el.type === "checkbox") out[k] = el.checked;
+    else if (el.tagName === "TEXTAREA" || el.type === "text") out[k] = el.value.trim();
+    else if (el.value !== "" && !Number.isNaN(Number(el.value))) out[k] = el.dataset.pct ? Number(el.value) / 100 : Number(el.value);
+  });
+  return out;
+}
+function hunterPills(p) {
+  const st = p.hunter || {};
+  const lbl = p.hunter_labels || {};
+  const order = ["instant", "gems", "household", "arbitrage", "uninformed", "sliv", "geo", "pf_parts", "pf_size_grid", "pf_emoji", "pf_retail_price", "reseller_profile", "reseller_desc", "risk", "instant_tg", "instant_vision"];
+  const keys = order.filter((k) => st[k]).concat(Object.keys(st).filter((k) => st[k] && !order.includes(k)));
+  if (!keys.length) return "";
+  return keys.map((k) => `<span class="metric-pill hk-pill">${esc(lbl[k] || k)}: <b>${st[k]}</b></span>`).join("");
+}
+
 function pipelineHtml(p, replicas) {
   if (!p) return "";
   const rules = Object.entries(p.stage1_rules || {}).map(([k, v]) => `${STAGE1_RULE_LABEL[k] || k}: ${v}`).join(", ");
@@ -1207,6 +1255,7 @@ function pipelineHtml(p, replicas) {
     ${p.deep_fetched ? `<span class="metric-pill" title="Страницы открыты только у кандидатов (из ${p.candidates})">🔎 Догружено: <b>${p.deep_fetched}</b> из ${p.candidates}</span>` : ""}
     ${p.banned ? `<span class="metric-pill">🚫 Забаненные продавцы: <b>${p.banned}</b></span>` : ""}
     ${p.notified ? `<span class="metric-pill">📲 В Telegram: <b>${p.notified}</b></span>` : ""}
+    ${hunterPills(p)}
   </div>${ex ? `<details class="pipe-ex"><summary class="muted">Что отсеяла ступень 1</summary><ul>${ex}</ul></details>` : ""}`;
 }
 
@@ -1314,6 +1363,7 @@ function resetRestrictiveFeedFiltersIfNeeded(mode = "normal", itemType = "both")
   setVal("search", "поиск");
   setVal("filter-status", "статус");
   setVal("filter-trust", "траст");
+  setVal("filter-hunter", "Smart Hunter");
   setVal("filter-ai", "ИИ");
   setVal("filter-condition", "состояние");
   setVal("filter-size", "размер", ["__mine__"]);
@@ -1632,6 +1682,8 @@ async function loadFeed() {
   if (sizeVal) params.set("size", sizeVal);
   const trustVal = document.getElementById("filter-trust").value;
   if (trustVal) params.set("trust", trustVal);
+  const hunterVal = document.getElementById("filter-hunter").value;
+  if (hunterVal) params.set("hunter", hunterVal);
 
   const feed = document.getElementById("feed");
   try {
@@ -1660,6 +1712,7 @@ document.getElementById("filter-ai").addEventListener("change", loadFeed);
 document.getElementById("filter-status").addEventListener("change", loadFeed);
 document.getElementById("filter-size").addEventListener("change", loadFeed);
 document.getElementById("filter-trust").addEventListener("change", loadFeed);
+document.getElementById("filter-hunter").addEventListener("change", loadFeed);
 document.getElementById("sort").addEventListener("change", loadFeed);
 
 // v4.0: «мой размер» — берём из Настроек (одежда или обувь — по выбранной категории ленты)
@@ -2303,7 +2356,7 @@ async function loadScanLogs() {
         <td>${esc(lg.engine)}</td>
         <td>${lg.raw_found}</td>
         <td>${lg.junk_filtered}</td>
-        <td><b>${lg.stored}</b> (👕 ${lg.clothing_count} / 👟 ${lg.footwear_count})${lg.fat_count ? ` · <span style="color:var(--fat)">🔥 ${lg.fat_count}</span>` : ""}</td>
+        <td><b>${lg.stored}</b> (👕 ${lg.clothing_count} / 👟 ${lg.footwear_count})${lg.fat_count ? ` · <span style="color:var(--fat)">🔥 ${lg.fat_count}</span>` : ""}${lg.hunter_stats ? `<div class="muted hk-log" title="🎯 Smart Hunter: сработавшие триггеры">🎯 ${esc(lg.hunter_stats)}</div>` : ""}</td>
         <td>${lg.blocked ? `<span style="color:var(--yellow)">Капча/Блок</span>` : `<span style="color:var(--green)">OK</span>`}</td>
       </tr>
     `).join("");
@@ -2414,6 +2467,7 @@ async function loadSettings() {
     document.getElementById("set-vai-key").value = s.vision_ai_key || "";
     document.getElementById("set-vai-auto").value = s.vision_ai_auto ?? 3;
     document.getElementById("set-vai-photos").value = s.vision_ai_photos ?? 4;
+    fillHunterForm(s);
     fatSettings = { fat_min_profit: s.fat_min_profit ?? 4000, fat_min_roi: s.fat_min_roi ?? 40 };
     if (s.hide_high_fake && !hideFakesFeed) {
       hideFakesFeed = true;
@@ -2543,6 +2597,7 @@ document.getElementById("save-settings").addEventListener("click", async () => {
     photo_check_limit: numOr(document.getElementById("set-photo-limit").value, 24),
     vision_local: document.getElementById("set-vision-local").checked,
     ...visionFormValues(),
+    ...hunterFormValues(),
     vision_ai_auto: numOr(document.getElementById("set-vai-auto").value, 3),
     vision_ai_photos: numOr(document.getElementById("set-vai-photos").value, 4),
   };

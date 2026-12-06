@@ -8,7 +8,7 @@ import re
 import time
 from datetime import datetime, timezone
 
-from app import blacklist, db, fetcher, guest_engine, settings, telegram, vision, vision_ai, vision_local
+from app import blacklist, db, fetcher, guest_engine, hunter, settings, telegram, vision, vision_ai, vision_local
 from app.common import count_junk_reason, deep_reseller_reason, stage1_reset, stage1_snapshot
 from app.avito import reset_all_engines
 from app.config import HIGH_FAKE_RISK_BRANDS, SOURCES, resolve_scan_sources
@@ -138,7 +138,12 @@ def _deep_fetch_candidates(cands: list[dict], cfg: dict) -> int:
 
     reused = sum(1 for c in cands if c.get("deep_reused"))
     todo = [c for c in cands if not c.get("deep_fetched") and str(c.get("url") or "").startswith("http")]
-    todo.sort(key=lambda x: (0 if x.get("vision_pending") else 1, -(x.get("est_profit") or -10**6), -(x.get("score") or 0)))
+    if hunter.hcfg(cfg).get("hunter_enabled", True):
+        # v5.0 🎯 Smart Hunter, этап 3: ⚡-кандидаты первыми, дальше Enrichment_Score =
+        # прибыль × ликвидность + бонус незнающего продавца + гео − риск «новое за копейки»
+        todo = hunter.enrichment_order(todo, cfg)
+    else:
+        todo.sort(key=lambda x: (0 if x.get("vision_pending") else 1, -(x.get("est_profit") or -10**6), -(x.get("score") or 0)))
     todo = todo[:limit]
     if not todo:
         return reused
@@ -169,6 +174,10 @@ def _deep_fetch_candidates(cands: list[dict], cfg: dict) -> int:
                 from app.avito import fetch_avito_seller_profile
 
                 prof = fetch_avito_seller_profile(it["seller_url"])
+                titles = prof.pop("profile_titles", None) or []
+                if titles:
+                    # v5.0, этап 4: сколько в профиле того же бренда / вида вещи / брендовых вообще
+                    prof.update(hunter.profile_stats(titles, it.get("brand") or "", it.get("title") or ""))
                 for k, v in prof.items():
                     if v not in (None, "", -1) and it.get(k) in (None, "", -1):
                         it[k] = v
@@ -264,6 +273,13 @@ def store_items_for_filter(
     except Exception as e:  # noqa: BLE001
         log.info("Повторное использование догруженных лотов пропущено: %s", e)
 
+    # v5.0 🎯 Smart Hunter, этап 5: нижняя граница рынка по базе → ⚡ Мгновенный выкуп (до оценки — влияет на балл
+    # и ставит ⚡-кандидатов первыми в очередь догрузки, где проверяется продавец)
+    try:
+        db.attach_market_floors(items, cfg)
+    except Exception as e:  # noqa: BLE001
+        log.info("Нижняя граница рынка пропущена: %s", e)
+
     # Предварительная оценка по выдаче → кандидаты на догрузку страницы
     passed_items: list[tuple[dict, int, list]] = []
     vision_rescue = bool(cfg.get("vision_local", True)) and bool(cfg.get("deep_fetch", True))
@@ -351,9 +367,38 @@ def store_items_for_filter(
         except Exception as e:  # noqa: BLE001
             log.info("ИИ-зрение: %s", e)
 
+    # v5.0 🎯 Smart Hunter: статистика триггеров + ⚡ с доверием ≥ порога → ИИ-осмотр фото и сразу Telegram
+    hc = hunter.hcfg(cfg)
+    instant_ids: list[int] = []
+    for r in stored_rows:
+        h = r.get("hunter") or {}
+        for key, stat in (("gem", "gems"), ("household", "household"), ("instant", "instant"), ("arbitrage", "arbitrage"),
+                          ("geo", "geo"), ("uninformed", "uninformed"), ("sliv", "sliv"), ("reseller_desc", "reseller_desc"),
+                          ("reseller_profile", "reseller_profile"), ("risk", "risk")):
+            if h.get(key):
+                hunter.count(stat)
+        if h.get("instant") and (r.get("trust_score") or 0) >= int(hc.get("hunter_instant_trust", 65)) \
+                and r.get("ai_verdict") != "replica" and r.get("legit") != "red" and not h.get("reseller_profile"):
+            instant_ids.append(int(r["id"]))
+    if instant_ids and hc.get("hunter_enabled", True):
+        if hc.get("hunter_instant_vision", True) and vision_ai.configured(cfg):
+            try:
+                n = vision_ai.enqueue(instant_ids)
+                hunter.count("instant_vision", n)
+                pipe["vision_ai_queued"] += n
+            except Exception as e:  # noqa: BLE001
+                log.info("ИИ-зрение ⚡: %s", e)
+        if cfg.get("tg_enabled") and hc.get("hunter_instant_tg", True):
+            try:
+                n = telegram.notify_instant(instant_ids, cfg)
+                hunter.count("instant_tg", n)
+                pipe["notified"] += n
+            except Exception as e:  # noqa: BLE001
+                log.info("Telegram ⚡: %s", e)
+
     if new_ids and cfg.get("tg_enabled"):
         try:
-            pipe["notified"] = telegram.notify_new(new_ids, cfg)
+            pipe["notified"] += telegram.notify_new(new_ids, cfg)
         except Exception as e:  # noqa: BLE001
             log.info("Telegram: %s", e)
 
@@ -368,6 +413,7 @@ LAST_PIPELINE: dict = {}
 def pipeline_reset() -> None:
     LAST_PIPELINE.clear()
     stage1_reset()
+    hunter.stats_reset()
 
 
 def pipeline_report(replicas: int) -> dict:
@@ -385,6 +431,9 @@ def pipeline_report(replicas: int) -> dict:
         "notified": int(LAST_PIPELINE.get("notified") or 0),
         "vision_checked": int(LAST_PIPELINE.get("vision_checked") or 0),
         "vision_ai_queued": int(LAST_PIPELINE.get("vision_ai_queued") or 0),
+        # v5.0: 🎯 Smart Hunter — сработавшие триггеры (Hidden Gems, Бытовой профиль, Мгновенный выкуп …)
+        "hunter": hunter.stats_snapshot(),
+        "hunter_labels": hunter.TRIGGER_LABELS,
     }
 
 
@@ -499,6 +548,7 @@ async def run_manual_scan(params: dict) -> dict:
                 "sources": ",".join(res.get("sources") or sources),
                 "blocked": res["blocked"],
                 "warning_text": "; ".join(res["warnings"]),
+                "hunter_stats": hunter.stats_text(),  # v5.0: 🎯 сработавшие триггеры Smart Hunter
             },
         )
 
@@ -671,6 +721,7 @@ async def scan_all_filters() -> dict:
                 "sources": ",".join(by_source.keys()),
                 "blocked": blocked_all,
                 "warning_text": "; ".join(all_warnings),
+                "hunter_stats": hunter.stats_text(),  # v5.0: 🎯 сработавшие триггеры Smart Hunter
             },
         )
 
@@ -749,7 +800,7 @@ async def run_sniper_once(cfg: dict | None = None) -> dict:
             scan_avito_pipeline,
             query=", ".join(batch), item_type="both", region=cfg.get("region") or "all", pages=1, sort_avito="date",
             max_price=max_price, only_delivery=bool(cfg.get("sniper_only_delivery", True)), folk=False,
-            on_progress=_set_progress,
+            on_progress=_set_progress, mode="sniper",
         ), timeout=SNIPER_TIMEOUT_SEC)
         vf = {"id": None, "brands": "", "item_type": "both", "max_price": max_price,
               "only_delivery": bool(cfg.get("sniper_only_delivery", True)), "condition": "any"}

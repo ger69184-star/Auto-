@@ -1,5 +1,5 @@
 """
-FastAPI-приложение Auto-Avito v4.6 Smart Pick — Multi-Marketplace (антифейк-конвейер, траст продавца, снайпер, Telegram):
+FastAPI-приложение Auto-Avito v5.0 Smart Hunter — Multi-Marketplace (антифейк-конвейер, траст продавца, снайпер, Telegram):
   * параллельный скан Avito + Юла + Мешок (каждая площадка в своём потоке и со своим таймаутом);
   * режим «🔥 Весь жир» — только лоты с максимальной чистой маржой/ROI на всех площадках;
   * оценка стоимости с учётом линейки/коллаборации/материала, риск подделки, аукционы Мешка;
@@ -18,7 +18,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from app import blacklist, db, fetcher, guest_engine, photo_match, scheduler, settings, telegram, vision, vision_ai, vision_local
+from app import blacklist, db, fetcher, guest_engine, hunter, photo_match, scheduler, settings, telegram, vision, vision_ai, vision_local
 from app.avito import unlock_avito_interactive
 from app.config import AVITO_BASE, BRAND_ALIASES, BRAND_EST_RESALE, SOURCES, known_brands, normalize_sources, source_from_url
 from app.importer import fetch_item_any, import_text
@@ -62,7 +62,7 @@ async def lifespan(app: FastAPI):
         pass
 
 
-app = FastAPI(title="Auto-Avito — комбайн ресейлера одежды и обуви", version="4.6.0", lifespan=lifespan)
+app = FastAPI(title="Auto-Avito — комбайн ресейлера одежды и обуви", version="5.0.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -83,7 +83,7 @@ def _comm() -> float:
 # ---------------------------------------------------------------------------
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "version": "4.6.0"}
+    return {"status": "ok", "version": "5.0.0"}
 
 
 @app.get("/api/brands")
@@ -246,6 +246,7 @@ async def run_filter(fid: int):
             "sources": ",".join(res.get("sources") or []),
             "blocked": res.get("blocked", False),
             "warning_text": "; ".join(warnings),
+            "hunter_stats": hunter.stats_text(),  # v5.0: 🎯 сработавшие триггеры Smart Hunter
         },
     )
 
@@ -291,6 +292,7 @@ def get_listings(
     size: str | None = None,
     favorite: bool = False,
     trust: str | None = None,
+    hunter: str | None = None,
 ):
     return db.list_listings(
         status=status,
@@ -312,6 +314,7 @@ def get_listings(
         size=size or None,
         favorite=favorite,
         trust=trust or None,
+        hunter=hunter or None,
     )
 
 

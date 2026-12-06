@@ -129,6 +129,40 @@ def compute_trust(listing: dict, is_new_item: bool | None = None, branded: bool 
         elif rating >= 4.8 and (reviews is None or reviews >= 5):
             flags.append((5, f"рейтинг {rating}"))
 
+    # --- v5.0 🎯 Smart Hunter, этап 4: поведенческий антифрод (профиль + описание) ---
+    reseller_profile = household_profile = False
+    gem = ""
+    try:
+        from app import hunter
+
+        hc = hunter.hcfg()
+    except Exception:  # noqa: BLE001
+        hc = {}
+    if hc.get("hunter_enabled", True) and hc:
+        same_max = int(hc.get("hunter_profile_same_max", 5))
+        brand_ads = _to_int_or_none(listing.get("seller_brand_ads"))
+        cat_ads = _to_int_or_none(listing.get("seller_cat_ads"))
+        branded_ads = _to_int_or_none(listing.get("seller_branded_ads"))
+        if brand_ads is not None and brand_ads < 0:
+            brand_ads = None
+        if cat_ads is not None and cat_ads < 0:
+            cat_ads = None
+        if (brand_ads or 0) > same_max or (cat_ads or 0) > same_max:
+            what = f"{brand_ads} объявл. {listing.get('brand')}" if (brand_ads or 0) > same_max else f"{cat_ads} вещей того же вида"
+            flags.append((-20, f"Перекуп/Магазин: в профиле {what} (> {same_max}) — скрыт из «Жира»"))
+            reseller_profile = True
+        if household and household > 0 and branded_ads is not None and 1 <= branded_ads <= 2 and not reseller_profile:
+            flags.append((int(hc.get("hunter_household_bonus", 30)),
+                          f"Бытовой профиль: бытовые вещи + {branded_ads} брендов. — гарантированный частник"))
+            household_profile = True
+        if hunter.reseller_description(listing.get("description") or ""):
+            flags.append((-15, "описание с замерами по пунктам и идеальным форматированием — почерк реселлера"))
+        gem = hunter.gem_hit(listing)
+        if gem:
+            # Hidden Gem: незнающий продавец часто с пустым/новым профилем — порог доверия ниже
+            flags = [f for f in flags if f[1] != "аккаунту меньше 2 месяцев"]
+            flags.append((10, f"💎 бренд написан как {gem} — незнающий продавец, пустой профиль допустим"))
+
     score = max(0, min(100, BASE_SCORE + sum(p for p, _ in flags)))
     if not known:
         level, label = "unknown", "❔ Продавец не проверен"
@@ -145,4 +179,7 @@ def compute_trust(listing: dict, is_new_item: bool | None = None, branded: bool 
         "flags": [{"points": p, "text": t} for p, t in sorted(flags, key=lambda x: x[0])],
         "known": known,
         "nick_markers": marks,
+        "reseller_profile": reseller_profile,
+        "household_profile": household_profile,
+        "gem": gem,
     }

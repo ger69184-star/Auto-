@@ -147,3 +147,91 @@ def notify_new(listing_ids: list[int], cfg: dict | None = None, limit: int = 10)
                 break
     db.mark_notified(sent_ids)
     return len(sent_ids)
+
+
+# ---------------------------------------------------------------------------
+# v5.0 🎯 Smart Hunter, этап 5: ⚡ Мгновенный выкуп — сразу в Telegram с расчётом и шаблоном первого сообщения
+# ---------------------------------------------------------------------------
+def instant_qualifies(item: dict, cfg: dict) -> bool:
+    from app import hunter
+
+    hc = hunter.hcfg(cfg)
+    if not (hc.get("hunter_enabled", True) and hc.get("hunter_instant_tg", True)):
+        return False
+    if not cfg.get("tg_enabled") or not cfg.get("tg_token") or not cfg.get("tg_chat_id"):
+        return False
+    h = item.get("hunter") or {}
+    if not h.get("instant") or item.get("notified_at") or item.get("dup_of"):
+        return False
+    if item.get("ai_verdict") == "replica" or item.get("legit") == "red" or h.get("reseller_profile"):
+        return False
+    trust = item.get("trust_score")
+    if trust is None or int(trust) < int(hc.get("hunter_instant_trust", 65)):
+        return False
+    return item.get("status") not in ("fake", "skipped", "sold")
+
+
+def build_instant_message(item: dict, cfg: dict | None = None) -> tuple[str, dict]:
+    from app import hunter
+
+    h = item.get("hunter") or {}
+    title = html.escape((item.get("title") or "Лот")[:110])
+    price, ship = int(item.get("price") or 0), int(h.get("ship") or 0)
+    total = int(h.get("total") or (price + ship))
+    lines = [f"⚡ <b>Мгновенный выкуп</b> · {title}",
+             f"💰 Цена {_fmt_rub(price)} + Доставка {_fmt_rub(ship)} = <b>Итого {_fmt_rub(total)}</b>"]
+    if h.get("floor"):
+        kind = f" ({html.escape(h['floor_kind'])})" if h.get("floor_kind") else ""
+        lines.append(f"📉 Нижняя граница рынка{kind}: {_fmt_rub(h['floor'])} — средняя {h.get('floor_n') or 5} самых дешёвых · "
+                     f"ниже на <b>{int(round((h.get('discount') or 0) * 100))}%</b>")
+    if item.get("est_profit") is not None:
+        lines.append(f"📈 Прибыль: <b>+{_fmt_rub(item['est_profit'])}</b>" + (f" · ROI {item['est_roi']}%" if item.get("est_roi") is not None else ""))
+    tr = item.get("trust") or {}
+    if item.get("trust_score") is not None:
+        lines.append(f"👤 Доверие продавцу: {item['trust_score']}/100" + (f" — {html.escape(tr.get('label') or '')}" if tr.get("label") else ""))
+    tags = []
+    for k, lbl in (("gem", "💎 Hidden Gem"), ("household", "🏠 Бытовой профиль"), ("geo", "📍 Регион"), ("sliv", "🧾 Слив")):
+        if h.get(k):
+            tags.append(lbl)
+    if tags:
+        lines.append(" · ".join(tags))
+    if item.get("location"):
+        lines.append("📍 " + html.escape(item["location"]))
+    lines.append("\n✉️ Первое сообщение продавцу (нажмите, чтобы скопировать):")
+    lines.append(f"<code>{html.escape(hunter.message_template(cfg))}</code>")
+    markup = {"inline_keyboard": [[{"text": "⚡ Открыть и забронировать", "url": item.get("url") or "https://www.avito.ru"}]]}
+    return "\n".join(lines), markup
+
+
+def notify_instant(listing_ids: list[int], cfg: dict | None = None, limit: int = 5) -> int:
+    """⚡ с доверием ≥ порога — шлём сразу (до обычных уведомлений). Возвращает число отправленных."""
+    from app import db, settings
+
+    cfg = cfg or settings.load_settings()
+    if not cfg.get("tg_enabled") or not listing_ids:
+        return 0
+    comm = float(cfg.get("commission_pct", 7.0) or 7.0)
+    token, chat = cfg.get("tg_token") or "", cfg.get("tg_chat_id") or ""
+    sent: list[int] = []
+    for lid in listing_ids:
+        if len(sent) >= limit:
+            break
+        it = db.get_listing(lid, comm)
+        if not it or not instant_qualifies(it, cfg):
+            continue
+        text, markup = build_instant_message(it, cfg)
+        photo = it.get("image_url") or ((it.get("images") or [None])[0])
+        res = {}
+        if photo and str(photo).startswith("http"):
+            res = _call(token, "sendPhoto", {"chat_id": chat, "photo": photo, "caption": text[:1020], "parse_mode": "HTML",
+                                             "reply_markup": markup})
+        if not res.get("ok"):
+            res = _call(token, "sendMessage", {"chat_id": chat, "text": text, "parse_mode": "HTML", "reply_markup": markup})
+        if res.get("ok"):
+            sent.append(lid)
+        else:
+            log.info("Telegram ⚡: %s", res.get("description"))
+            if "Unauthorized" in str(res.get("description")):
+                break
+    db.mark_notified(sent)
+    return len(sent)
