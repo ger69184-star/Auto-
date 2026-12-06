@@ -33,8 +33,11 @@ from app.config import (
     AVITO_BASE,
     AVITO_CATEGORY_ALL,
     BRAND_CYRILLIC_EQUIV,
-    DEFAULT_CLOTHING_QUERIES,
-    DEFAULT_FOOTWEAR_QUERIES,
+    BRAND_EST_RESALE,
+    DEFAULT_CLOTHING_QUERIES,  # noqa: F401 (совместимость)
+    DEFAULT_FOOTWEAR_QUERIES,  # noqa: F401
+    ROTATION_CLOTHING_QUERIES,
+    ROTATION_FOOTWEAR_QUERIES,
     USER_AGENT,
     folk_queries_for,
     normalize_region,
@@ -172,7 +175,13 @@ def foreign_category(url: str) -> bool:
 
 
 def _parse_search_html(html: str, base_url: str = AVITO_BASE) -> list[dict]:
-    results = [r for r in _parse_search_html_raw(html, base_url) if not foreign_category(r.get("url") or "")]
+    raw = _parse_search_html_raw(html, base_url)
+    results = [r for r in raw if not foreign_category(r.get("url") or "")]
+    # v4.5: предохранитель — если «чужими» оказалась бОльшая часть страницы, значит Avito поменял формат ссылок,
+    # а не подмешал рекомендации: ничего не выкидываем (раньше это дало бы пустую выдачу)
+    if raw and len(results) < len(raw) * 0.5:
+        log.info("Категория в ссылках не распознана (%d из %d) — фильтр чужих категорий пропущен", len(results), len(raw))
+        return raw
     return results
 
 
@@ -352,7 +361,8 @@ def _json_seller(obj: dict) -> tuple[str, str, bool]:
                 elif not sid and (k in _SELLER_ID_KEYS or (under_seller and kl in ("id", "hash"))):
                     sid = v.strip()[:64]
                 elif kl in ("usertype", "sellertype", "accounttype", "type") and (under_seller or kl != "type"):
-                    if re.search(r"shop|company|business|pro|магазин|компан", v, re.IGNORECASE):
+                    # v4.5: только точные значения — «profile»/«promo»/«product» больше не считаются магазином
+                    if re.fullmatch(r"\s*(?:shop|company|business|pro|магазин|компания)\s*", v, re.IGNORECASE):
                         shop = True
             elif isinstance(v, bool):
                 if v and k in _SHOP_FLAG_KEYS:
@@ -508,23 +518,21 @@ def _plan_queries(
 ) -> list[str]:
     if folk is None:
         try:
-            folk = bool(settings.load_settings().get("folk_queries", True))
+            folk = bool(settings.load_settings().get("folk_queries", False))
         except Exception:  # noqa: BLE001
-            folk = True
+            folk = False
     brands_or_parts = [p.strip() for p in (raw_query or "").split(",") if p.strip()]
     inc_parts = [k.strip() for k in (include_keywords or "").split(",") if k.strip()]
 
     if not brands_or_parts and not inc_parts:
+        # v4.5: ротация — каждый скан берёт следующие запросы из большого пула ликвидных брендов
+        step = rotation_step()
         if item_type == "clothing":
-            return list(DEFAULT_CLOTHING_QUERIES[:3])
+            return _rot(ROTATION_CLOTHING_QUERIES, step, 3)
         if item_type == "footwear":
-            return list(DEFAULT_FOOTWEAR_QUERIES[:3])
-        return [
-            DEFAULT_CLOTHING_QUERIES[0],
-            DEFAULT_FOOTWEAR_QUERIES[0],
-            DEFAULT_CLOTHING_QUERIES[1],
-            DEFAULT_FOOTWEAR_QUERIES[1],
-        ]
+            return _rot(ROTATION_FOOTWEAR_QUERIES, step, 3)
+        c, f = _rot(ROTATION_CLOTHING_QUERIES, step, 2), _rot(ROTATION_FOOTWEAR_QUERIES, step, 2)
+        return [c[0], f[0], c[1], f[1]]
 
     if expand_cyrillic and brands_or_parts:
         expanded: list[str] = []
@@ -553,18 +561,69 @@ def _plan_queries(
     else:
         queries.extend(inc_parts[:4])
 
-    # v4.0: «народные» запросы для незнающих продавцов (C.P. Company → «кофта с очками»). Ставим их ПОСЛЕ
-    # основных и не больше 3 — чтобы не раздувать число запросов к площадке.
-    if folk and brands_or_parts and not inc_parts and item_type != "footwear":
+    # «Народные» запросы для незнающих продавцов (C.P. Company → «кофта с очками») — по желанию (выключено).
+    # v4.5: только ДОБАВЛЯЮТСЯ в свободные места и никогда не вытесняют бренды пользователя
+    if folk and brands_or_parts and not inc_parts and item_type != "footwear" and len(queries) < max_queries:
         extra: list[str] = []
-        for b in brands_or_parts[:3]:
-            for fq in folk_queries_for(b):
+        for b in brands_or_parts[:2]:
+            for fq in folk_queries_for(b)[:1]:
                 if fq.lower() not in [x.lower() for x in queries + extra]:
                     extra.append(fq)
-        n_main = min(len(queries), max(1, max_queries - 3))
-        queries = queries[:n_main] + extra[: max_queries - n_main]
+        queries = queries + extra[: max_queries - len(queries)]
 
     return queries[:max_queries]
+
+
+def _rotation_path() -> Path:
+    return Path(settings.SETTINGS_PATH).parent / "query_rotation.json"
+
+
+def rotation_step() -> int:
+    try:
+        return int(json.loads(_rotation_path().read_text(encoding="utf-8")).get("step") or 0)
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def advance_rotation() -> int:
+    """Сдвигает ротацию запросов «по умолчанию» на следующий скан (вызывается один раз на скан)."""
+    step = rotation_step() + 1
+    try:
+        _rotation_path().parent.mkdir(parents=True, exist_ok=True)
+        _rotation_path().write_text(json.dumps({"step": step}), encoding="utf-8")
+    except Exception:  # noqa: BLE001
+        pass
+    return step
+
+
+def _rot(pool: list[str], step: int, n: int) -> list[str]:
+    if not pool:
+        return []
+    start = (step * n) % len(pool)
+    return [pool[(start + i) % len(pool)] for i in range(min(n, len(pool)))]
+
+
+def smart_price_cap(query: str, max_price: int | None) -> int | None:
+    """
+    v4.5: потолок цены в запросе к Avito, если пользователь его не задал. Для запроса по одному бренду —
+    ≈ 1.6× типичной цены перепродажи бренда (запас на дорогие линейки): дороже вещь почти не даёт маржи, а такие лоты магазинов
+    занимали половину страницы. Страница из 50 лотов теперь — только потенциальные сделки.
+    """
+    if max_price:
+        return max_price
+    try:
+        if not settings.load_settings().get("smart_price_cap", True):
+            return None
+    except Exception:  # noqa: BLE001
+        return None
+    parts = [p for p in (query or "").split(",") if p.strip()]
+    if len(parts) != 1:
+        return None
+    brand = detect_brand(parts[0])
+    base = BRAND_EST_RESALE.get(brand) if brand else None
+    if not base:
+        return None
+    return int(round(max(4000, base * 1.6) / 500.0) * 500)
 
 
 def _clean_stale_profile_locks(profile_dir: Path | None = None) -> None:
@@ -1236,14 +1295,16 @@ def scan_avito_pipeline(
         query, item_type=item_type, include_keywords=include_keywords, expand_cyrillic=use_cyr, folk=folk
     )
     urls_plan: list[tuple[str, str]] = []
-    max_urls = 8 if len(queries) > 2 else 6
-    for qi, q in enumerate(queries):
-        # v4.0: основной запрос — глубже, «народные»/дополнительные — по одной странице
-        per_q_pages = pages if len(queries) == 1 else (min(pages, 2) if qi == 0 else 1)
+    # v4.5: как в 3.x — один запрос сканируется на всю выбранную глубину, несколько — по 2 страницы каждый
+    # (в 4.0–4.4 дополнительные запросы получали 1 страницу, а «народные» вытесняли страницы основного)
+    max_urls = max(6, pages) if len(queries) == 1 else 8
+    for q in queries:
+        per_q_pages = pages if len(queries) == 1 else min(pages, 2)
+        q_max = smart_price_cap(q, max_price)
         for pg in range(1, per_q_pages + 1):
             u = _build_avito_search_url(
                 reg, q, sort_avito=sort_avito, page=pg,
-                min_price=min_price, max_price=max_price, only_delivery=only_delivery,
+                min_price=min_price, max_price=q_max, only_delivery=only_delivery,
             )
             urls_plan.append((u, f"{q} (стр. {pg})"))
             if len(urls_plan) >= max_urls:

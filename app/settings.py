@@ -43,6 +43,9 @@ VISION_PRESETS = {
 }
 
 
+
+SETTINGS_REV = 45  # v4.5: версия схемы настроек (миграции в _migrate)
+
 def _env_proxies() -> list[str]:
     raw = os.getenv("AVITO_PROXIES", "")
     proxies = [p.strip() for p in raw.split(",") if p.strip()]
@@ -88,7 +91,11 @@ def defaults() -> dict:
         "hide_resellers": True,
         "guest_mode": False,
         # v4.0: двухступенчатый парсинг, синонимы, снайпер, Telegram, размер, бюджет выкупа
-        "folk_queries": True,
+        # v4.5: «народные» запросы («кофта с компасом») по умолчанию выключены — они съедали страницы основного
+        # запроса и приносили вещи без бренда; как в 3.x, основной запрос сканируется на всю глубину
+        "folk_queries": False,
+        "smart_price_cap": True,  # v4.5: потолок цены в запросе ≈ 1.6× рынка бренда — на странице только потенциальные сделки
+        "settings_rev": SETTINGS_REV,
         "deep_fetch": True,
         "browser_block_media": True,  # v4.1: не грузить картинки/шрифты в браузере при скане
         "deep_fetch_limit": 8,
@@ -181,7 +188,9 @@ def _normalize(s: dict) -> dict:
     s["replica_ai_drop"] = _to_bool(s.get("replica_ai_drop", True))
     s["hide_resellers"] = _to_bool(s.get("hide_resellers", True))
     s["guest_mode"] = _to_bool(s.get("guest_mode", False))
-    s["folk_queries"] = _to_bool(s.get("folk_queries", True))
+    s["folk_queries"] = _to_bool(s.get("folk_queries", False))
+    s["smart_price_cap"] = _to_bool(s.get("smart_price_cap", True))
+    s["settings_rev"] = SETTINGS_REV
     s["deep_fetch"] = _to_bool(s.get("deep_fetch", True))
     s["browser_block_media"] = _to_bool(s.get("browser_block_media", True))
     s["deep_fetch_limit"] = max(0, min(30, _to_int(s.get("deep_fetch_limit"), 8)))
@@ -248,9 +257,21 @@ def load_settings() -> dict:
             for k in s:
                 if k in saved:
                     s[k] = saved[k]
+            try:
+                rev = int(saved.get("settings_rev") or 0)
+            except (TypeError, ValueError):
+                rev = 0
+            s = _migrate(s, rev)
         except Exception:
             pass
     return _normalize(s)
+
+
+def _migrate(s: dict, rev: int) -> dict:
+    """v4.5: разовые правки сохранённых настроек, ухудшавших подбор в 4.0–4.4."""
+    if rev < 45:
+        s["folk_queries"] = False
+    return s
 
 
 def save_settings(data: dict) -> dict:
@@ -263,7 +284,7 @@ def save_settings(data: dict) -> dict:
         "fat_min_profit", "fat_min_roi", "hide_high_fake",
         "pvz_cost", "packaging_cost", "season_enabled", "photo_check_scan",
         "replica_ai_enabled", "replica_ai_strictness", "replica_ai_drop", "hide_resellers", "guest_mode",
-        "folk_queries", "deep_fetch", "deep_fetch_limit", "sniper_enabled", "sniper_interval_sec", "sniper_night_mode", "sniper_queries",
+        "folk_queries", "smart_price_cap", "deep_fetch", "deep_fetch_limit", "sniper_enabled", "sniper_interval_sec", "sniper_night_mode", "sniper_queries",
         "sniper_max_price", "sniper_only_delivery", "tg_enabled", "tg_token", "tg_chat_id", "tg_min_profit",
         "tg_only_green", "my_size", "my_shoe_size", "buy_budget", "my_city",
         "browser_block_media",

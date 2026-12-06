@@ -999,39 +999,36 @@ def refresh_photo_dupes(max_distance: int = 4) -> dict:
     """
     conn = _connect()
     try:
+        from app.vision import DUPE_GROUP_MAX, informative_hash
+
         rows = conn.execute(
-            "SELECT id, image_hash, seller, source FROM listings WHERE image_hash <> '' AND image_hash IS NOT NULL ORDER BY id"
+            "SELECT id, image_hash, seller, source, brand FROM listings WHERE image_hash <> '' AND image_hash IS NOT NULL ORDER BY id"
         ).fetchall()
         items = [(int(r["id"]), int(r["image_hash"], 16) if _is_hex(r["image_hash"]) else None,
-                  ((r["source"] or "") + ":" + (r["seller"] or "").strip().lower())) for r in rows]
+                  ((r["source"] or "") + ":" + (r["seller"] or "").strip().lower()), (r["brand"] or "").strip().lower())
+                 for r in rows if informative_hash(r["image_hash"] or "")]
         items = [x for x in items if x[1] is not None]
-        parent = {lid: lid for lid, _, _ in items}
-
-        def find(a: int) -> int:
-            while parent[a] != a:
-                parent[a] = parent[parent[a]]
-                a = parent[a]
-            return a
-
-        # O(n²) по 64-битным хешам — на базах до ~20 тыс. лотов это доли секунды/секунды
-        for i in range(len(items)):
-            ai, ah, _ = items[i]
-            for j in range(i + 1, len(items)):
-                bj, bh, _ = items[j]
-                if (ah ^ bh).bit_count() <= max_distance:
-                    ra, rb = find(ai), find(bj)
-                    if ra != rb:
-                        parent[max(ra, rb)] = min(ra, rb)
+        # v4.5: группировка «звездой» вокруг самого раннего лота (без цепочек A≈B≈C≈…, которые склеивали сотни
+        # разных фото в одну группу и прятали их из ленты) + только один и тот же бренд
+        roots: list[tuple[int, int, str]] = []
         groups: dict[int, list[tuple[int, str]]] = {}
-        for lid, _, seller in items:
-            groups.setdefault(find(lid), []).append((lid, seller))
+        for lid, h, seller, brand in items:
+            for rid, rh, rbrand in roots:
+                if (h ^ rh).bit_count() <= max_distance and (not brand or not rbrand or brand == rbrand):
+                    groups[rid].append((lid, seller))
+                    break
+            else:
+                roots.append((lid, h, brand))
+                groups[lid] = [(lid, seller)]
         updates = []
         hidden = 0
+        conn.execute("UPDATE listings SET photo_dupes = 0, dup_of = NULL")
         for root, members in groups.items():
             sellers = {s for _, s in members}
             n_other = len(sellers) - 1
-            if n_other <= 0:
-                updates.extend((0, None, lid) for lid, _ in members)
+            if n_other <= 0 or len(members) > DUPE_GROUP_MAX:
+                # одиночки и «заглушки» (одна картинка у 7+ лотов) — ничего не прячем
+                updates.extend((0 if n_other <= 0 else n_other, None, lid) for lid, _ in members)
                 continue
             for lid, _s in members:
                 is_root = lid == root

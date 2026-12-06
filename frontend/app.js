@@ -2398,6 +2398,8 @@ async function loadSettings() {
     document.getElementById("set-ai-enabled").checked = s.replica_ai_enabled !== false;
     document.getElementById("set-ai-drop").checked = s.replica_ai_drop !== false;
     document.getElementById("set-hide-resellers").checked = s.hide_resellers !== false;
+    document.getElementById("set-price-cap").checked = s.smart_price_cap !== false;
+    document.getElementById("set-folk").checked = s.folk_queries === true;
     { const g = document.getElementById("set-guest-mode"); if (g) g.checked = s.guest_mode === true; }
     document.getElementById("set-ai-strictness").value = s.replica_ai_strictness || "max";
     // v4.3: профиль скорости и 👁️ зрение
@@ -2531,6 +2533,8 @@ document.getElementById("save-settings").addEventListener("click", async () => {
     replica_ai_enabled: document.getElementById("set-ai-enabled").checked,
     replica_ai_drop: document.getElementById("set-ai-drop").checked,
     hide_resellers: document.getElementById("set-hide-resellers").checked,
+    smart_price_cap: document.getElementById("set-price-cap").checked,
+    folk_queries: document.getElementById("set-folk").checked,
     guest_mode: !!(document.getElementById("set-guest-mode") || {}).checked,
     replica_ai_strictness: document.getElementById("set-ai-strictness").value || "max",
     // v4.3

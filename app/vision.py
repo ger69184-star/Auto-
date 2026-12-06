@@ -323,13 +323,13 @@ def collapse_photo_dupes(items: list[dict], max_distance: int = 4) -> tuple[list
     groups: list[list[dict]] = []
     for it in items:
         h = it.get("image_hash") or ""
-        if not h:
+        if not informative_hash(h):
             groups.append([it])
             continue
         for g in groups:
             gh = g[0].get("image_hash") or ""
             d = hamming(h, gh) if gh else None
-            if d is not None and d <= max_distance:
+            if d is not None and d <= max_distance and same_brand(it, g[0]):
                 g.append(it)
                 break
         else:
@@ -337,12 +337,38 @@ def collapse_photo_dupes(items: list[dict], max_distance: int = 4) -> tuple[list
     out: list[dict] = []
     hidden = 0
     for g in groups:
+        if len(g) > DUPE_GROUP_MAX:
+            # v4.5: одна «картинка» у 7+ лотов — заглушка площадки / сбой загрузки, а не перезалив: ничего не прячем
+            out.extend(g)
+            continue
         best = min(g, key=lambda x: (x.get("price") or 10**9))
         if len(g) > 1:
             best["photo_dupes"] = max(int(best.get("photo_dupes") or 0), len(g) - 1)
             hidden += len(g) - 1
         out.append(best)
     return out, hidden
+
+
+DUPE_GROUP_MAX = 6
+
+
+def informative_hash(h: str) -> bool:
+    """
+    v4.5: хеш годится для поиска дублей, только если в нём есть «рисунок» (8–56 единиц из 64). Однотонные
+    картинки (заглушки, пустые превью, засвеченные фото) дают почти одинаковые хеши у совершенно разных вещей.
+    """
+    if not h:
+        return False
+    try:
+        n = bin(int(h, 16)).count("1")
+    except ValueError:
+        return False
+    return 8 <= n <= 56
+
+
+def same_brand(a: dict, b: dict) -> bool:
+    ba, bb = (a.get("brand") or "").strip().lower(), (b.get("brand") or "").strip().lower()
+    return not ba or not bb or ba == bb
 
 
 def phash_url(url: str, timeout: int = 8) -> str | None:

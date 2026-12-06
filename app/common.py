@@ -333,6 +333,11 @@ def _hide_resellers() -> bool:
 
 
 RESELLER_REPEAT_MIN = 3
+# v4.5: тексты бейджей, которые парсер мог принять за имя продавца, — по ним продавцов не группируем
+_GENERIC_SELLER_NAMES = {
+    "частное лицо", "продавец", "пользователь", "компания", "магазин", "документы проверены", "реквизиты проверены",
+    "надёжный продавец", "надежный продавец", "нет отзывов", "проверенный продавец", "суперпродавец", "pro",
+}
 
 
 def seller_key(item: dict) -> str:
@@ -340,7 +345,7 @@ def seller_key(item: dict) -> str:
     if sid:
         return f"{item.get('source') or ''}:id:{sid}"
     name = re.sub(r"\s+", " ", str(item.get("seller") or "").strip().lower())
-    if len(name) < 2 or name in ("частное лицо", "продавец", "пользователь"):
+    if len(name) < 2 or name in _GENERIC_SELLER_NAMES or re.fullmatch(r"[\d\s.,★()]+", name) or "отзыв" in name:
         return ""
     return f"{item.get('source') or ''}:n:{name}"
 
@@ -415,6 +420,15 @@ def enrich_and_filter(
         if k and eid not in seen_ids:
             seller_counts[k] = seller_counts.get(k, 0) + 1
         seen_ids.add(eid)
+    # v4.5: предохранители от ошибок парсинга — один «продавец» на 40 %+ выдачи или «магазин» у 60 %+ лотов —
+    # это не перекупы, а неверно прочитанное поле: такие признаки игнорируем, а не выкидываем всю выдачу
+    n_ids = len(seen_ids)
+    if n_ids >= 10:
+        seller_counts = {k: v for k, v in seller_counts.items() if v < max(5, n_ids * 0.4)}
+        shop_flags = sum(1 for it in cards_in if it.get("seller_is_shop"))
+        if shop_flags >= n_ids * 0.6:
+            for it in cards_in:
+                it["seller_is_shop"] = False
     for item in cards_in:
         enrich_item(item, query)
         reps = seller_counts.get(seller_key(item), 0)

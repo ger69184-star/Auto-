@@ -161,6 +161,13 @@ def scan_marketplaces(
     cfg = settings.load_settings()
     srcs = resolve_scan_sources(sources, cfg.get("sources_enabled"))
     mode = mode if mode in ("normal", "fat") else "normal"
+    if not (params.get("query") or "").strip() and not (params.get("include_keywords") or "").strip():
+        try:
+            from app.avito import advance_rotation
+
+            advance_rotation()  # v4.5: следующий набор запросов «по умолчанию»
+        except Exception:  # noqa: BLE001
+            pass
 
     progress: dict[str, float] = {s: 0.0 for s in srcs}
     labels: dict[str, str] = {}

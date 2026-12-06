@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Auto-Avito 4.4 — Avito · Юла · Мешок · комбайн ресейлера</title>
+  <title>Auto-Avito 4.5 — Avito · Юла · Мешок · комбайн ресейлера</title>
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
@@ -545,6 +545,20 @@
                 <div>
                   <div class="check-title">🧹 Отсеивать перекупов и магазины</div>
                   <div class="muted">Магазины Avito, «в наличии все размеры», «опт», «отправка в день заказа» и продавцы, у которых в одной выдаче 3+ объявления</div>
+                </div>
+              </label>
+              <label class="check-card">
+                <input type="checkbox" id="set-price-cap" />
+                <div>
+                  <div class="check-title">🎯 Умный потолок цены в запросе</div>
+                  <div class="muted">Если «Цена до» не задана, при поиске по одному бренду Avito отдаёт только лоты до ~1.6× рыночной цены бренда — без витрин магазинов по полной цене. На странице остаются потенциальные сделки</div>
+                </div>
+              </label>
+              <label class="check-card">
+                <input type="checkbox" id="set-folk" />
+                <div>
+                  <div class="check-title">🗣️ «Народные» запросы («кофта с компасом», «поло с лошадкой»)</div>
+                  <div class="muted">Добавляются только в свободные места и не вытесняют ваши бренды. Находят незнающих продавцов, но приносят и вещи без бренда</div>
                 </div>
               </label>
               <div class="field">

@@ -1401,3 +1401,22 @@ AUTH_TAG_HINTS.setdefault(
     "бирка ворота «Гоша Рубчинский» + бирка Comme des Garcons Co. Ltd на боковом шве (коллекции 2014–2018), "
     "ровная печать кириллицы",
 )
+
+
+# ---------------------------------------------------------------------------
+# v4.5: ротация запросов «по умолчанию» (пустой запрос). Раньше каждый скан искал одни и те же 4 запроса —
+# свежие сделки по ним быстро кончались. Теперь каждый скан берёт следующие из большого пула ликвидных
+# брендов/категорий — за день лента покрывает весь пул.
+# ---------------------------------------------------------------------------
+ROTATION_CLOTHING_QUERIES = list(dict.fromkeys(DEFAULT_CLOTHING_QUERIES + [
+    "Stone Island свитшот", "C.P. Company куртка", "Carhartt куртка", "The North Face куртка", "Arc'teryx куртка",
+    "Patagonia флиска", "Polo Ralph Lauren рубашка", "Stussy худи", "Supreme худи", "Moncler пуховик",
+    "Canada Goose парка", "Nike ACG", "Adidas олимпийка винтаж", "Levi's 501", "Burberry тренч",
+    "Tommy Hilfiger свитер", "Massimo Dutti пальто шерсть", "Hugo Boss пиджак", "Woolrich парка", "Fjallraven куртка",
+    "Columbia куртка", "Helly Hansen куртка", "Alpha Industries бомбер", "Lacoste свитер", "Burberry рубашка",
+    "Acne Studios", "Our Legacy", "COS шерсть", "Nike Tech Fleece", "Essentials Fear of God",
+]))
+ROTATION_FOOTWEAR_QUERIES = list(dict.fromkeys(DEFAULT_FOOTWEAR_QUERIES + [
+    "Nike Air Max", "Nike Dunk", "Adidas Samba", "Dr. Martens ботинки", "Timberland ботинки", "Hoka кроссовки",
+    "On Running кроссовки", "New Balance 990", "Salomon XT-6", "Asics Gel", "Converse Chuck 70", "Vans Old Skool",
+]))
