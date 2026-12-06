@@ -93,7 +93,7 @@ class CategoryAndJsonTest(unittest.TestCase):
                 '"priceDetailed":{"value":2500}},'
                 '{"id":3330003333,"title":"Худи Stone Island","urlPath":"/moskva/odezhda_obuv_aksessuary/hudi_3330003333",'
                 '"priceDetailed":{"value":4500},"seller":{"name":"Иван","id":"abc"}}]}')
-        html = "<html><body>" + avito._xhr_scripts([body]) + "</body></html>"
+        html = '<html><body><script type="application/json">' + body + "</script></body></html>"
         items = {i["external_id"]: i for i in avito._parse_search_html(html, config.AVITO_BASE)}
         self.assertNotIn("2220002222", items)  # чужая категория
         self.assertEqual(items["1110001111"]["seller"], "Brand Store")
@@ -134,7 +134,6 @@ class ResellerTest(TmpBase):
 
 class MainProfileTest(TmpBase):
     def test_10_main_profile_by_default(self):
-        self.assertFalse(guest_engine.guest_mode())
         prof = guest_engine.POOL.current()
         self.assertEqual(prof.name, "main")
         self.assertEqual(prof.browser_dir, Path(config.BROWSER_PROFILE_DIR))
@@ -154,11 +153,12 @@ class MainProfileTest(TmpBase):
         # гостевой режим: «sx»/«ssid» — антибот-куки гостя, их больше не вырезаем
         self.assertEqual({r["name"] for r in guest_engine.strip_auth_cookies(recs)}, {"sx", "ssid", "u"})
 
-    def test_12_guest_mode_switch(self):
+    def test_12_guest_mode_removed(self):
+        # v5.1: гостевой режим удалён — всегда основной профиль, ключ настроек больше не хранится
         settings.save_settings({**settings.load_settings(), "guest_mode": True})
-        guest_engine._CFG_CACHE[0] = 0.0
-        self.assertTrue(guest_engine.guest_mode())
-        self.assertNotEqual(guest_engine.POOL.current().name, "main")
+        self.assertNotIn("guest_mode", settings.load_settings())
+        self.assertFalse(hasattr(guest_engine, "guest_mode"))
+        self.assertEqual(guest_engine.POOL.current().name, "main")
 
     def test_13_css_not_blocked(self):
         self.assertNotIn("stylesheet", guest_engine.BLOCK_TYPES_SEARCH)
@@ -182,7 +182,7 @@ class MainProfileTest(TmpBase):
         f = r["fetch"]
         self.assertEqual(f["profile"], "main")
         self.assertEqual(f["captchas"], 1)
-        self.assertEqual(f["first_try"] + f["via_retry"], f["pages_total"])
+        self.assertEqual(f["first_try"], f["pages_total"])
 
         resp = fetcher.SimpleResponse(status_code=200, text=SAMPLE_RAF_SIMONS_HTML, content=b"",
                                       url="https://www.avito.ru/all", headers={})

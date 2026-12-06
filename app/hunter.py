@@ -72,6 +72,7 @@ TRIGGER_LABELS = {
     "plan_main": "🔎 Основной поиск (страниц)",
     "plan_gems": "💎 Опечатки/сленг (страниц)",
     "plan_offseason": "❄ Несезон (страниц)",
+    "plan_bonus": "⛏ Дожим (страниц)",
     "gems": "💎 Hidden Gems",
     "household": "🏠 Бытовой профиль",
     "instant": "⚡ Мгновенный выкуп",
@@ -176,6 +177,15 @@ def _r500(v: float) -> int:
 # ---------------------------------------------------------------------------
 # ЭТАП 1 · Матрица запросов
 # ---------------------------------------------------------------------------
+def _strip_page(label: str) -> str:
+    return re.sub(r"\s*\(стр\.\s*\d+\)\s*$", "", label or "")
+
+
+def stream_key(label: str) -> str:
+    """Поток выдачи (один и тот же запрос + коридор цены) — по нему видно, что выдача кончилась."""
+    return _strip_page(label)
+
+
 def build_plan(
     queries: list[str],
     *,
@@ -189,11 +199,17 @@ def build_plan(
     cfg: dict | None = None,
     step: int = 0,
     month: int | None = None,
+    bonus_out: list | None = None,
 ) -> list[tuple[str, str]]:
     """
-    Возвращает [(url, подпись)] в порядке приоритета. build(q, page, pmin, pmax, fresh=False) строит URL поиска
-    (fresh=True — строго «сначала новые»),
+    Возвращает [(url, подпись)] — обязательные страницы скана в порядке приоритета. В bonus_out (если передан)
+    дописываются страницы «⛏ Дожима»: их площадка грузит, пока остаётся время скана (глубокие страницы, другие
+    опечатки, «народные» описания без бренда, другие несезонные виды).
+    build(q, page, pmin, pmax, fresh=False) строит URL поиска (fresh=True — строго «сначала новые»),
     cap(q, max_price) — умный потолок цены (v4.5). Режим "sniper" — только «Свежий улов» по 1 странице.
+
+    v5.1: цена бренда делится на НЕпересекающиеся полосы — 🎯 зона сделок (15–65 % медианы), верх (65 % → потолок)
+    и 💸 низ (до 15 %). Раньше основной поиск и «свежие» шли по одной сортировке и наполовину дублировали друг друга.
     """
     hc = hcfg(cfg)
     pages = max(1, int(pages or 1))
@@ -203,19 +219,27 @@ def build_plan(
         return []
     per_main = pages if n == 1 else min(pages, 2)
 
-    def legacy() -> list[tuple[str, str]]:
-        out: list[tuple[str, str]] = []
-        max_urls = max(6, pages) if n == 1 else 8
-        for q in queries:
-            for pg in range(1, per_main + 1):
-                out.append((build(q, pg, min_price, cap(q, max_price)), f"{q} (стр. {pg})"))
-        return out[:max_urls]
+    def _finish(base: list[tuple[str, str]], extra: list[tuple[str, str]]) -> list[tuple[str, str]]:
+        seen_l = {lbl for _u, lbl in base}
+        if bonus_out is not None:
+            for u, lbl in extra:
+                if lbl not in seen_l:
+                    seen_l.add(lbl)
+                    bonus_out.append((u, lbl))
+        return base
+
+    def full_range(q: str, pg: int) -> tuple[str, str]:
+        return build(q, pg, min_price, cap(q, max_price)), f"{q} (стр. {pg})"
 
     if not hc.get("hunter_enabled", True):
-        return legacy()
+        max_urls = max(6, pages) if n == 1 else 8
+        rows = [full_range(q, pg) for q in queries for pg in range(1, per_main + 1)]
+        deep = [full_range(q, pg) for pg in range(per_main + 1, 6) for q in queries]
+        return _finish(rows[:max_urls], rows[max_urls:] + deep)
 
     lo, hi = float(hc["hunter_fresh_lo"]), float(hc["hunter_fresh_hi"])
     brands = [(q, *brand_median(q)) for q in queries]
+    fresh_on = bool(hc.get("hunter_fresh", True))
 
     def corridor(med: int) -> tuple[int | None, int | None]:
         pmin = max(int(min_price or 0), _r500(med * lo)) or None
@@ -226,72 +250,125 @@ def build_plan(
             pmin = None
         return pmin, pmax
 
-    fresh: list[tuple[str, str]] = []
-    if hc.get("hunter_fresh", True):
-        for q, _b, med in brands[:5]:
-            if not med:
-                continue
-            pmin, pmax = corridor(med)
-            for pg in range(1, (2 if n == 1 else 1) + 1):
-                fresh.append((build(q, pg, pmin, pmax, fresh=True), f"🎯 {q} {pmin or 0}–{pmax} ₽ (стр. {pg})"))
+    # потоки по каждому запросу: S — 🎯 зона сделок, H — верх, L — 💸 низ, M — весь диапазон (бренд без медианы)
+    streams: dict[str, dict[str, list[tuple[str, str]]]] = {}
+    for q, _b, med in brands:
+        st: dict[str, list[tuple[str, str]]] = {"S": [], "H": [], "L": [], "M": []}
+        if med and fresh_on:
+            s_lo, s_hi = corridor(med)
+            st["S"] = [(build(q, pg, s_lo, s_hi, fresh=True), f"🎯 {q} {s_lo or 0}–{s_hi} ₽ (стр. {pg})") for pg in range(1, 7)]
+            top = cap(q, max_price)
+            if s_hi and (top is None or top > s_hi * 1.15):
+                rng = f"{s_hi}–{top} ₽" if top else f"от {s_hi} ₽"
+                st["H"] = [(build(q, pg, s_hi, top), f"{q} {rng} (стр. {pg})") for pg in range(1, 6)]
+            floor = int(min_price or 0)
+            if s_lo and s_lo > floor + 300:
+                st["L"] = [(build(q, pg, min_price, s_lo), f"💸 {q} до {s_lo} ₽ (стр. {pg})") for pg in range(1, 3)]
+        else:
+            st["M"] = [full_range(q, pg) for pg in range(1, 6)]
+        streams[q] = st
 
     if mode == "sniper":
-        out = [u for u in fresh if "(стр. 1)" in u[1]]
-        covered = {q for q, _b, med in brands if med}
-        out += [(build(q, 1, min_price, max_price), f"{q} (стр. 1)") for q in queries if q not in covered]
+        out = []
+        for q in queries:
+            st = streams[q]
+            first = st["S"][:1] or st["M"][:1] or [(build(q, 1, min_price, max_price), f"{q} (стр. 1)")]
+            out += first
         count("plan_fresh", len(out))
         return out
 
-    main_p1 = [(build(q, 1, min_price, cap(q, max_price)), f"{q} (стр. 1)") for q in queries]
-    main_deep = [(build(q, pg, min_price, cap(q, max_price)), f"{q} (стр. {pg})")
-                 for pg in range(2, per_main + 1) for q in queries]
-
     gems: list[tuple[str, str]] = []
+    gems_more: list[tuple[str, str]] = []
     if hc.get("hunter_gems", True) and int(hc["hunter_gems_per_brand"]) > 0:
         seen = {q.lower() for q in queries}
-        for q, b, _med in brands[:2]:
-            for t in gem_queries(b, int(hc["hunter_gems_per_brand"])):
+        for bi, (q, b, _med) in enumerate(brands[:3]):
+            took = 0
+            for t in gem_queries(b, 4):
+                if item_type == "footwear" and not _has_type_word(t):
+                    t = f"{t} кроссовки"  # опечатка бренда без вида вещи принесла бы одежду — её всё равно отсеет тип
                 if t.lower() in seen:
                     continue
                 seen.add(t.lower())
-                gems.append((build(t, 1, min_price, cap(t, max_price) or cap(q, max_price)), f"💎 {t} (стр. 1)"))
-        gems = gems[:2]
+                row = (build(t, 1, min_price, cap(t, max_price) or cap(q, max_price)), f"💎 {t} (стр. 1)")
+                if bi < 2 and took < int(hc["hunter_gems_per_brand"]) and len(gems) < 2:
+                    gems.append(row)
+                else:
+                    gems_more.append(row)
+                took += 1
+            # «народные» описания без бренда (C.P. Company → «кофта с очками»): незнающие продавцы — только в дожим
+            if item_type != "footwear":
+                from app.config import folk_queries_for
+
+                for fq in folk_queries_for(q)[:2]:
+                    if fq.lower() in seen:
+                        continue
+                    seen.add(fq.lower())
+                    gems_more.append((build(fq, 1, min_price, cap(q, max_price)), f"💎 {fq} (стр. 1)"))
 
     off: list[tuple[str, str]] = []
+    off_more: list[tuple[str, str]] = []
     share = float(hc["hunter_offseason_share"])
     if hc.get("hunter_offseason", True) and share > 0 and item_type != "footwear":
         kinds = OFFSEASON_KINDS.get(season_key(month), ())
-        base_budget = len(fresh) + len(main_p1) + len(main_deep) + len(gems)
-        k = max(1, int(round(base_budget * share / max(0.01, 1 - share))))
+        base_est = sum(1 + min(per_main, 2) for _ in queries) + len(gems)
+        k = max(1, int(round(base_est * share / max(0.01, 1 - share))))
         cand: list[tuple[str, str]] = []
         for q, b, _med in brands:
             if b and BRAND_EST_RESALE.get(b) and b not in [x[1] for x in cand]:
                 cand.append((q if not _has_type_word(q) else b, b))
-        for i, (q, b) in enumerate(cand[:k]):
+        for i, (q, b) in enumerate(cand):
             if not kinds:
                 break
-            kind = kinds[(step + i) % len(kinds)]
-            med_k = BRAND_EST_RESALE[b] * _subtype_mult(kind)
-            pmax = _r500(med_k * (1.0 - float(hc["hunter_offseason_discount"])))
-            if max_price and int(max_price) > 0:
-                pmax = min(pmax, int(max_price))
-            pmin = max(int(min_price or 0), _r500(med_k * lo)) or None
-            if pmin and pmin >= pmax:
-                pmin = None
-            off.append((build(f"{q} {kind}", 1, pmin, pmax, fresh=True), f"❄ {q} {kind} ≤{pmax} ₽ (стр. 1)"))
+            for j in range(2):
+                kind = kinds[(step + i + j) % len(kinds)]
+                med_k = BRAND_EST_RESALE[b] * _subtype_mult(kind)
+                pmax = _r500(med_k * (1.0 - float(hc["hunter_offseason_discount"])))
+                if max_price and int(max_price) > 0:
+                    pmax = min(pmax, int(max_price))
+                pmin = max(int(min_price or 0), _r500(med_k * lo)) or None
+                if pmin and pmin >= pmax:
+                    pmin = None
+                row = (build(f"{q} {kind}", 1, pmin, pmax, fresh=True), f"❄ {q} {kind} ≤{pmax} ₽ (стр. 1)")
+                if j == 0 and i < k:
+                    off.append(row)
+                elif row[1] not in [x[1] for x in off + off_more]:
+                    off_more.append(row)
 
-    # приоритет: свежие 1-е страницы → 1-е страницы основных → опечатки → несезон → свежие 2-е → глубина основных
-    fresh_p1 = [u for u in fresh if "(стр. 1)" in u[1]]
-    fresh_p2 = [u for u in fresh if "(стр. 1)" not in u[1]]
-    ordered = fresh_p1 + main_p1 + gems + off + fresh_p2 + main_deep
-    budget = min(11, pages + len(fresh) + len(gems) + len(off)) if n == 1 else 12
-    out = ordered[:budget]
-    labels = {lbl for _u, lbl in out}
-    count("plan_fresh", sum(1 for _u, lbl in fresh if lbl in labels))
-    count("plan_gems", sum(1 for _u, lbl in gems if lbl in labels))
-    count("plan_offseason", sum(1 for _u, lbl in off if lbl in labels))
-    count("plan_main", sum(1 for _u, lbl in main_p1 + main_deep if lbl in labels))
-    return out
+    def layer(kind: str, pg: int) -> list[tuple[str, str]]:
+        return [streams[q][kind][pg - 1] for q in queries if len(streams[q][kind]) >= pg]
+
+    def first(pg: int) -> list[tuple[str, str]]:
+        # одна «главная» страница на запрос: 🎯 зона сделок или весь диапазон
+        return [(streams[q]["S"] or streams[q]["M"])[pg - 1] for q in queries
+                if len(streams[q]["S"] or streams[q]["M"]) >= pg]
+
+    if n == 1:
+        # один запрос: зона сделок + низ + верх, опечатки, несезон, потом глубина зоны сделок и верха
+        ordered = first(1) + layer("H", 1) + gems + off + layer("L", 1) + first(2)
+        for pg in range(2, per_main + 1):
+            ordered += first(pg + 1) + layer("H", pg)
+        budget = len(ordered)
+    else:
+        ordered = first(1) + layer("H", 1) + gems + off + layer("L", 1)
+        for pg in range(2, per_main + 1):
+            ordered += first(pg) + layer("H", pg)
+        budget = 14
+    base = ordered[:budget]
+    # ⛏ дожим: сначала глубже по зоне сделок, потом опечатки / народные, верх, низ, другие несезонные виды
+    rest = ordered[budget:]
+    for pg in range(2, 7):
+        rest += first(pg)
+        if pg == 2:
+            rest += gems_more
+        if pg <= 5:
+            rest += layer("H", pg)
+        if pg == 2:
+            rest += layer("L", 2) + off_more
+    count("plan_fresh", sum(1 for _u, lbl in base if lbl.startswith("🎯")))
+    count("plan_gems", sum(1 for _u, lbl in base if lbl.startswith("💎")))
+    count("plan_offseason", sum(1 for _u, lbl in base if lbl.startswith("❄")))
+    count("plan_main", sum(1 for _u, lbl in base if lbl[:1] not in "🎯💎❄"))
+    return _finish(base, rest)
 
 
 # ---------------------------------------------------------------------------

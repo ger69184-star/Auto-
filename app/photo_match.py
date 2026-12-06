@@ -60,10 +60,6 @@ def lens_links(image_url: str = "") -> dict:
     return {"google_lens": "https://lens.google.com/", "yandex": "https://yandex.ru/images/", "by_url": False}
 
 
-def analyze_bytes(data: bytes) -> dict | None:
-    return vision.photo_check_bytes(data)
-
-
 def _ensure_signatures(limit: int = 120) -> int:
     """Догружаем pHash/цвета у лотов, где их ещё нет (свежие сначала, не больше limit за раз)."""
     try:

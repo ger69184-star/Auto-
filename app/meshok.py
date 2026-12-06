@@ -15,7 +15,7 @@ import logging
 import re
 from collections.abc import Callable
 from typing import Optional
-from urllib.parse import quote, urljoin, urlparse
+from urllib.parse import quote, urljoin
 
 from app import fetcher, settings
 from app.common import (
@@ -57,14 +57,6 @@ BIDS_RE = re.compile(
 OK_MARKERS = ("/item/", "meshok.net/i/")
 EMPTY_MARKERS = ("ничего не найдено", "по вашему запросу ничего", "лотов не найдено", "nothing found", "не найдено ни одного")
 BROWSER_WAIT_SELECTOR = 'a[href*="/item/"]'
-
-
-def is_meshok_url(url: str) -> bool:
-    try:
-        host = urlparse(url).netloc.lower()
-        return "meshok.net" in host or "meshok.ru" in host
-    except Exception:
-        return False
 
 
 def item_id_from_url(url: str) -> str:
@@ -237,12 +229,15 @@ def parse_search_html(html: str, base_url: str = MESHOK_BASE) -> list[dict]:
     return [by_id[i] for i in order if by_id[i].get("title")]
 
 
+MAX_URLS = 10  # v5.1: было 6
+
+
 def _fetch_pages(
     urls_plan: list[tuple[str, str]],
     engine_mode: str,
     on_progress: Callable[[int, int, str], None] | None = None,
 ) -> tuple[list[dict], list[str], bool, str, dict]:
-    """v4.2: гостевой конвейер (HTTP 2 потока → браузер без картинок → очередь повторов) — см. avito.run_market_pages."""
+    """HTTP по очереди → «чистый» браузер для остатка — см. avito.run_market_pages."""
     from app.avito import run_market_pages  # локальный импорт: общий браузерный воркер
 
     return run_market_pages(
@@ -265,16 +260,17 @@ def scan_meshok(
 ) -> dict:
     cfg = settings.load_settings()
     engine_mode = cfg.get("engine_mode", "auto")
-    pages = max(1, min(3, int(pages or 1)))
+    pages = max(1, min(4, int(pages or 1)))
     qs = [q for q in queries if q is not None] or [""]
     urls_plan: list[tuple[str, str]] = []
-    for q in qs:
-        per_q = pages if len(qs) == 1 else 1
+    # v5.1: первый запрос (и второй, если запросов ≤ 2 — обычно бренд + его кириллица) — на всю глубину
+    for i, q in enumerate(qs):
+        per_q = pages if (i == 0 or len(qs) <= 2) else min(pages, 2)
         for pg in range(1, per_q + 1):
             urls_plan.append((build_search_url(q, pg, item_type, condition), f"{q or 'новинки'} (стр. {pg})"))
-        if len(urls_plan) >= 6:
+        if len(urls_plan) >= MAX_URLS:
             break
-    urls_plan = urls_plan[:6]
+    urls_plan = urls_plan[:MAX_URLS]
 
     cards, warnings, blocked, engine, fetch_metrics = _fetch_pages(urls_plan, engine_mode, on_progress)
     deduped = dedup_by_id(cards)

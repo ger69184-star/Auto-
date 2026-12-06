@@ -86,17 +86,21 @@ class QueryPlanTest(TmpBase):
         self.assertEqual(avito._plan_queries("stone island", item_type="both"), ["stone island"])
         urls = []
 
-        def fake(plan, engine_mode, on_progress):
+        def fake(plan, engine_mode, on_progress, **kw):
             urls.extend(plan)
             return [], [], False, "chrome_tls", {}
 
         with patch.object(avito, "classic_avito_pages", side_effect=fake):
             avito.scan_avito_pipeline(query="stone island", pages=4)
-        # v5.0: основной запрос по-прежнему на всю глубину (4 стр.); сверху — потоки Smart Hunter
-        main = [(u, lbl) for u, lbl in urls if lbl.startswith("stone island (стр.")]
-        self.assertEqual(len(main), 4)
-        self.assertTrue(all("q=stone%20island" in u for u, _ in main))
-        self.assertIn("p=4", main[3][0])
+        # v5.1: основной запрос на всю глубину, но цена поделена на полосы без пересечений:
+        # 🎯 зона сделок (4+1 стр.) и верх до умного потолка (4 стр.)
+        deal = [(u, lbl) for u, lbl in urls if lbl.startswith("🎯 stone island")]
+        top = [(u, lbl) for u, lbl in urls if lbl.startswith("stone island 11000–27000")]
+        self.assertEqual(len(deal), 5)
+        self.assertEqual(len(top), 4)
+        self.assertTrue(all("q=stone%20island" in u for u, _ in deal + top))
+        self.assertIn("p=4", top[3][0])
+        self.assertIn("pmin=11000&pmax=27000", top[0][0])
 
     def test_05_folk_never_evicts_brands(self):
         q = avito._plan_queries("carhartt, stussy, nike, stone island, ralph lauren, barbour", item_type="both", folk=True)

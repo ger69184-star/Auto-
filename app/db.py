@@ -1111,27 +1111,6 @@ def visual_candidates(limit: int = 5000) -> list[dict]:
         conn.close()
 
 
-def deep_fetched_keys(items: list[dict]) -> set[tuple[str, str]]:
-    """Какие из лотов уже догружались со страницы (повторно не ходим — экономим запросы и капчи)."""
-    keys = [((it.get("source") or "avito"), str(it.get("external_id") or "")) for it in items if it.get("external_id")]
-    if not keys:
-        return set()
-    conn = _connect()
-    try:
-        out: set[tuple[str, str]] = set()
-        for i in range(0, len(keys), 400):
-            chunk = keys[i:i + 400]
-            ids = [k[1] for k in chunk]
-            rows = conn.execute(
-                f"SELECT source, external_id FROM listings WHERE COALESCE(deep_fetched,0)=1 AND external_id IN ({','.join('?' * len(ids))})",
-                ids,
-            ).fetchall()
-            out.update(((r["source"] or "avito"), r["external_id"]) for r in rows)
-        return out
-    finally:
-        conn.close()
-
-
 def mark_notified(ids: list[int]) -> None:
     if not ids:
         return

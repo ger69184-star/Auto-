@@ -17,21 +17,21 @@ SPEED_PROFILES = {
     "safe": {
         "label": "🛡️ Бережный — минимум капч (медленно, 1 поток)",
         "delay_min": 2.4, "delay_max": 4.8, "parallel_per_site": 1, "max_pages": 2, "deep_fetch_limit": 6,
-        "sniper_interval_sec": 90, "photo_check_limit": 16,
+        "sniper_interval_sec": 90, "photo_check_limit": 16, "extra_pages": 4,
     },
     "balanced": {
         "label": "⚖️ Сбалансированный — рекомендуется",
-        "delay_min": 1.3, "delay_max": 2.8, "parallel_per_site": 2, "max_pages": 2, "deep_fetch_limit": 8,
-        "sniper_interval_sec": 60, "photo_check_limit": 24,
+        "delay_min": 1.3, "delay_max": 2.8, "parallel_per_site": 2, "max_pages": 3, "deep_fetch_limit": 10,
+        "sniper_interval_sec": 60, "photo_check_limit": 24, "extra_pages": 14,
     },
     "fast": {
         "label": "⚡ Быстрый — больше лотов, выше риск капчи",
-        "delay_min": 0.9, "delay_max": 2.0, "parallel_per_site": 2, "max_pages": 3, "deep_fetch_limit": 12,
-        "sniper_interval_sec": 40, "photo_check_limit": 32,
+        "delay_min": 0.9, "delay_max": 2.0, "parallel_per_site": 2, "max_pages": 4, "deep_fetch_limit": 14,
+        "sniper_interval_sec": 40, "photo_check_limit": 32, "extra_pages": 24,
     },
 }
 SPEED_KEYS = ("delay_min", "delay_max", "parallel_per_site", "max_pages", "deep_fetch_limit", "sniper_interval_sec",
-              "photo_check_limit")
+              "photo_check_limit", "extra_pages")
 DEFAULT_SPEED_PROFILE = "balanced"
 
 # v4.3: 👁️ ИИ-зрение — пресеты подключения (OpenAI-совместимый API или локальная Ollama)
@@ -44,7 +44,7 @@ VISION_PRESETS = {
 
 
 
-SETTINGS_REV = 50  # v5.0: версия схемы настроек (миграции в _migrate)
+SETTINGS_REV = 51  # v5.1: версия схемы настроек (миграции в _migrate)
 
 def _env_proxies() -> list[str]:
     raw = os.getenv("AVITO_PROXIES", "")
@@ -89,7 +89,6 @@ def defaults() -> dict:
         "replica_ai_drop": True,
         # v4.4: отсев перекупов/магазинов и режим загрузки как в 4.1 (основной профиль Avito, гостевой — по желанию)
         "hide_resellers": True,
-        "guest_mode": False,
         # v4.0: двухступенчатый парсинг, синонимы, снайпер, Telegram, размер, бюджет выкупа
         # v4.5: «народные» запросы («кофта с компасом») по умолчанию выключены — они съедали страницы основного
         # запроса и приносили вещи без бренда; как в 3.x, основной запрос сканируется на всю глубину
@@ -120,6 +119,7 @@ def defaults() -> dict:
         "speed_profile": DEFAULT_SPEED_PROFILE,
         "parallel_per_site": 2,
         "photo_check_limit": 24,
+        "extra_pages": 14,  # v5.1 ⛏ дожим
         # v4.3: 👁️ зрение — осмотр всех фото кандидатов (локально) и ИИ-зрение (vision-модель)
         "vision_local": True,
         "vision_ai_enabled": False,
@@ -189,7 +189,6 @@ def _normalize(s: dict) -> dict:
     s["replica_ai_strictness"] = strict if strict in ("max", "high", "normal") else "max"
     s["replica_ai_drop"] = _to_bool(s.get("replica_ai_drop", True))
     s["hide_resellers"] = _to_bool(s.get("hide_resellers", True))
-    s["guest_mode"] = _to_bool(s.get("guest_mode", False))
     s["folk_queries"] = _to_bool(s.get("folk_queries", False))
     s["smart_price_cap"] = _to_bool(s.get("smart_price_cap", True))
     s["settings_rev"] = SETTINGS_REV
@@ -220,6 +219,8 @@ def _normalize(s: dict) -> dict:
     s["speed_profile"] = prof if prof in SPEED_PROFILES or prof == "custom" else DEFAULT_SPEED_PROFILE
     s["parallel_per_site"] = max(1, min(2, _to_int(s.get("parallel_per_site"), 2)))
     s["photo_check_limit"] = max(0, min(60, _to_int(s.get("photo_check_limit"), 24)))
+    # v5.1 ⛏ дожим: сколько доп. страниц выдачи брать за скан, пока есть время (0 — выключить)
+    s["extra_pages"] = max(0, min(40, _to_int(s.get("extra_pages"), 14)))
     if s["speed_profile"] in SPEED_PROFILES:
         for k in SPEED_KEYS:
             s[k] = SPEED_PROFILES[s["speed_profile"]][k]
@@ -304,12 +305,12 @@ def save_settings(data: dict) -> dict:
         "blocked_sellers", "sources_enabled", "ship_cost_avito", "ship_cost_youla", "ship_cost_meshok",
         "fat_min_profit", "fat_min_roi", "hide_high_fake",
         "pvz_cost", "packaging_cost", "season_enabled", "photo_check_scan",
-        "replica_ai_enabled", "replica_ai_strictness", "replica_ai_drop", "hide_resellers", "guest_mode",
+        "replica_ai_enabled", "replica_ai_strictness", "replica_ai_drop", "hide_resellers",
         "folk_queries", "smart_price_cap", "deep_fetch", "deep_fetch_limit", "sniper_enabled", "sniper_interval_sec", "sniper_night_mode", "sniper_queries",
         "sniper_max_price", "sniper_only_delivery", "tg_enabled", "tg_token", "tg_chat_id", "tg_min_profit",
         "tg_only_green", "my_size", "my_shoe_size", "buy_budget", "my_city",
         "browser_block_media",
-        "speed_profile", "parallel_per_site", "photo_check_limit",
+        "speed_profile", "parallel_per_site", "photo_check_limit", "extra_pages",
         "vision_local", "vision_ai_enabled", "vision_ai_provider", "vision_ai_base_url", "vision_ai_model",
         "vision_ai_key", "vision_ai_auto", "vision_ai_photos",
         *HUNTER_DEFAULTS.keys(),

@@ -1,5 +1,8 @@
 """
-v4.2 Гостевой движок загрузки (Zero-Login): быстрый и бережный сбор выдачи без аккаунта.
+Профиль загрузки и «предохранитель» площадки (v4.2 → v5.1).
+
+v5.1: гостевой режим (3 пустых профиля + очередь повторов) удалён — с ним Avito показывал капчу чаще; работает
+только основной «прогретый» профиль data/avito_profile (как в 4.1). Ниже — историческое описание v4.2.
 
   * Пул из 3 изолированных гостевых профилей data/guest_profiles/p1..p3 — у каждого свой каталог браузера,
     свои гостевые куки (без авторизационных!) и свой TLS-отпечаток Chrome. При капче / тихом блоке профиль
@@ -22,9 +25,7 @@ import re
 import threading
 import time
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
@@ -45,8 +46,6 @@ GAP_RANGE_RUSH = (0.5, 1.0)     # последние ~40 с скана — ко�
 BACKOFF_STEPS = (30.0, 120.0, 300.0)
 BACKOFF_JITTER = 0.25
 LEVEL_DECAY_SEC = 20 * 60       # 20 минут без блоков — уровень паузы сбрасывается
-RETRY_MAX_AGE_SEC = 3 * 3600
-RETRY_MAX_ITEMS = 60
 NIGHT_HOURS = (0, 8)
 NIGHT_INTERVAL = (240, 420)
 
@@ -76,25 +75,6 @@ BLOCKED_AD_DOMAINS = (
     "googletagmanager.com", "doubleclick.net", "googlesyndication.com", "top-fwz1.mail.ru", "vk.com/rtrg",
     "ad.mail.ru", "counter.yadro.ru", "criteo", "tns-counter.ru", "mediascope", "adriver.ru",
 )
-
-# Ответы XHR/Fetch с выдачей (перехват в браузере вместо ожидания отрисовки)
-XHR_ITEM_URL_RE = re.compile(
-    r"(?:/web/\d+/(?:main/)?items|/js/\d+/map/items|/api/\d+/items|/web/\d+/search|/api/\d+/search|"
-    r"/web/\d+/catalog|api\.youla\.ru|/graphql|/api/v\d+/(?:items|search|products)|meshok\.net/(?:api|ajax))",
-    re.IGNORECASE,
-)
-
-
-def guest_mode() -> bool:
-    """
-    v4.4: гостевой режим (3 профиля, ротация, без авторизационных кук) — по желанию. По умолчанию — основной профиль
-    как в 4.1: data/avito_profile + data/avito_cookies.json, где один раз пройдена капча; куки не вырезаются.
-    """
-    try:
-        return bool(speed_cfg().get("guest_mode", False))
-    except Exception:  # noqa: BLE001
-        return False
-
 
 def is_auth_cookie(name: str) -> bool:
     return bool(_AUTH_COOKIE_RE.match(str(name or "").strip()))
@@ -196,9 +176,6 @@ class GuestProfile:
     @property
     def cookies_path(self) -> Path:
         return self.root / "cookies.json"
-
-    def ensure_dirs(self) -> None:
-        self.browser_dir.mkdir(parents=True, exist_ok=True)
 
     # состояние
     def cooling(self, now: float | None = None) -> float:
@@ -344,7 +321,7 @@ class GuestPool:
             self.level = 0
 
     def use_main(self) -> bool:
-        return self.main is not None and not guest_mode()
+        return self.main is not None
 
     def current(self) -> GuestProfile:
         if self.use_main():
@@ -359,16 +336,6 @@ class GuestPool:
                     return p
             # все остывают — отдаём тот, что освободится раньше (вызывающий сам решит, ждать ли)
             return min(self.profiles, key=lambda x: x.cooldown_until)
-
-    def for_worker(self, k: int) -> GuestProfile:
-        """k-й свободный профиль, начиная с текущего (у параллельных HTTP-потоков — разные личности)."""
-        if self.use_main():
-            return self.main  # type: ignore[return-value]
-        with self._lock:
-            now = time.time()
-            avail = [self.profiles[(self._cur + j) % len(self.profiles)] for j in range(len(self.profiles))]
-            avail = [p for p in avail if p.is_available(now)] or [self.current()]
-            return avail[k % len(avail)]
 
     def report_block(self, profile: GuestProfile, reason: str = "капча") -> float:
         """Профиль поймал капчу/тихий блок: «остывает», пул переключается на следующий. Возвращает паузу (с)."""
@@ -428,18 +395,6 @@ class GuestPool:
 
 
 POOL = GuestPool(main=True)
-# Юла и Мешок: отдельные «предохранители» (паузы/остывание), гостевые куки им не нужны
-_MARKET_POOLS: dict[str, GuestPool] = {}
-
-
-def pool_for(site: str) -> GuestPool:
-    if site == "avito":
-        return POOL
-    if site not in _MARKET_POOLS:
-        _MARKET_POOLS[site] = GuestPool()
-    return _MARKET_POOLS[site]
-
-
 # ---------------------------------------------------------------------------
 # Лимитер площадки: ≤ 2 одновременных запроса, между запросами слота 1.2–2.7 с
 # ---------------------------------------------------------------------------
@@ -499,62 +454,6 @@ def limiter(site: str) -> SiteLimiter:
 
 
 # ---------------------------------------------------------------------------
-# Очередь повторов (переживает перезапуск и следующий скан)
-# ---------------------------------------------------------------------------
-class RetryQueue:
-    def __init__(self, path: Path | None = None):
-        self._path = path
-        self._lock = threading.Lock()
-
-    @property
-    def path(self) -> Path:
-        return self._path or (guest_root() / "retry_queue.json")
-
-    def _load(self) -> list[dict]:
-        try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-            return [x for x in data if isinstance(x, dict) and x.get("url")] if isinstance(data, list) else []
-        except Exception:  # noqa: BLE001
-            return []
-
-    def _save(self, items: list[dict]) -> None:
-        try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            self.path.write_text(json.dumps(items[-RETRY_MAX_ITEMS:], ensure_ascii=False, indent=1), encoding="utf-8")
-        except Exception as e:  # noqa: BLE001
-            log.debug("retry_queue: %s", e)
-
-    def push(self, site: str, url: str, label: str = "", query: str = "", item_type: str = "both", attempts: int = 1,
-             reason: str = "") -> None:
-        with self._lock:
-            items = [x for x in self._load() if not (x["url"] == url and x.get("site") == site)]
-            items.append({"site": site, "url": url, "label": label, "query": query, "item_type": item_type,
-                          "attempts": int(attempts), "reason": reason, "ts": time.time()})
-            self._save(items)
-
-    def take(self, site: str, limit: int = 3) -> list[dict]:
-        with self._lock:
-            now = time.time()
-            items = [x for x in self._load() if now - float(x.get("ts") or 0) < RETRY_MAX_AGE_SEC]
-            mine = [x for x in items if x.get("site") == site][:max(0, limit)]
-            rest = [x for x in items if x not in mine]
-            self._save(rest)
-            return mine
-
-    def pending(self, site: str | None = None) -> int:
-        now = time.time()
-        return sum(1 for x in self._load() if (site is None or x.get("site") == site)
-                   and now - float(x.get("ts") or 0) < RETRY_MAX_AGE_SEC)
-
-    def clear(self) -> None:
-        with self._lock:
-            self._save([])
-
-
-RETRY_QUEUE = RetryQueue()
-
-
-# ---------------------------------------------------------------------------
 # Ночной режим снайпера
 # ---------------------------------------------------------------------------
 def is_night(now: datetime | None = None) -> bool:
@@ -570,49 +469,6 @@ def sniper_interval(cfg: dict, now: datetime | None = None) -> int:
     return int(max(30, base * random.uniform(0.85, 1.15)))
 
 
-# ---------------------------------------------------------------------------
-# Оркестратор загрузки страниц выдачи
-# ---------------------------------------------------------------------------
-@dataclass
-class PageTask:
-    url: str
-    label: str
-    query: str = ""
-    item_type: str = "both"
-    attempts: int = 0
-    from_queue: bool = False
-    status: str = "pending"   # pending / ok / empty / captcha / stub / error / skipped
-    engine: str = ""
-    cards: list = field(default_factory=list)
-
-
-@dataclass
-class FetchMetrics:
-    pages_total: int = 0
-    first_try: int = 0
-    via_retry: int = 0
-    failed: int = 0
-    queued: int = 0
-    from_queue: int = 0
-    captchas: int = 0
-    stubs: int = 0
-    rotations: int = 0
-    paused_sec: float = 0.0
-    http_pages: int = 0
-    browser_pages: int = 0
-    started: float = field(default_factory=time.time)
-    elapsed_sec: float = 0.0
-    profile: str = ""
-
-    def as_dict(self) -> dict:
-        self.elapsed_sec = round(time.time() - self.started, 1)
-        d = {k: getattr(self, k) for k in (
-            "pages_total", "first_try", "via_retry", "failed", "queued", "from_queue", "captchas", "stubs", "rotations",
-            "http_pages", "browser_pages", "elapsed_sec", "profile")}
-        d["paused_sec"] = round(self.paused_sec, 1)
-        return d
-
-
 def merge_metrics(items: list[dict]) -> dict:
     out: dict = {}
     for m in items:
@@ -622,252 +478,9 @@ def merge_metrics(items: list[dict]) -> dict:
     return out
 
 
-class PageFetcher:
-    """
-    Универсальная загрузка списка страниц для одной площадки:
-      1) HTTP (curl_cffi, гостевые профили, до 2 потоков) → 2) браузер (гостевой профиль, без картинок/CSS)
-      → капча / заглушка: retry_queue + смена профиля + пауза 30 с → 2 мин → 5 мин, если укладываемся в лимит скана;
-      не уложились — страница сохраняется в очередь на следующий скан.
-
-    http_fetch(url, profile) -> (status_code, text, final_url)      (может бросить BlockedError)
-    browser_fetch(tasks) -> list[(status, html)] по каждой задаче    (status: ok / captcha / stub / error / skipped)
-    parse(html, url) -> list[dict];  is_empty(html) -> bool (честное «Ничего не найдено»);  is_block(html) -> bool
-    """
-
-    def __init__(self, site: str, *, http_fetch, browser_fetch, parse, is_empty, is_block,
-                 engine_mode: str = "auto", pool: GuestPool | None = None, queue: RetryQueue | None = None,
-                 on_progress: Callable[[int, int, str], None] | None = None, label: str = "",
-                 max_cycles: int = 3, parallel: int | None = None, sleep: Callable[[float], None] = time.sleep):
-        self.site = site
-        self.http_fetch = http_fetch
-        self.browser_fetch = browser_fetch
-        self.parse = parse
-        self.is_empty = is_empty
-        self.is_block = is_block
-        self.engine_mode = engine_mode
-        self.pool = pool or POOL
-        self.queue = queue or RETRY_QUEUE
-        self.on_progress = on_progress
-        self.label = label or site
-        self.max_cycles = max_cycles
-        self.parallel = max(1, min(MAX_PARALLEL_PER_SITE, parallel or parallel_limit()))  # v4.3: из профиля скорости
-        self.sleep = sleep
-        self.metrics = FetchMetrics()
-        self.warnings: list[str] = []
-        self.engines: list[str] = []
-        self._done_steps = 0
-        self._lock = threading.Lock()
-
-    # ------------------------------------------------------------------
-    def _progress(self, total: int, text: str) -> None:
-        if self.on_progress:
-            try:
-                self.on_progress(min(self._done_steps + 1, total), total, text)
-            except Exception:  # noqa: BLE001
-                pass
-
-    def _classify(self, html: str, url: str) -> tuple[str, list]:
-        if not html:
-            return "error", []
-        if self.is_block(html):
-            return "captcha", []
-        cards = self.parse(html, url)
-        if cards:
-            return "ok", cards
-        if self.is_empty(html):
-            return "empty", []
-        return "stub", []
-
-    def _finish(self, t: PageTask, status: str, cards: list, engine: str) -> None:
-        with self._lock:
-            t.status, t.cards, t.engine = status, cards, engine
-            t.attempts += 1
-            if status in ("ok", "empty"):
-                self._done_steps += 1
-                if t.attempts == 1 and not t.from_queue:
-                    self.metrics.first_try += 1
-                else:
-                    self.metrics.via_retry += 1
-                if engine == "http":
-                    self.metrics.http_pages += 1
-                else:
-                    self.metrics.browser_pages += 1
-            elif status == "captcha":
-                self.metrics.captchas += 1
-            elif status == "stub":
-                self.metrics.stubs += 1
-
-    # ------------------------------------------------------------------
-    def _http_stage(self, tasks: list[PageTask], total: int) -> list[PageTask]:
-        """Возвращает задачи, которые не получилось взять по HTTP (для браузера / повтора)."""
-        stop = threading.Event()
-        idx_lock = threading.Lock()
-        cursor = [0]
-        leftovers: list[PageTask] = []
-
-        def _worker(k: int) -> None:
-            if k:
-                self.sleep(random.uniform(0.4, 0.9))  # второй поток стартует со сдвигом — не «залпом»
-            while not stop.is_set():
-                with idx_lock:
-                    if cursor[0] >= len(tasks):
-                        return
-                    t = tasks[cursor[0]]
-                    cursor[0] += 1
-                if _time_left() < 15 and self._done_steps:
-                    with idx_lock:
-                        leftovers.append(t)
-                    continue
-                prof = self.pool.for_worker(k)
-                self._progress(total, f"{t.label} · {prof.name}")
-                try:
-                    code, text, final_url = self.http_fetch(t.url, prof)
-                except Exception as e:  # noqa: BLE001 — BlockedError и сетевые ошибки
-                    blocked = int(getattr(e, "status_code", 0) or 0) in (401, 403, 429, 439, 503) or "антибот" in str(e)
-                    self._finish(t, "captcha" if blocked else "error", [], "http")
-                    if blocked:
-                        self.pool.report_block(prof, f"HTTP: {str(e)[:60]}")
-                        self.metrics.rotations += 1
-                    stop.set()  # HTTP-движок «сгорел» — остальное отдаём браузеру
-                    with idx_lock:
-                        leftovers.append(t)
-                    continue
-                if code == 404:
-                    self._finish(t, "empty", [], "http")
-                    continue
-                status, cards = self._classify(text if code == 200 else "", final_url or t.url)
-                if code != 200 and status == "error":
-                    status = "captcha" if code in (401, 403, 429, 439, 503) else "error"
-                self._finish(t, status, cards, "http")
-                if status in ("ok", "empty"):
-                    self.pool.report_ok(prof)
-                    continue
-                if status == "captcha":
-                    self.pool.report_block(prof, "HTTP: капча")
-                    self.metrics.rotations += 1
-                stop.set()  # пустая JS-заглушка / капча — оставшиеся страницы сразу в браузер (без «долбёжки»)
-                with idx_lock:
-                    leftovers.append(t)
-
-        n = min(self.parallel, len(tasks))
-        if n <= 1:
-            _worker(0)
-        else:
-            with ThreadPoolExecutor(max_workers=n, thread_name_prefix=f"{self.site}-http") as ex:
-                list(ex.map(_worker, range(n)))
-        with idx_lock:
-            rest = tasks[cursor[0]:]
-        return leftovers + rest
-
-    def _browser_stage(self, tasks: list[PageTask], total: int) -> list[PageTask]:
-        if not tasks:
-            return []
-        self._progress(total, f"браузер · {len(tasks)} стр.")
-        try:
-            outcomes = self.browser_fetch(tasks) or []
-        except Exception as e:  # noqa: BLE001
-            self.warnings.append(f"браузер: {str(e)[:120]}")
-            outcomes = []
-        failed: list[PageTask] = []
-        for i, t in enumerate(tasks):
-            st, html = outcomes[i] if i < len(outcomes) else ("skipped", "")
-            if st == "ok":
-                st, cards = self._classify(html, t.url)
-            else:
-                cards = []
-            if st == "skipped":
-                failed.append(t)
-                continue
-            self._finish(t, st, cards, "browser")
-            if st not in ("ok", "empty"):
-                failed.append(t)
-        return failed
-
-    # ------------------------------------------------------------------
-    def run(self, tasks: list[PageTask]) -> list[PageTask]:
-        total = max(1, len(tasks))
-        self.metrics.pages_total = len(tasks)
-        self.metrics.from_queue = sum(1 for t in tasks if t.from_queue)
-
-        wait = self.pool.breaker_open()
-        if wait > 0 and wait > _time_left() - 25:
-            mins = max(1, int(round(wait / 60)))
-            self.warnings.append(
-                f"антибот-пауза ещё ~{mins} мин (все 3 гостевых профиля остывают) — страницы сохранены в очередь повторов"
-                " и догрузятся следующим сканом")
-            self._park(tasks, "пауза площадки")
-            return tasks
-        if wait > 0:
-            self._pause(wait, total)
-
-        todo = list(tasks)
-        if self.engine_mode != "browser" and self.http_fetch is not None:
-            todo = self._http_stage(todo, total)
-            if todo:
-                self.engines.append("chrome_tls")
-        cycle = 0
-        while todo and cycle < self.max_cycles:
-            cycle += 1
-            if self.browser_fetch is None or self.engine_mode == "http":
-                break
-            if _time_left() < 12:
-                break
-            failed = self._browser_stage(todo, total)
-            self.engines.append("browser")
-            hard = [t for t in failed if t.status in ("captcha", "stub")]
-            if hard:
-                prof = self.pool.current()
-                pause = self.pool.report_block(prof, "браузер: капча/заглушка")
-                self.metrics.rotations += 1
-                todo = failed
-                if not todo:
-                    break
-                if pause > _time_left() - 30:
-                    break  # пауза не помещается в скан — сохраним в очередь
-                self._pause(pause, total)
-            else:
-                # ошибки/таймауты без капчи — быстрый повтор на том же профиле (не больше 3 попыток на страницу)
-                todo = [t for t in failed if t.attempts < 3]
-        leftover = [t for t in tasks if t.status not in ("ok", "empty")]
-        if leftover:
-            self._park(leftover, "не догрузилась")
-        self.metrics.profile = self.pool.current().name
-        return tasks
-
-    def _pause(self, sec: float, total: int) -> None:
-        sec = max(0.0, min(sec, max(0.0, _time_left() - 25)))
-        if sec <= 0:
-            return
-        self.metrics.paused_sec += sec
-        self._progress(total, f"⏳ антибот: пауза {int(sec)} с, профиль {self.pool.current().name}")
-        self.sleep(sec)
-
-    def _park(self, tasks: list[PageTask], reason: str) -> None:
-        for t in tasks:
-            if t.status in ("ok", "empty"):
-                continue
-            if t.attempts >= 6:
-                self.metrics.failed += 1
-                continue
-            self.queue.push(self.site, t.url, t.label, t.query, t.item_type, attempts=t.attempts, reason=reason)
-            self.metrics.queued += 1
-        if self.metrics.queued:
-            self.warnings.append(f"{self.metrics.queued} стр. в очереди повторов — догрузятся следующим сканом")
-
-
-def tasks_from_queue(site: str, limit: int = 3, queue: RetryQueue | None = None) -> list[PageTask]:
-    q = queue or RETRY_QUEUE
-    return [PageTask(url=x["url"], label=f"↻ {x.get('label') or 'повтор'}", query=x.get("query") or "",
-                     item_type=x.get("item_type") or "both", attempts=int(x.get("attempts") or 1), from_queue=True)
-            for x in q.take(site, limit)]
-
-
 def status() -> dict:
-    return {**POOL.status(), "retry_pending": RETRY_QUEUE.pending(), "night": is_night(),
-            "markets": {s: {"level": p.level, "breaker_open_sec": int(p.breaker_open())} for s, p in _MARKET_POOLS.items()}}
+    return {**POOL.status(), "night": is_night()}
 
 
 def reset_all(clear_cookies: bool = False) -> None:
     POOL.reset(clear_cookies=clear_cookies)
-    for p in _MARKET_POOLS.values():
-        p.reset()

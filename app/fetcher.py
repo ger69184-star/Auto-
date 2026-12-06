@@ -18,7 +18,7 @@ import requests
 
 from app import settings
 from app.config import AVITO_BASE, COOKIES_PATH, USER_AGENT
-from app.guest_engine import POOL, GuestProfile, guest_mode, limiter, strip_auth_cookies
+from app.guest_engine import POOL, GuestProfile, limiter
 
 try:
     from curl_cffi import requests as cffi_requests  # type: ignore
@@ -114,51 +114,6 @@ def load_saved_cookie_records() -> tuple[list[dict], str]:
     except Exception:
         pass
     return [], USER_AGENT
-
-
-def load_saved_cookies() -> tuple[dict[str, str], str]:
-    records, ua = load_saved_cookie_records()
-    return {r["name"]: r["value"] for r in records}, ua
-
-
-def save_cookie_records(records: list[dict], user_agent: str | None = None) -> None:
-    """Сохраняет точные записи кук (из браузера Playwright) без потери домена."""
-    try:
-        dedup: dict[tuple[str, str, str], dict] = {}
-        existing, old_ua = load_saved_cookie_records()
-        for r in existing + records:
-            name = str(r.get("name") or "").strip()
-            val = r.get("value")
-            if not name or val is None:
-                continue
-            dom = str(r.get("domain") or "www.avito.ru")
-            path = str(r.get("path") or "/")
-            dedup[(name, dom, path)] = {
-                "name": name,
-                "value": str(val),
-                "domain": dom,
-                "path": path,
-            }
-        clean_list = list(dedup.values())
-        payload = {
-            "user_agent": user_agent or old_ua or USER_AGENT,
-            "updated_at": int(time.time()),
-            "cookie_records": clean_list,
-            "cookies": {r["name"]: r["value"] for r in clean_list},
-        }
-        COOKIES_PATH.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    except Exception:
-        pass
-
-
-def save_cookies_dict(cookies: dict[str, str], user_agent: str | None = None) -> None:
-    recs = [
-        {"name": str(k), "value": str(v), "domain": "www.avito.ru", "path": "/"}
-        for k, v in (cookies or {}).items()
-        if k and v is not None
-    ]
-    if recs:
-        save_cookie_records(recs, user_agent=user_agent)
 
 
 def clear_saved_cookies() -> None:
@@ -266,17 +221,6 @@ def out_of_time(reserve: float = 10.0) -> bool:
     return time_left() < reserve
 
 
-def human_delay() -> None:  # совместимость; в v4.2 паузы выдаёт лимитер площадки (guest_engine.limiter)
-    s = settings.load_settings()
-    lo = max(0.6, float(s.get("delay_min", 1.4)))
-    hi = max(lo + 0.3, float(s.get("delay_max", 3.0)))
-    # v4.1: ближе к дедлайну скана паузы короче (но не меньше 0.4 с)
-    left = time_left()
-    if left < 45:
-        lo, hi = 0.4, 0.9
-    time.sleep(random.uniform(lo, hi))
-
-
 def market_delay() -> None:
     """Короткая пауза между страницами Юлы/Мешка — у них нет строгого антибота Avito."""
     time.sleep(random.uniform(0.5, 1.1) if time_left() > 45 else random.uniform(0.25, 0.5))
@@ -284,8 +228,6 @@ def market_delay() -> None:
 
 def _create_raw_session(records: list[dict], impersonate: str | None = None):
     global _PROFILE_IDX
-    if guest_mode():
-        records = strip_auth_cookies(records)  # гостевой режим — никаких авторизационных кук
     if HAS_CURL_CFFI:
         prof = impersonate or _IMPERSONATE_PROFILES[_PROFILE_IDX % len(_IMPERSONATE_PROFILES)]
         _PROFILE_IDX += 1
@@ -339,48 +281,12 @@ def inject_browser_cookies(cookie_list: list[dict], user_agent: str | None = Non
         for c in (cookie_list or [])
         if c.get("name") and c.get("value")
     ]
-    clean = strip_auth_cookies(recs) if guest_mode() else recs
+    clean = recs
     if not clean:
         return 0
     n = prof.save_cookies(clean)
     prof.drop_session()
     return n
-
-
-def _legacy_inject_browser_cookies(cookie_list: list[dict], user_agent: str | None = None) -> int:
-    """Старый общий путь (avito_cookies.json) — оставлен только для совместимости, сканер его не использует."""
-    global _SHARED_HTTP_SESSION, _SHARED_WARMED_AT
-    clean = [
-        {
-            "name": str(c["name"]),
-            "value": str(c["value"]),
-            "domain": str(c.get("domain") or ".avito.ru"),
-            "path": str(c.get("path") or "/"),
-        }
-        for c in (cookie_list or [])
-        if c.get("name") and c.get("value")
-    ]
-    if not clean:
-        return 0
-    save_cookie_records(clean, user_agent=user_agent or USER_AGENT)
-    with _SESS_LOCK:
-        if _SHARED_HTTP_SESSION is not None:
-            try:
-                _SHARED_HTTP_SESSION.close()
-            except Exception:
-                pass
-        _SHARED_HTTP_SESSION = _create_raw_session(clean)
-        _SHARED_WARMED_AT = time.time()
-    return len(clean)
-
-
-def _get_or_init_shared_session():
-    global _SHARED_HTTP_SESSION
-    with _SESS_LOCK:
-        if _SHARED_HTTP_SESSION is None:
-            records, _ = load_saved_cookie_records()
-            _SHARED_HTTP_SESSION = _create_raw_session(records)
-        return _SHARED_HTTP_SESSION
 
 
 _WARMED: dict[str, float] = {}
@@ -389,9 +295,9 @@ _REFERERS: dict[str, str] = {}
 
 class AvitoHttpSession:
     """
-    v4.2: гостевая HTTP-сессия Avito, привязанная к гостевому профилю (свой TLS-отпечаток Chrome, свой UA,
-    свои гостевые куки). Без аргумента берёт текущий профиль пула. При капче / 403 / 429 бросает BlockedError —
-    оркестратор (guest_engine.PageFetcher) отправит страницу в очередь повторов и сменит профиль.
+    HTTP-сессия Avito, привязанная к профилю загрузки (TLS-отпечаток Chrome, UA, куки основного профиля).
+    Без аргумента берёт текущий профиль пула. При капче / 403 / 429 бросает BlockedError — вызывающий
+    (avito.classic_avito_pages) передаёт оставшиеся страницы прогретому браузеру.
     """
     def __init__(self, profile: GuestProfile | None = None):
         self.cfg = settings.load_settings()

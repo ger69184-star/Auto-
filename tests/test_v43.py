@@ -120,7 +120,7 @@ class SpeedProfilesTest(TmpBase):
         s = settings.save_settings({"max_pages": 9})
         self.assertEqual(s["max_pages"], 5)  # потолок 5, как в парсере
         s = settings.save_settings({"speed_profile": "fast"})
-        self.assertEqual((s["max_pages"], s["delay_min"]), (3, 0.9))
+        self.assertEqual((s["max_pages"], s["delay_min"]), (4, 0.9))  # v5.1: fast — 4 стр.
 
     def test_03_gap_follows_settings(self):
         settings.save_settings({"speed_profile": "custom", "delay_min": 3.0, "delay_max": 4.0})

@@ -55,11 +55,11 @@ class PlanTest(Base):
     def _plan(self, query, pages=2, mode="normal"):
         captured = []
 
-        def fake(urls_plan, engine_mode, on_progress):
+        def fake(urls_plan, engine_mode, on_progress, **kw):
             captured.extend(urls_plan)
             return [], [], False, "test", {}
 
-        with patch.object(avito, "classic_avito_pages", fake), patch.object(avito.guest_engine, "guest_mode", lambda: False):
+        with patch.object(avito, "classic_avito_pages", fake):
             avito.scan_avito_pipeline(query, pages=pages, mode=mode, item_type="clothing")
         return captured
 
@@ -71,7 +71,7 @@ class PlanTest(Base):
         self.assertIn("pmin=2600&pmax=11000", fresh[0])  # 0.15–0.65 × медианы
         self.assertTrue(any(lbl.startswith("💎 стон айленд") for lbl in labels))
         self.assertTrue(any(lbl.startswith("❄") for lbl in labels))  # декабрь → шорты/футболки
-        self.assertTrue(any(lbl == "stone island (стр. 2)" for lbl in labels))  # основная глубина сохранена
+        self.assertTrue(any(lbl == "stone island 11000–27000 ₽ (стр. 2)" for lbl in labels))  # v5.1: верх цены — глубина
 
     def test_02_sniper_only_fresh(self):
         plan = self._plan("stone island", mode="sniper")

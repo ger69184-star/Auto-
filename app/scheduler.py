@@ -17,8 +17,8 @@ from app.scanner import filter_to_params, scan_marketplaces
 
 log = logging.getLogger("scheduler")
 
-SCAN_TIMEOUT_SEC = 190.0
-STUCK_AFTER_SEC = 240.0  # скан (170 с) + проверка фото и сохранение
+SCAN_TIMEOUT_SEC = 215.0
+STUCK_AFTER_SEC = 270.0  # скан (до 215 с, v5.1 с «⛏ дожимом») + проверка фото и сохранение
 
 STATE = {
     "running": False,
@@ -249,8 +249,8 @@ def store_items_for_filter(
     drop_replicas = bool(cfg.get("replica_ai_enabled", True)) and bool(cfg.get("replica_ai_drop", True))
     replicas = 0
     comm = float(cfg.get("commission_pct", 7.0) or 7.0)
-    pipe = {"banned": 0, "photo_dupes": 0, "deep_fetched": 0, "candidates": 0, "trust_red": 0, "notified": 0,
-            "vision_checked": 0, "vision_ai_queued": 0}
+    pipe = {"banned": 0, "photo_dupes": 0, "deep_fetched": 0, "candidates": 0, "trust_red": 0, "resellers": 0,
+            "notified": 0, "vision_checked": 0, "vision_ai_queued": 0}
     stored_rows: list[dict] = []
 
     # ЧС продавцов (на случай лотов, пришедших не через enrich_and_filter — импорт, снайпер)
@@ -325,7 +325,7 @@ def store_items_for_filter(
             if cfg.get("hide_resellers", True):
                 rr = deep_reseller_reason(raw)
                 if rr:
-                    pipe["resellers"] = pipe.get("resellers", 0) + 1
+                    pipe["resellers"] += 1
                     count_junk_reason(raw.get("source") or "", "перекуп/магазин: " + rr)
                     continue
             score, reasons, passed = score_against_filter(raw, f, commission_pct=comm, cfg=cfg)
@@ -339,6 +339,8 @@ def store_items_for_filter(
         raw["filter_id"] = fid
         lid, is_new = db.upsert_listing(raw)
         stored += 1
+        if raw.get("trust_level") == "red":
+            pipe["trust_red"] += 1  # v5.1: раньше счётчик объявлялся, но никогда не увеличивался
         stored_rows.append({**raw, "id": lid})
         src = raw.get("source") or "avito"
         by_src[src] = by_src.get(src, 0) + 1
@@ -428,6 +430,8 @@ def pipeline_report(replicas: int) -> dict:
         "banned": int(LAST_PIPELINE.get("banned") or 0),
         "candidates": int(LAST_PIPELINE.get("candidates") or 0),
         "deep_fetched": int(LAST_PIPELINE.get("deep_fetched") or 0),
+        "resellers": int(LAST_PIPELINE.get("resellers") or 0),
+        "trust_red": int(LAST_PIPELINE.get("trust_red") or 0),
         "notified": int(LAST_PIPELINE.get("notified") or 0),
         "vision_checked": int(LAST_PIPELINE.get("vision_checked") or 0),
         "vision_ai_queued": int(LAST_PIPELINE.get("vision_ai_queued") or 0),

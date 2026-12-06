@@ -343,12 +343,6 @@ def _worker() -> None:
         STATE["current"] = None
 
 
-def status() -> dict:
-    with _QLOCK:
-        pending = len(_QUEUE)
-    return {**STATE, "pending": pending}
-
-
 def auto_candidates(rows: list[dict], limit: int) -> list[int]:
     """Кого проверять автоматически: хайп-бренды и самая большая прибыль, ещё без вердикта ИИ-зрения."""
     def _has_ai(r: dict) -> bool:

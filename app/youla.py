@@ -130,13 +130,6 @@ def category_paths_for(item_type: str) -> list[str]:
     return ["muzhskaya-odezhda", "muzhskaya-odezhda/obuv"]
 
 
-def is_youla_url(url: str) -> bool:
-    try:
-        return "youla.ru" in urlparse(url).netloc.lower()
-    except Exception:
-        return False
-
-
 def parse_item_path(url: str) -> Optional[dict]:
     try:
         path = urlparse(urljoin(YOULA_BASE, url)).path
@@ -364,12 +357,15 @@ def parse_search_html(html: str, base_url: str = YOULA_BASE) -> list[dict]:
     return [by_id[i] for i in order if by_id[i].get("title")]
 
 
+MAX_URLS = 10  # v5.1: было 6
+
+
 def _fetch_pages(
     urls_plan: list[tuple[str, str]],
     engine_mode: str,
     on_progress: Callable[[int, int, str], None] | None = None,
 ) -> tuple[list[dict], list[str], bool, str, dict]:
-    """v4.2: гостевой конвейер (HTTP 2 потока → браузер без картинок → очередь повторов) — см. avito.run_market_pages."""
+    """HTTP по очереди → «чистый» браузер для остатка — см. avito.run_market_pages."""
     from app.avito import run_market_pages  # локальный импорт: общий браузерный воркер
 
     return run_market_pages(
@@ -392,20 +388,21 @@ def scan_youla(
 ) -> dict:
     cfg = settings.load_settings()
     engine_mode = cfg.get("engine_mode", "auto")
-    pages = max(1, min(3, int(pages or 1)))
+    pages = max(1, min(4, int(pages or 1)))
     urls_plan: list[tuple[str, str]] = []
     qs = [q for q in queries if q is not None] or [""]
-    for q in qs:
+    # v5.1: первый запрос (и второй, если запросов ≤ 2 — обычно бренд + его кириллица) — на всю глубину
+    for i, q in enumerate(qs):
         if q.strip():
-            per_q = pages if len(qs) == 1 else 1
+            per_q = pages if (i == 0 or len(qs) <= 2) else min(pages, 2)
             for pg in range(1, per_q + 1):
                 urls_plan.append((build_search_url(region, q, pg, min_price, max_price), f"{q} (стр. {pg})"))
         else:
             for cp in category_paths_for(item_type):
                 urls_plan.append((build_search_url(region, "", 1, min_price, max_price, category_path=cp), f"новинки {cp}"))
-        if len(urls_plan) >= 6:
+        if len(urls_plan) >= MAX_URLS:
             break
-    urls_plan = urls_plan[:6]
+    urls_plan = urls_plan[:MAX_URLS]
 
     cards, warnings, blocked, engine, fetch_metrics = _fetch_pages(urls_plan, engine_mode, on_progress)
     deduped = dedup_by_id(cards)

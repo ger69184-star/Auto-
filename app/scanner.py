@@ -21,10 +21,10 @@ from app.matcher import normalize_title_for_clone
 
 log = logging.getLogger("scanner")
 
-SOURCE_TIMEOUT_SEC = 150.0
+SOURCE_TIMEOUT_SEC = 172.0
 # v4.1: «бюджет» площадки — к этому моменту HTTP/браузер перестают брать новые страницы и отдают собранное
 # (раньше по таймауту терялся ВЕСЬ результат площадки); жёсткий таймаут = бюджет + запас на разбор
-SOURCE_BUDGET_SEC = 128.0
+SOURCE_BUDGET_SEC = 150.0
 
 
 def _empty_result(src: str, warning: str = "", blocked: bool = False) -> dict:
@@ -66,7 +66,7 @@ def _run_source(src: str, params: dict, mode: str, on_progress: Callable[[int, i
     query = effective_query(params, mode)
     item_type = (params.get("item_type") or "both").lower()
     exclude = params.get("exclude_keywords") or ""
-    pages = int(params.get("pages") or 1)
+    pages = int(params.get("pages") or settings.load_settings().get("max_pages", 2) or 2)
     if mode == "fat":
         pages = 1
     min_p = params.get("min_price")
@@ -93,8 +93,8 @@ def _run_source(src: str, params: dict, mode: str, on_progress: Callable[[int, i
     from app.avito import _plan_queries
 
     queries = _plan_queries(
-        query, item_type=item_type, include_keywords=params.get("include_keywords") or "", expand_cyrillic=False
-    )
+        query, item_type=item_type, include_keywords=params.get("include_keywords") or "", expand_cyrillic=True
+    )  # v5.1: на Юле и Мешке частники чаще пишут бренд кириллицей («стон айленд») — ищем оба написания
     if src == "youla":
         from app.youla import scan_youla
 

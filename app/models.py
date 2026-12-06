@@ -65,7 +65,7 @@ class ScanManual(BaseModel):
     size: str = ""
     condition: str = "any"  # any | excellent_plus | new
     region: str = "all"
-    pages: int = 1
+    pages: int = 2
     sort_avito: str = "date"  # date | price_asc | default
     only_delivery: bool = False
     expand_cyrillic: Optional[bool] = None

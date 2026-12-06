@@ -1253,33 +1253,33 @@ function pipelineHtml(p, replicas) {
     <span class="metric-pill pipe-2" title="ИИ-антиреплика с учётом траста продавца">🤖 Ступень 2 (ИИ + продавец): <b>${replicas || p.stage2_ai || 0}</b></span>
     <span class="metric-pill pipe-3" title="Одинаковые снимки у разных объявлений — оставлен самый дешёвый">🪞 Ступень 3 (дубли фото): <b>${p.stage3_photo_dupes || 0}</b></span>
     ${p.deep_fetched ? `<span class="metric-pill" title="Страницы открыты только у кандидатов (из ${p.candidates})">🔎 Догружено: <b>${p.deep_fetched}</b> из ${p.candidates}</span>` : ""}
+    ${p.resellers ? `<span class="metric-pill" title="После догрузки профиля: продавец — перекуп/магазин (скрыто)">🏪 Перекупов скрыто: <b>${p.resellers}</b></span>` : ""}
+    ${p.trust_red ? `<span class="metric-pill" style="color:var(--red)" title="Сохранено с низким доверием к продавцу — проверяйте вручную">🔴 Низкое доверие: <b>${p.trust_red}</b></span>` : ""}
     ${p.banned ? `<span class="metric-pill">🚫 Забаненные продавцы: <b>${p.banned}</b></span>` : ""}
     ${p.notified ? `<span class="metric-pill">📲 В Telegram: <b>${p.notified}</b></span>` : ""}
     ${hunterPills(p)}
   </div>${ex ? `<details class="pipe-ex"><summary class="muted">Что отсеяла ступень 1</summary><ul>${ex}</ul></details>` : ""}`;
 }
 
-// v4.2: метрики гостевого движка загрузки
+// метрики загрузки выдачи (v5.1: + «⛏ дожим» и потоки, где выдача закончилась)
 function fetchPills(f) {
   if (!f || !f.pages_total) return "";
   const parts = [
-    `<span class="metric-pill" title="Страниц выдачи загружено с первой попытки">📄 С 1-й попытки: <b>${f.first_try || 0}</b>/${f.pages_total}</span>`,
+    `<span class="metric-pill" title="Обязательных страниц выдачи загружено">📄 Страниц: <b>${f.first_try || 0}</b>/${f.pages_total}</span>`,
   ];
-  if (f.via_retry) parts.push(`<span class="metric-pill" style="color:var(--green)" title="Догружено через очередь повторов (другой гостевой профиль / браузер)">↻ Через повтор: <b>${f.via_retry}</b></span>`);
-  if (f.queued) parts.push(`<span class="metric-pill" style="color:var(--yellow)" title="Не успели в этот скан — догрузятся в начале следующего">⏳ В очереди: <b>${f.queued}</b></span>`);
-  if (f.captchas) parts.push(`<span class="metric-pill" style="color:var(--yellow)" title="Капчи / тихие блоки — профиль сменён">🛡️ Капч: <b>${f.captchas}</b> · смен профиля: <b>${f.rotations || 0}</b></span>`);
-  if (f.paused_sec) parts.push(`<span class="metric-pill" title="Адаптивная пауза после антибота (30 с → 2 мин → 5 мин)">💤 Пауза: <b>${Math.round(f.paused_sec)}</b> с</span>`);
+  if (f.bonus_pages) parts.push(`<span class="metric-pill" style="color:var(--green)" title="⛏ Дожим: пока у скана оставалось время, загружены глубокие страницы, другие опечатки и «народные» запросы">⛏ Дожим: <b>+${f.bonus_pages}</b></span>`);
+  if (f.exhausted) parts.push(`<span class="metric-pill" title="Запросов, где выдача закончилась раньше — их больше не листали, время ушло на другие">🏁 Выдача кончилась: <b>${f.exhausted}</b></span>`);
+  if (f.captchas) parts.push(`<span class="metric-pill" style="color:var(--yellow)" title="Капчи / тихие блоки — нажмите «🔓 Капча / Куки»">🛡️ Капч: <b>${f.captchas}</b></span>`);
   return parts.join("");
 }
 
 function fetchLine(f) {
   if (!f || !f.pages_total) return "";
-  const bits = [`📄 ${f.first_try || 0}/${f.pages_total} с 1-й попытки`];
-  if (f.via_retry) bits.push(`↻ ${f.via_retry} через повтор`);
-  if (f.queued) bits.push(`⏳ ${f.queued} в очереди`);
+  const bits = [`📄 ${f.first_try || 0}/${f.pages_total}`];
+  if (f.bonus_pages) bits.push(`⛏ +${f.bonus_pages}`);
   if (f.captchas) bits.push(`🛡️ капч ${f.captchas}`);
   if (f.elapsed_sec) bits.push(`${f.elapsed_sec} с`);
-  return `<div class="muted" title="Гостевой движок: HTTP + браузер, профиль ${esc(f.profile || "")}">${bits.join(" · ")}</div>`;
+  return `<div class="muted" title="HTTP + браузер, основной профиль">${bits.join(" · ")}</div>`;
 }
 
 function renderScanReport(r) {
@@ -1419,7 +1419,7 @@ function buildScanPayload(mode) {
     size: document.getElementById("m-size").value.trim(),
     exclude_keywords: document.getElementById("m-exc").value.trim(),
     sort_avito: document.getElementById("m-sort").value,
-    pages: Number(document.getElementById("m-pages").value) || 1,
+    pages: Number(document.getElementById("m-pages").value) || 2,
     only_delivery: document.getElementById("m-delivery").checked,
     expand_cyrillic: document.getElementById("m-cyrillic").checked,
     sources: selectedSources(),
@@ -2453,12 +2453,12 @@ async function loadSettings() {
     document.getElementById("set-hide-resellers").checked = s.hide_resellers !== false;
     document.getElementById("set-price-cap").checked = s.smart_price_cap !== false;
     document.getElementById("set-folk").checked = s.folk_queries === true;
-    { const g = document.getElementById("set-guest-mode"); if (g) g.checked = s.guest_mode === true; }
     document.getElementById("set-ai-strictness").value = s.replica_ai_strictness || "max";
     // v4.3: профиль скорости и 👁️ зрение
     document.getElementById("set-speed-profile").value = s.speed_profile || "balanced";
     document.getElementById("set-parallel").value = s.parallel_per_site ?? 2;
     document.getElementById("set-photo-limit").value = s.photo_check_limit ?? 24;
+    document.getElementById("set-extra-pages").value = s.extra_pages ?? 14;
     document.getElementById("set-vision-local").checked = s.vision_local !== false;
     document.getElementById("set-vai-enabled").checked = !!s.vision_ai_enabled;
     document.getElementById("set-vai-provider").value = s.vision_ai_provider || "ollama";
@@ -2483,6 +2483,7 @@ let settingsPresets = null;
 const SPEED_FIELDS = {
   delay_min: "set-dmin", delay_max: "set-dmax", parallel_per_site: "set-parallel", max_pages: "set-pages",
   deep_fetch_limit: "set-deep-limit", sniper_interval_sec: "set-sniper-interval", photo_check_limit: "set-photo-limit",
+  extra_pages: "set-extra-pages",
 };
 async function loadPresets() {
   if (settingsPresets) return settingsPresets;
@@ -2589,12 +2590,12 @@ document.getElementById("save-settings").addEventListener("click", async () => {
     hide_resellers: document.getElementById("set-hide-resellers").checked,
     smart_price_cap: document.getElementById("set-price-cap").checked,
     folk_queries: document.getElementById("set-folk").checked,
-    guest_mode: !!(document.getElementById("set-guest-mode") || {}).checked,
     replica_ai_strictness: document.getElementById("set-ai-strictness").value || "max",
     // v4.3
     speed_profile: document.getElementById("set-speed-profile").value || "balanced",
     parallel_per_site: numOr(document.getElementById("set-parallel").value, 2),
     photo_check_limit: numOr(document.getElementById("set-photo-limit").value, 24),
+    extra_pages: numOr(document.getElementById("set-extra-pages").value, 14),
     vision_local: document.getElementById("set-vision-local").checked,
     ...visionFormValues(),
     ...hunterFormValues(),
@@ -2685,20 +2686,13 @@ async function loadGuestStatus() {
   try {
     const sc = await api("GET", "/api/scan/status");
     const g = sc.guest || {};
-    if (g.mode === "main") {
+    if (g.main) {
       const m = g.main || {};
       box.innerHTML = `<span class="metric-pill" title="data/avito_profile + data/avito_cookies.json">🧑 Основной профиль (как в 4.1) · страниц: <b>${m.ok_pages || 0}</b> · капч: <b>${m.blocks || 0}</b></span>
         ${m.blocks ? `<span class="metric-pill" style="color:var(--yellow)">Была капча — нажмите «🔓 Капча / Куки» и пройдите её один раз</span>` : ""}`;
-      return;
+    } else {
+      box.textContent = "";
     }
-    const profs = (g.profiles || []).map((p) => {
-      const state = p.cooling_sec > 0 ? `💤 остывает ${p.cooling_sec} с` : (p.name === g.current ? "▶️ активен" : "✅ готов");
-      return `<span class="metric-pill" title="TLS-отпечаток ${esc(p.fingerprint)} · капч: ${p.blocks} · страниц: ${p.ok_pages}">${esc(p.name)}: ${state}</span>`;
-    }).join("");
-    box.innerHTML = `${profs}
-      ${g.breaker_open_sec ? `<span class="metric-pill" style="color:var(--yellow)">🛡️ Avito на паузе ещё ${g.breaker_open_sec} с</span>` : ""}
-      ${g.retry_pending ? `<span class="metric-pill">⏳ В очереди повторов: <b>${g.retry_pending}</b></span>` : ""}
-      ${g.night ? `<span class="metric-pill">🌙 Ночной режим снайпера</span>` : ""}`;
   } catch (_) {
     box.textContent = "";
   }

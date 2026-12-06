@@ -1,5 +1,5 @@
 """
-FastAPI-приложение Auto-Avito v5.0 Smart Hunter — Multi-Marketplace (антифейк-конвейер, траст продавца, снайпер, Telegram):
+FastAPI-приложение Auto-Avito v5.1 Smart Hunter — Multi-Marketplace (антифейк-конвейер, траст продавца, снайпер, Telegram):
   * параллельный скан Avito + Юла + Мешок (каждая площадка в своём потоке и со своим таймаутом);
   * режим «🔥 Весь жир» — только лоты с максимальной чистой маржой/ROI на всех площадках;
   * оценка стоимости с учётом линейки/коллаборации/материала, риск подделки, аукционы Мешка;
@@ -20,7 +20,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app import blacklist, db, fetcher, guest_engine, hunter, photo_match, scheduler, settings, telegram, vision, vision_ai, vision_local
 from app.avito import unlock_avito_interactive
-from app.config import AVITO_BASE, BRAND_ALIASES, BRAND_EST_RESALE, SOURCES, known_brands, normalize_sources, source_from_url
+from app.config import AVITO_BASE, BRAND_EST_RESALE, SOURCES, known_brands, normalize_sources, source_from_url
 from app.importer import fetch_item_any, import_text
 from app.matcher import CONDITION_GRADES, detect_nuances, is_local_listing
 from app.models import (
@@ -62,7 +62,7 @@ async def lifespan(app: FastAPI):
         pass
 
 
-app = FastAPI(title="Auto-Avito — комбайн ресейлера одежды и обуви", version="5.0.0", lifespan=lifespan)
+app = FastAPI(title="Auto-Avito — комбайн ресейлера одежды и обуви", version="5.1.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -83,7 +83,7 @@ def _comm() -> float:
 # ---------------------------------------------------------------------------
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "version": "5.0.0"}
+    return {"status": "ok", "version": "5.1.0"}
 
 
 @app.get("/api/brands")
@@ -108,11 +108,6 @@ def sources():
          "ship_cost": v.get("ship_cost", 0)}
         for k, v in SOURCES.items()
     ]
-
-
-@app.get("/api/brand-aliases")
-def brand_aliases():
-    return {"aliases": BRAND_ALIASES}
 
 
 # ---------------------------------------------------------------------------
@@ -461,11 +456,6 @@ async def vision_ai_listing(lid: int):
     return db.get_listing(lid, commission_pct=_comm())
 
 
-@app.get("/api/vision-ai/status")
-def vision_ai_status():
-    return vision_ai.status()
-
-
 @app.post("/api/vision-ai/test")
 async def vision_ai_test(payload: dict | None = None):
     """Проверка подключения к vision-модели (можно передать несохранённые поля из формы настроек)."""
@@ -623,18 +613,6 @@ def size_options():
     return {**FEED_SIZE_OPTIONS, "my_size": s.get("my_size") or "", "my_shoe_size": s.get("my_shoe_size") or ""}
 
 
-@app.get("/api/sizes/normalize")
-def size_normalize(raw: str, category: str = "", brand: str = "", title: str = ""):
-    from app.sizes import normalize_size
-
-    return normalize_size(raw, category, brand, title)
-
-
-@app.post("/api/photo-dupes/refresh")
-async def photo_dupes_refresh():
-    return await asyncio.to_thread(db.refresh_photo_dupes)
-
-
 @app.post("/api/import")
 async def do_import(payload: ImportRequest):
     inserted, warnings = await asyncio.to_thread(import_text, payload.text, payload.urls)
@@ -674,11 +652,6 @@ def post_settings(payload: dict):
         # Пороги «Весь жир» / комиссия / пересылка изменились -> пересчитываем сохранённые оценки
         db.recompute_assessments(float(saved.get("commission_pct", 7.0)))
     return saved
-
-
-@app.post("/api/recompute-assessments")
-def recompute_assessments():
-    return {"updated": db.recompute_assessments(_comm())}
 
 
 @app.post("/api/test-proxies")

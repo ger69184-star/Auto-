@@ -134,12 +134,6 @@ def background_stats(img: Image.Image) -> dict:
     }
 
 
-def white_stats(img: Image.Image, size: int = 96, band: float = 0.08) -> tuple[float, float]:
-    """Совместимость v3.5: (доля белых пикселей в рамке, доля фона в центре)."""
-    st = background_stats(img)
-    return st["white"], st["center_bg"]
-
-
 def is_catalog_image(img: Image.Image) -> tuple[bool, float]:
     st = background_stats(img)
     border = max(st["white"], st["gray"])
@@ -371,15 +365,6 @@ def same_brand(a: dict, b: dict) -> bool:
     return not ba or not bb or ba == bb
 
 
-def phash_url(url: str, timeout: int = 8) -> str | None:
-    if not url or not url.startswith("http"):
-        return None
-    resp = fetcher.fetch_binary(url, timeout=timeout)
-    if resp is None or resp.status_code != 200 or not resp.content:
-        return None
-    return phash_bytes(resp.content)
-
-
 def batch_photo_check(items: list[dict], max_workers: int = 8) -> dict[int, dict]:
     """
     Параллельно скачивает превью лотов без хеша (или без проверки каталожности)
@@ -407,12 +392,6 @@ def batch_photo_check(items: list[dict], max_workers: int = 8) -> dict[int, dict
     return out
 
 
-def batch_compute_hashes(items: list[dict], max_workers: int = 8) -> dict[int, str]:
-    """Совместимость: {listing_id: hash_str} для лотов без хеша."""
-    no_hash = [it for it in items if not it.get("image_hash")]
-    return {lid: r["image_hash"] for lid, r in batch_photo_check(no_hash, max_workers).items() if r.get("image_hash")}
-
-
 def hamming(a: str, b: str) -> int | None:
     if not a or not b:
         return None
@@ -424,8 +403,3 @@ def hamming(a: str, b: str) -> int | None:
         return None
 
 
-def similarity(a: str, b: str) -> float | None:
-    d = hamming(a, b)
-    if d is None:
-        return None
-    return round(max(0.0, 1 - d / 64.0) * 100, 1)

@@ -681,14 +681,6 @@ def kw_in(text: str, keywords) -> bool:
     return bool(rx and rx.search(_norm(text)))
 
 
-def kw_find(text: str, keywords) -> str:
-    rx = _compile_kw_tuple(tuple(keywords))
-    if not rx:
-        return ""
-    m = rx.search(_norm(text))
-    return m.group(0).strip() if m else ""
-
-
 def exclude_hit(text_norm: str, kw: str) -> bool:
     """
     Стоп-слово пользователя. Короткие (≤ 4 букв) — только целым словом («паль» ≠ «пальто»,
@@ -982,7 +974,7 @@ def _mult_for_score(score: float) -> float:
     pts = _MULT_ANCHORS
     if score <= pts[0][0]:
         return pts[0][1]
-    for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+    for (x0, y0), (x1, y1) in zip(pts, pts[1:], strict=False):
         if score <= x1:
             return round(y0 + (y1 - y0) * (score - x0) / (x1 - x0), 3)
     return pts[-1][1]
@@ -1306,7 +1298,7 @@ def light_category_profile(brand: str, title: str, description: str = "", catego
             bonus = LIGHT_POLO_MARKER_BONUS
             marker = mm.group(0).strip()
     if club and not premium:
-        kind = "club" if kind == "tee" or kind == "club" else kind
+        kind = "club" if kind in ("tee", "club") else kind
         cap = min(cap or LIGHT_CLUB_USED_CAP, LIGHT_CLUB_USED_CAP)
     if cap and bonus > 1.0:
         cap = int(cap * bonus)
@@ -2557,6 +2549,7 @@ def score_against_filter(
     listing["season"] = {"status": season_d.get("status"), "tag": season_d.get("tag")}
     trust = ai.get("trust") or {}
     listing["trust_score"] = trust.get("score")
+    listing["trust_level"] = trust.get("level")
     try:
         from app import hunter
 

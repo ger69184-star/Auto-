@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Auto-Avito 5.0 — Avito · Юла · Мешок · комбайн ресейлера</title>
+  <title>Auto-Avito 5.1 — Avito · Юла · Мешок · комбайн ресейлера</title>
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
@@ -184,9 +184,11 @@
                 <div class="field">
                   <label for="m-pages">Страниц</label>
                   <select id="m-pages">
-                    <option value="1" selected>1 стр. (быстро)</option>
-                    <option value="2">2 стр.</option>
-                    <option value="3">3 стр.</option>
+                    <option value="1">1 стр. (быстро)</option>
+                    <option value="2" selected>2 стр. (+ ⛏ дожим)</option>
+                    <option value="3">3 стр. (+ ⛏ дожим)</option>
+                    <option value="4">4 стр. (+ ⛏ дожим)</option>
+                    <option value="5">5 стр. (+ ⛏ дожим)</option>
                   </select>
                 </div>
               </div>
@@ -569,7 +571,7 @@
                 <input type="checkbox" id="set-folk" />
                 <div>
                   <div class="check-title">🗣️ «Народные» запросы («кофта с компасом», «поло с лошадкой»)</div>
-                  <div class="muted">Добавляются только в свободные места и не вытесняют ваши бренды. Находят незнающих продавцов, но приносят и вещи без бренда</div>
+                  <div class="muted">Добавляются только в свободные места и не вытесняют ваши бренды. Находят незнающих продавцов, но приносят и вещи без бренда. v5.1: даже выключенные, они идут в «⛏ Дожим», если у скана осталось время</div>
                 </div>
               </label>
               <div class="field">
@@ -627,6 +629,10 @@
                 <div class="field">
                   <label for="set-photo-limit">Проверять фото за скан (0–60)</label>
                   <input id="set-photo-limit" type="number" min="0" max="60" step="1" />
+                </div>
+                <div class="field">
+                  <label for="set-extra-pages" title="Пока у скана остаётся время, догружаются глубокие страницы, другие опечатки бренда и «народные» описания без бренда">⛏ Дожим: доп. страниц выдачи за скан (0–40)</label>
+                  <input id="set-extra-pages" type="number" min="0" max="40" step="1" />
                 </div>
               </div>
 
@@ -689,14 +695,7 @@
                 </div>
               </label>
 
-              <h3 class="section-title">🛡️ Антифейк-конвейер и парсер (v4.0)</h3>
-              <label class="check-card">
-                <input type="checkbox" id="set-folk" />
-                <div>
-                  <div class="check-title">«Народные» запросы для незнающих продавцов</div>
-                  <div class="muted">C.P. Company → «кофта с очками», «куртка с линзами»; Stone Island → «кофта с компасом»; BAPE → «толстовка с акулой»; Nike ACG → «олимпийка найк 90». Добавляются к поиску по бренду</div>
-                </div>
-              </label>
+              <h3 class="section-title">🛡️ Антифейк-конвейер и парсер</h3>
               <label class="check-card">
                 <input type="checkbox" id="set-deep" />
                 <div>
@@ -713,13 +712,6 @@
                 <div>
                   <div class="check-title">⚡ Быстрый браузер: не грузить картинки, шрифты, стили и видео при скане</div>
                   <div class="muted">Ссылки на фото берутся из встроенного JSON выдачи — страницы открываются в 2–4 раза быстрее. Картинки грузятся только при догрузке лучших кандидатов (превью и фото-проверка). Окно «🔓 Капча / Куки» всегда с картинками</div>
-                </div>
-              </label>
-              <label class="check-card">
-                <input type="checkbox" id="set-guest-mode" />
-                <div>
-                  <div class="check-title">👤 Гостевой режим: 3 пустых профиля, смена при капче (не рекомендуется)</div>
-                  <div class="muted">Выключено (по умолчанию) — как в 4.1: один «прогретый» профиль браузера и ваши куки из «🔓 Капча / Куки». Так Avito показывает капчу заметно реже</div>
                 </div>
               </label>
               <div class="field">
