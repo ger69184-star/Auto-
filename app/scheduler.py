@@ -9,7 +9,7 @@ import time
 from datetime import datetime, timezone
 
 from app import blacklist, db, fetcher, guest_engine, settings, telegram, vision, vision_ai, vision_local
-from app.common import stage1_reset, stage1_snapshot
+from app.common import count_junk_reason, deep_reseller_reason, stage1_reset, stage1_snapshot
 from app.avito import reset_all_engines
 from app.config import HIGH_FAKE_RISK_BRANDS, SOURCES, resolve_scan_sources
 from app.matcher import score_against_filter
@@ -306,6 +306,12 @@ def store_items_for_filter(
             if blacklist.is_blocked(raw):
                 pipe["banned"] += 1
                 continue
+            if cfg.get("hide_resellers", True):
+                rr = deep_reseller_reason(raw)
+                if rr:
+                    pipe["resellers"] = pipe.get("resellers", 0) + 1
+                    count_junk_reason(raw.get("source") or "", "перекуп/магазин: " + rr)
+                    continue
             score, reasons, passed = score_against_filter(raw, f, commission_pct=comm, cfg=cfg)
             if not passed:
                 continue

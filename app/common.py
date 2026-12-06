@@ -192,7 +192,7 @@ def enrich_item(item: dict, query: str = "") -> dict:
 
     nuances = detect_nuances(title, desc)
     if not item.get("seller_type"):
-        item["seller_type"] = detect_seller_type(f"{title} {desc}", item.get("seller") or "")
+        item["seller_type"] = detect_seller_type(f"{title} {desc}", item.get("seller") or "", bool(item.get("seller_is_shop")))
     cond = assess_condition(
         title, desc, params, nuances=nuances, price=item.get("price"),
         photos=len(item.get("images") or []), seller_type=item.get("seller_type") or "",
@@ -264,7 +264,7 @@ def _junk_group(reason: str) -> str:
     if not r:
         return "другое"
     if r.startswith("фейковая/договорная цена"):
-        return "цена < 200 ₽"
+        return "цена < 300 ₽"
     if r.startswith("реплика/спам"):
         return "реплика / спам-фраза"
     if r.startswith("стоп-слово"):
@@ -323,6 +323,65 @@ def _antifake_enabled() -> bool:
         return True
 
 
+def _hide_resellers() -> bool:
+    from app import settings
+
+    try:
+        return bool(settings.load_settings().get("hide_resellers", True))
+    except Exception:  # noqa: BLE001
+        return True
+
+
+RESELLER_REPEAT_MIN = 3
+
+
+def seller_key(item: dict) -> str:
+    sid = str(item.get("seller_id") or "").strip().lower()
+    if sid:
+        return f"{item.get('source') or ''}:id:{sid}"
+    name = re.sub(r"\s+", " ", str(item.get("seller") or "").strip().lower())
+    if len(name) < 2 or name in ("частное лицо", "продавец", "пользователь"):
+        return ""
+    return f"{item.get('source') or ''}:n:{name}"
+
+
+def reseller_reason(item: dict, repeats: int = 0) -> str:
+    """v4.4: причина считать продавца перекупом/магазином ('' — частник)."""
+    if item.get("seller_is_shop"):
+        return "магазин на площадке"
+    # 3+ лота одного продавца в выдаче — перекуп (частник с «разбором гардероба» — только с 5+)
+    if repeats >= RESELLER_REPEAT_MIN + (2 if (item.get("seller_type") or "") == "private" else 0):
+        return f"{repeats} объявл. одного продавца в выдаче"
+    if (item.get("seller_type") or "") == "shop":
+        return "текст/имя магазина или перекупа"
+    return ""
+
+
+def deep_reseller_reason(item: dict) -> str:
+    """v4.4: перекуп по данным догруженной карточки и профиля продавца ('' — похоже на частника)."""
+    from app.seller_trust import nick_markers
+
+    def _i(k):
+        try:
+            v = int(item.get(k))
+            return v if v >= 0 else None
+        except (TypeError, ValueError):
+            return None
+
+    base = reseller_reason(item)
+    if base:
+        return base
+    new_ads, active, household = _i("seller_new_ads"), _i("seller_active_ads"), _i("seller_household")
+    if new_ads is not None and new_ads > 12:
+        return f"{new_ads} объявлений «новое» в профиле"
+    if active is not None and active > 40 and not household:
+        return f"{active} активных объявлений в профиле"
+    marks = nick_markers(item.get("seller") or "")
+    if marks:
+        return "ник байера: " + ", ".join(marks[:2])
+    return ""
+
+
 def enrich_and_filter(
     cards_in: list[dict],
     query: str = "",
@@ -346,8 +405,23 @@ def enrich_and_filter(
     clean_out: list[dict] = []
     soft_rejects: list[dict] = []  # не тот тип / не одежда-обувь, но НЕ мусор и НЕ реплика
     junk_cnt = 0
+    hide_resellers = _hide_resellers()
+    # v4.4: сколько объявлений у каждого продавца в этой выдаче (3+ — перекуп с ассортиментом)
+    seller_counts: dict[str, int] = {}
+    seen_ids: set[str] = set()
+    for item in cards_in:
+        k = seller_key(item)
+        eid = f"{item.get('source')}:{item.get('external_id') or item.get('url')}"
+        if k and eid not in seen_ids:
+            seller_counts[k] = seller_counts.get(k, 0) + 1
+        seen_ids.add(eid)
     for item in cards_in:
         enrich_item(item, query)
+        reps = seller_counts.get(seller_key(item), 0)
+        if reps:
+            item["seller_listings_in_scan"] = reps
+        if reps >= RESELLER_REPEAT_MIN and (item.get("seller_type") or "") != "private":
+            item["seller_type"] = "shop"
         junk, _reason = is_junk_listing(
             item,
             extra_exclude=exclude_keywords,
@@ -371,6 +445,12 @@ def enrich_and_filter(
             junk_cnt += 1
             count_junk_reason(item.get("source") or "", "продавец в ЧС")
             continue
+        if hide_resellers:
+            rr = reseller_reason(item, reps)
+            if rr:
+                junk_cnt += 1
+                count_junk_reason(item.get("source") or "", "перекуп/магазин: " + rr)
+                continue
         if antifake:
             s1 = stage1_check(item)
             if s1["hit"]:
@@ -393,9 +473,16 @@ def enrich_and_filter(
     if not clean_out and soft_rejects:
         # v3.6: по запросу не нашлось вещей нужного типа — раньше скан возвращал пустоту.
         # Теперь отдаём ближайшие совпадения (без мусора и реплик) с пометкой relaxed_match.
+        # v4.4: только одежда/обувь — аксессуары, бельё и товары для дома в «ближайшие» больше не попадают
+        # (аксессуар — только если его и искали: «stone island сумка»)
+        want_acc = kw_in(query or "", OTHER_ACCESSORY_KEYWORDS)
+        relaxed = [it for it in soft_rejects if it.get("category") in ("clothing", "footwear") or want_acc]
         for it in soft_rejects:
+            if it not in relaxed:
+                count_junk_reason(it.get("source") or "", "не тот тип вещи / не одежда")
+        for it in relaxed:
             it["relaxed_match"] = True
-        return soft_rejects, junk_cnt
+        return relaxed, junk_cnt + len(soft_rejects) - len(relaxed)
     return clean_out, junk_cnt + len(soft_rejects)
 
 

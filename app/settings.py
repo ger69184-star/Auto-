@@ -84,6 +84,9 @@ def defaults() -> dict:
         "replica_ai_enabled": True,
         "replica_ai_strictness": "max",
         "replica_ai_drop": True,
+        # v4.4: отсев перекупов/магазинов и режим загрузки как в 4.1 (основной профиль Avito, гостевой — по желанию)
+        "hide_resellers": True,
+        "guest_mode": False,
         # v4.0: двухступенчатый парсинг, синонимы, снайпер, Telegram, размер, бюджет выкупа
         "folk_queries": True,
         "deep_fetch": True,
@@ -176,6 +179,8 @@ def _normalize(s: dict) -> dict:
     strict = str(s.get("replica_ai_strictness") or "max").strip().lower()
     s["replica_ai_strictness"] = strict if strict in ("max", "high", "normal") else "max"
     s["replica_ai_drop"] = _to_bool(s.get("replica_ai_drop", True))
+    s["hide_resellers"] = _to_bool(s.get("hide_resellers", True))
+    s["guest_mode"] = _to_bool(s.get("guest_mode", False))
     s["folk_queries"] = _to_bool(s.get("folk_queries", True))
     s["deep_fetch"] = _to_bool(s.get("deep_fetch", True))
     s["browser_block_media"] = _to_bool(s.get("browser_block_media", True))
@@ -257,7 +262,7 @@ def save_settings(data: dict) -> dict:
         "blocked_sellers", "sources_enabled", "ship_cost_avito", "ship_cost_youla", "ship_cost_meshok",
         "fat_min_profit", "fat_min_roi", "hide_high_fake",
         "pvz_cost", "packaging_cost", "season_enabled", "photo_check_scan",
-        "replica_ai_enabled", "replica_ai_strictness", "replica_ai_drop",
+        "replica_ai_enabled", "replica_ai_strictness", "replica_ai_drop", "hide_resellers", "guest_mode",
         "folk_queries", "deep_fetch", "deep_fetch_limit", "sniper_enabled", "sniper_interval_sec", "sniper_night_mode", "sniper_queries",
         "sniper_max_price", "sniper_only_delivery", "tg_enabled", "tg_token", "tg_chat_id", "tg_min_profit",
         "tg_only_green", "my_size", "my_shoe_size", "buy_budget", "my_city",

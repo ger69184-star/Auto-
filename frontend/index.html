@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Auto-Avito 4.3 — Avito · Юла · Мешок · комбайн ресейлера</title>
+  <title>Auto-Avito 4.4 — Avito · Юла · Мешок · комбайн ресейлера</title>
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
@@ -540,6 +540,13 @@
                   <div class="muted">Посмотреть отсеянное можно фильтром «🤖 ИИ → 🔴 Явные реплики»</div>
                 </div>
               </label>
+              <label class="check-card">
+                <input type="checkbox" id="set-hide-resellers" />
+                <div>
+                  <div class="check-title">🧹 Отсеивать перекупов и магазины</div>
+                  <div class="muted">Магазины Avito, «в наличии все размеры», «опт», «отправка в день заказа» и продавцы, у которых в одной выдаче 3+ объявления</div>
+                </div>
+              </label>
               <div class="field">
                 <label for="set-ai-strictness">Строгость ИИ (осознанность)</label>
                 <select id="set-ai-strictness">
@@ -683,8 +690,15 @@
                   <div class="muted">Ссылки на фото берутся из встроенного JSON выдачи — страницы открываются в 2–4 раза быстрее. Картинки грузятся только при догрузке лучших кандидатов (превью и фото-проверка). Окно «🔓 Капча / Куки» всегда с картинками</div>
                 </div>
               </label>
+              <label class="check-card">
+                <input type="checkbox" id="set-guest-mode" />
+                <div>
+                  <div class="check-title">👤 Гостевой режим: 3 пустых профиля, смена при капче (не рекомендуется)</div>
+                  <div class="muted">Выключено (по умолчанию) — как в 4.1: один «прогретый» профиль браузера и ваши куки из «🔓 Капча / Куки». Так Avito показывает капчу заметно реже</div>
+                </div>
+              </label>
               <div class="field">
-                <label>👤 Гостевой режим (без входа в аккаунт): 3 профиля, смена при капче, пауза 30 с → 2 мин → 5 мин</label>
+                <label>Состояние профилей</label>
                 <div id="guest-status" class="report-metrics"></div>
               </div>
 

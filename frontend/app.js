@@ -2397,6 +2397,8 @@ async function loadSettings() {
     document.getElementById("set-photo-check").checked = s.photo_check_scan !== false;
     document.getElementById("set-ai-enabled").checked = s.replica_ai_enabled !== false;
     document.getElementById("set-ai-drop").checked = s.replica_ai_drop !== false;
+    document.getElementById("set-hide-resellers").checked = s.hide_resellers !== false;
+    { const g = document.getElementById("set-guest-mode"); if (g) g.checked = s.guest_mode === true; }
     document.getElementById("set-ai-strictness").value = s.replica_ai_strictness || "max";
     // v4.3: профиль скорости и 👁️ зрение
     document.getElementById("set-speed-profile").value = s.speed_profile || "balanced";
@@ -2528,6 +2530,8 @@ document.getElementById("save-settings").addEventListener("click", async () => {
     photo_check_scan: document.getElementById("set-photo-check").checked,
     replica_ai_enabled: document.getElementById("set-ai-enabled").checked,
     replica_ai_drop: document.getElementById("set-ai-drop").checked,
+    hide_resellers: document.getElementById("set-hide-resellers").checked,
+    guest_mode: !!(document.getElementById("set-guest-mode") || {}).checked,
     replica_ai_strictness: document.getElementById("set-ai-strictness").value || "max",
     // v4.3
     speed_profile: document.getElementById("set-speed-profile").value || "balanced",
@@ -2622,6 +2626,12 @@ async function loadGuestStatus() {
   try {
     const sc = await api("GET", "/api/scan/status");
     const g = sc.guest || {};
+    if (g.mode === "main") {
+      const m = g.main || {};
+      box.innerHTML = `<span class="metric-pill" title="data/avito_profile + data/avito_cookies.json">🧑 Основной профиль (как в 4.1) · страниц: <b>${m.ok_pages || 0}</b> · капч: <b>${m.blocks || 0}</b></span>
+        ${m.blocks ? `<span class="metric-pill" style="color:var(--yellow)">Была капча — нажмите «🔓 Капча / Куки» и пройдите её один раз</span>` : ""}`;
+      return;
+    }
     const profs = (g.profiles || []).map((p) => {
       const state = p.cooling_sec > 0 ? `💤 остывает ${p.cooling_sec} с` : (p.name === g.current ? "▶️ активен" : "✅ готов");
       return `<span class="metric-pill" title="TLS-отпечаток ${esc(p.fingerprint)} · капч: ${p.blocks} · страниц: ${p.ok_pages}">${esc(p.name)}: ${state}</span>`;

@@ -34,6 +34,9 @@ class TmpBase(unittest.TestCase):
             patch.object(settings, "SETTINGS_PATH", base / "settings.json"),
             patch.object(config, "COOKIES_PATH", base / "cookies.json"),
             patch.object(fetcher, "COOKIES_PATH", base / "cookies.json"),
+            # v4.4: гостевой режим стал опциональным (по умолчанию — основной профиль, как в 4.1)
+            patch.object(guest_engine, "guest_mode", return_value=True),
+            patch.object(fetcher, "guest_mode", return_value=True),
         ]
         for p in self.patches:
             p.start()
@@ -256,7 +259,7 @@ class PipelineTest(TmpBase):
         self.assertEqual(avito.browser_outcomes(([], "browser", ["таймаут"]), 2), [("error", ""), ("error", "")])
         self.assertEqual(avito.browser_outcomes((["<a>"], "b", []), 2), [("ok", "<a>"), ("empty", "")])
         self.assertEqual(avito.browser_outcomes(([], "b", [], [("captcha", "")]), 2), [("captcha", ""), ("skipped", "")])
-        body = ('{"items":[{"id":4321987654,"title":"Куртка Stone Island","urlPath":"/moskva/odezhda/kurtka_4321987654",'
+        body = ('{"items":[{"id":4321987654,"title":"Куртка Stone Island","urlPath":"/moskva/odezhda_obuv_aksessuary/kurtka_4321987654",'
                 '"priceDetailed":{"value":5500},"images":[{"640x480":"https://img.avito.st/1.jpg"}]}]}')
         html = "<html><body></body></html>".replace("</body>", avito._xhr_scripts([body]) + "</body>")
         items = avito._parse_search_html(html, config.AVITO_BASE)
@@ -264,7 +267,7 @@ class PipelineTest(TmpBase):
         self.assertEqual(items[0]["price"], 5500)
         self.assertEqual(items[0]["images"], ["https://img.avito.st/1.jpg"])
         self.assertTrue(avito._has_page_data('<script>window.__initialData__ = "x"</script>', avito._DATA_MARKERS_AVITO))
-        self.assertIn("stylesheet", guest_engine.BLOCK_TYPES_SEARCH)
+        self.assertNotIn("stylesheet", guest_engine.BLOCK_TYPES_SEARCH)  # v4.4: CSS не режем (антибот)
         self.assertNotIn("image", guest_engine.BLOCK_TYPES_DEEP)
         for d in ("mc.yandex.ru", "google-analytics.com", "doubleclick.net", "adfox", "an.yandex.ru"):
             self.assertIn(d, avito.BLOCKED_TRACKER_DOMAINS)
@@ -307,10 +310,11 @@ class PriceLegitTest(unittest.TestCase):
         self.assertEqual(r["legit"]["light"], "red")
 
     def test_18_cheap_threshold(self):
-        ok = {"source": "avito", "title": "Футболка Barbour", "description": "носил", "price": 250}
+        # v4.4: порог снова 300 ₽ (как в 4.1)
+        ok = {"source": "avito", "title": "Футболка Barbour", "description": "носил", "price": 350}
         common.enrich_item(ok)
         self.assertFalse(matcher.is_junk_listing(ok)[0])
-        bad = {"source": "avito", "title": "Футболка Barbour", "description": "носил", "price": 100}
+        bad = {"source": "avito", "title": "Футболка Barbour", "description": "носил", "price": 250}
         common.enrich_item(bad)
         self.assertTrue(matcher.is_junk_listing(bad)[0])
 

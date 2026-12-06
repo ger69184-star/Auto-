@@ -18,7 +18,7 @@ import requests
 
 from app import settings
 from app.config import AVITO_BASE, COOKIES_PATH, USER_AGENT
-from app.guest_engine import POOL, GuestProfile, limiter, strip_auth_cookies
+from app.guest_engine import POOL, GuestProfile, guest_mode, limiter, strip_auth_cookies
 
 try:
     from curl_cffi import requests as cffi_requests  # type: ignore
@@ -171,7 +171,7 @@ def clear_saved_cookies() -> None:
 
 def has_saved_cookies() -> bool:
     """v4.2: есть ли гостевые куки хотя бы у одного профиля (старый avito_cookies.json больше не используется)."""
-    return any(p.load_cookies() for p in POOL.profiles)
+    return any(p.load_cookies() for p in POOL.profiles + ([POOL.main] if POOL.main else []))
 
 
 def chrome_headers(referer: str | None = None, user_agent: str | None = None) -> dict[str, str]:
@@ -284,7 +284,8 @@ def market_delay() -> None:
 
 def _create_raw_session(records: list[dict], impersonate: str | None = None):
     global _PROFILE_IDX
-    records = strip_auth_cookies(records)  # v4.2: гостевой режим — никаких авторизационных кук
+    if guest_mode():
+        records = strip_auth_cookies(records)  # гостевой режим — никаких авторизационных кук
     if HAS_CURL_CFFI:
         prof = impersonate or _IMPERSONATE_PROFILES[_PROFILE_IDX % len(_IMPERSONATE_PROFILES)]
         _PROFILE_IDX += 1
@@ -328,7 +329,7 @@ def inject_browser_cookies(cookie_list: list[dict], user_agent: str | None = Non
     чтобы HTTP-сессия этого профиля шла с теми же антибот-токенами. Авторизационные куки отбрасываются.
     """
     prof = profile or POOL.current()
-    clean = strip_auth_cookies([
+    recs = [
         {
             "name": str(c["name"]),
             "value": str(c["value"]),
@@ -337,7 +338,8 @@ def inject_browser_cookies(cookie_list: list[dict], user_agent: str | None = Non
         }
         for c in (cookie_list or [])
         if c.get("name") and c.get("value")
-    ])
+    ]
+    clean = strip_auth_cookies(recs) if guest_mode() else recs
     if not clean:
         return 0
     n = prof.save_cookies(clean)
@@ -466,6 +468,10 @@ class AvitoHttpSession:
                     continue
                 # v4.2: никаких повторов «в лоб» на том же профиле — сессию в утиль, решает оркестратор
                 self.profile.drop_session()
+                if _allow_reset_retry and self.profile.name == "main":
+                    # v4.4 (как в 4.1): основной профиль — одна повторная попытка с чистым TLS-соединением
+                    time.sleep(random.uniform(2.0, 4.0))
+                    return self.get(url, referer=AVITO_BASE + "/", timeout=timeout, _allow_reset_retry=False)
                 raise BlockedError(
                     f"Avito включил антибот-защиту (HTTP {code}, гостевой профиль {self.profile.name})",
                     status_code=code if code != 200 else 429,

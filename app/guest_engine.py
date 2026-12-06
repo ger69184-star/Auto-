@@ -59,14 +59,17 @@ FINGERPRINTS: tuple[tuple[str, str], ...] = (
 VIEWPORTS = ({"width": 1366, "height": 840}, {"width": 1536, "height": 864}, {"width": 1440, "height": 900})
 
 # Авторизационные куки Avito/Юлы/Мешка — в гостевом режиме НИКОГДА не сохраняем и не отправляем
+# v4.4: список сужен — «sx», «ssid», «token», «user_id» Avito ставит и гостям (антибот-сессия); их вырезание
+# делало каждый запрос «новым посетителем» и резко увеличивало число капч
 _AUTH_COOKIE_RE = re.compile(
-    r"^(?:sessid|sessid_\w+|auth|auth_\w+|sx|ssid|refresh_token|access_token|token|jwt|remember\w*|"
-    r"avito_auth\w*|_ym_auth\w*|user_?id|uid_token|youla_auth\w*|meshok_auth\w*|PHPSESSID_auth)$",
+    r"^(?:sessid|sessid_\w+|auth|auth_\w+|refresh_token|access_token|remember\w*|"
+    r"avito_auth\w*|_ym_auth\w*|uid_token|youla_auth\w*|meshok_auth\w*|PHPSESSID_auth)$",
     re.IGNORECASE,
 )
 
 # Что режем на 1-й ступени (выдача) и что — при догрузке кандидатов (картинки нужны для превью и фото-проверки)
-BLOCK_TYPES_SEARCH = frozenset({"image", "media", "font", "stylesheet"})
+# v4.4: стили больше не режем — страница без CSS выглядит для антибота как скрейпер (как в 4.1: только картинки/видео/шрифты)
+BLOCK_TYPES_SEARCH = frozenset({"image", "media", "font"})
 BLOCK_TYPES_DEEP = frozenset({"media", "font"})
 BLOCKED_AD_DOMAINS = (
     "mc.yandex.ru", "an.yandex.ru", "yandex.ru/ads", "adfox", "ads.adfox.ru", "google-analytics.com",
@@ -80,6 +83,17 @@ XHR_ITEM_URL_RE = re.compile(
     r"/web/\d+/catalog|api\.youla\.ru|/graphql|/api/v\d+/(?:items|search|products)|meshok\.net/(?:api|ajax))",
     re.IGNORECASE,
 )
+
+
+def guest_mode() -> bool:
+    """
+    v4.4: гостевой режим (3 профиля, ротация, без авторизационных кук) — по желанию. По умолчанию — основной профиль
+    как в 4.1: data/avito_profile + data/avito_cookies.json, где один раз пройдена капча; куки не вырезаются.
+    """
+    try:
+        return bool(speed_cfg().get("guest_mode", False))
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def is_auth_cookie(name: str) -> bool:
@@ -250,10 +264,74 @@ class GuestProfile:
                 "fingerprint": self.impersonate, "last_reason": self.last_reason}
 
 
+class MainProfile(GuestProfile):
+    """
+    v4.4: основной профиль Avito (как в 4.1) — data/avito_profile и data/avito_cookies.json. Здесь копятся куки
+    и пройденная капча, поэтому Avito реже показывает проверку. Куки не вырезаются, профиль не «остывает».
+    """
+
+    def __init__(self):
+        super().__init__(0)
+        self.name = "main"
+        self.impersonate = "chrome131"
+        from app import config
+
+        self.user_agent = config.USER_AGENT
+        self.viewport = {"width": 1366, "height": 840}
+
+    @property
+    def root(self) -> Path:
+        return Path(settings.SETTINGS_PATH).parent
+
+    @property
+    def browser_dir(self) -> Path:
+        from app import config
+
+        return Path(config.BROWSER_PROFILE_DIR)
+
+    @property
+    def cookies_path(self) -> Path:
+        from app import config
+
+        return Path(config.COOKIES_PATH)
+
+    def load_cookies(self) -> list[dict]:
+        try:
+            data = json.loads(self.cookies_path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            return []
+        recs = data.get("cookie_records") if isinstance(data, dict) else None
+        if isinstance(recs, list):
+            return [{"name": str(r["name"]), "value": str(r["value"]), "domain": str(r.get("domain") or ".avito.ru"),
+                     "path": str(r.get("path") or "/")} for r in recs
+                    if isinstance(r, dict) and r.get("name") and r.get("value") is not None]
+        flat = data.get("cookies") if isinstance(data, dict) else None
+        if isinstance(flat, dict):
+            return [{"name": str(k), "value": str(v), "domain": ".avito.ru", "path": "/"} for k, v in flat.items()]
+        return []
+
+    def save_cookies(self, records: list[dict]) -> int:
+        merged: dict[tuple[str, str, str], dict] = {}
+        for r in self.load_cookies() + list(records or []):
+            if not r.get("name") or r.get("value") is None:
+                continue
+            key = (str(r["name"]), str(r.get("domain") or ".avito.ru"), str(r.get("path") or "/"))
+            merged[key] = {"name": key[0], "value": str(r["value"]), "domain": key[1], "path": key[2]}
+        try:
+            self.cookies_path.parent.mkdir(parents=True, exist_ok=True)
+            self.cookies_path.write_text(json.dumps({
+                "user_agent": self.user_agent, "updated_at": int(time.time()), "cookie_records": list(merged.values()),
+            }, ensure_ascii=False, indent=1), encoding="utf-8")
+        except Exception as e:  # noqa: BLE001
+            log.debug("не сохранились куки основного профиля: %s", e)
+        return len(merged)
+
+
 class GuestPool:
     """Пул гостевых профилей + Circuit Breaker площадки (уровень паузы растёт с каждым блоком подряд)."""
 
-    def __init__(self, size: int = POOL_SIZE, root: Path | None = None):
+    def __init__(self, size: int = POOL_SIZE, root: Path | None = None, main: bool = False):
+        self.main = MainProfile() if main else None
         self.profiles = [GuestProfile(i, root) for i in range(size)]
         self._cur = 0
         self._lock = threading.RLock()
@@ -265,7 +343,12 @@ class GuestPool:
         if self.level and now - self.last_block_ts > LEVEL_DECAY_SEC:
             self.level = 0
 
+    def use_main(self) -> bool:
+        return self.main is not None and not guest_mode()
+
     def current(self) -> GuestProfile:
+        if self.use_main():
+            return self.main  # type: ignore[return-value]
         with self._lock:
             now = time.time()
             self._decay(now)
@@ -279,6 +362,8 @@ class GuestPool:
 
     def for_worker(self, k: int) -> GuestProfile:
         """k-й свободный профиль, начиная с текущего (у параллельных HTTP-потоков — разные личности)."""
+        if self.use_main():
+            return self.main  # type: ignore[return-value]
         with self._lock:
             now = time.time()
             avail = [self.profiles[(self._cur + j) % len(self.profiles)] for j in range(len(self.profiles))]
@@ -287,6 +372,12 @@ class GuestPool:
 
     def report_block(self, profile: GuestProfile, reason: str = "капча") -> float:
         """Профиль поймал капчу/тихий блок: «остывает», пул переключается на следующий. Возвращает паузу (с)."""
+        if profile is self.main:
+            # основной профиль не «остывает» и не переключается: как в 4.1 — пройдите капчу кнопкой «🔓 Капча / Куки»
+            profile.blocks += 1
+            profile.last_reason = reason
+            profile.drop_session()
+            return 0.0
         with self._lock:
             now = time.time()
             self._decay(now)
@@ -312,12 +403,14 @@ class GuestPool:
 
     def breaker_open(self, now: float | None = None) -> float:
         """>0 — все профили «остывают» (площадка на паузе), секунд до первого свободного."""
+        if self.use_main():
+            return 0.0
         now = now or time.time()
         return min(p.cooling(now) for p in self.profiles)
 
     def reset(self, clear_cookies: bool = False) -> None:
         with self._lock:
-            for p in self.profiles:
+            for p in self.profiles + ([self.main] if self.main else []):
                 p.cooldown_until = 0.0
                 p.drop_session()
                 if clear_cookies:
@@ -329,10 +422,12 @@ class GuestPool:
         return {
             "current": self.current().name, "level": self.level, "breaker_open_sec": int(self.breaker_open(now)),
             "rotations": self.rotations, "profiles": [p.status(now) for p in self.profiles],
+            "mode": "main" if self.use_main() else "guest",
+            "main": self.main.status(now) if self.main else None,
         }
 
 
-POOL = GuestPool()
+POOL = GuestPool(main=True)
 # Юла и Мешок: отдельные «предохранители» (паузы/остывание), гостевые куки им не нужны
 _MARKET_POOLS: dict[str, GuestPool] = {}
 
@@ -364,7 +459,9 @@ class SiteLimiter:
         self._next: dict[int, float] = {}  # поток → когда ему можно следующий запрос
 
     def max_slots(self) -> int:
-        """Профиль «Бережный» — 1 поток, остальные — 2 (но не больше slots)."""
+        """Профиль «Бережный» — 1 поток, остальные — 2 (но не больше slots). Avito на основном профиле — 1 поток, как в 4.1."""
+        if self.site == "avito" and POOL.use_main():
+            return 1
         return max(1, min(self.slots, parallel_limit()))
 
     @contextmanager

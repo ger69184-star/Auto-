@@ -360,6 +360,37 @@ TITLE_JUNK_RE = re.compile(
     re.IGNORECASE,
 )
 
+# v4.4: не одежда и не обувь — носки, бельё, колготки, домашний текстиль, парфюм, чехлы, игрушки.
+# Мусор, если это ГЛАВНОЕ слово заголовка (стоит раньше любого слова одежды/обуви: «Худи + носки в подарок» — не мусор).
+NON_CLOTHING_TITLE_RE = re.compile(
+    r"(?<![а-яa-z])(?:носк(?:и|ов|ам|ами)?|носоч\w*|подследник\w*|гольф(?:ы|ов)|колготк\w*|чулк\w*|socks?|"
+    r"трусы|трусик\w*|боксер(?:ы|ов|ки)|брифы|стринг\w*|бюстгальтер\w*|лифчик\w*|бра(?![а-я])|underwear|boxers?|briefs|"
+    r"нижн\w+\s+бель\w*|термобель\w*|"
+    r"постел\w*|кпб|наволоч\w*|пододеял\w*|простын\w*|покрывал\w*|плед\w*|одеял\w*|подушк\w*|полотенц\w*|"
+    r"наматрас\w*|штор\w*|ковр\w*|ковёр|ковер|скатерт\w*|bedding|blanket|towel|pillow|"
+    r"парфюм\w*|духи|туалетн\w+\s+вод\w*|одеколон\w*|perfume|"
+    r"чехол|чехл\w*|кружк\w*|игрушк\w*|брелок\w*|наклейк\w*|значок|значки|магнит\w*)(?![а-яa-z])",
+    re.IGNORECASE,
+)
+_CLOTHING_WORD_RE = None  # компилируется лениво из CLOTHING_KEYWORDS + FOOTWEAR_KEYWORDS
+
+
+def non_clothing_title(title: str) -> str:
+    """Возвращает найденное «не одежда» слово, если оно — главное в заголовке, иначе ''."""
+    global _CLOTHING_WORD_RE
+    t = _norm(title)
+    m = NON_CLOTHING_TITLE_RE.search(t)
+    if not m:
+        return ""
+    if _CLOTHING_WORD_RE is None:
+        words = sorted({k.strip() for k in (*CLOTHING_KEYWORDS, *FOOTWEAR_KEYWORDS) if len(k.strip()) >= 3}, key=len, reverse=True)
+        _CLOTHING_WORD_RE = re.compile("|".join(re.escape(w) for w in words))
+    c = _CLOTHING_WORD_RE.search(t)
+    if c and c.start() < m.start():
+        return ""
+    return m.group(0)
+
+
 _SIZE_RANGE_RE = re.compile(r"(размер[ыа]?|размеры)\s*[:\-]?\s*(\d{2})(?:[.,]5)?\s*[-–—/]\s*(\d{2})(?:[.,]5)?")
 _SIZE_LIST_RE = re.compile(
     r"размер(?:ы|ов)?\s*[:\-]?\s*(?:(?:xxs|xs|s|m|l|xl|xxl|2xl|3xl|\d{2}(?:[.,]5)?)\s*[,;/]\s*){3,}"
@@ -495,6 +526,16 @@ SHOP_TEXT_MARKERS = (
     "шоурум", "showroom", "бутик", "в наличии все", "оптов", "аутлет", "outlet",
     "поступление", "новая коллекция в наличии", "работаем с", "гарантия качества",
     "подписывайтесь", "наш профиль", "наш ассортимент", "заходите в профиль",
+    # v4.4: типовые фразы перекупов / дропшипперов
+    "есть все размеры", "любые размеры", "любой размер", "размеры в наличии", "размеры уточняйте", "наличие размеров",
+    "уточняйте наличие", "наличие уточняйте", "актуальное наличие", "уточняйте размер", "напишите размер",
+    "пишите размер", "какой размер нужен", "отправка в день заказа", "отправка в день оплаты",
+    "отправим в день", "отправляем в день", "отправка ежедневно", "отправляем ежедневно", "доставка по рф",
+    "доставка по всей рф", "доставка по всей россии и снг", "оптом", "опт и розница", "оптовым", "дропшип",
+    "больше товаров в профиле", "больше моделей в профиле", "другие модели в профиле", "смотрите другие объявления",
+    "смотрите мои другие", "ещё больше в профиле", "еще больше в профиле", "весь ассортимент", "много моделей",
+    "много цветов", "в разных цветах", "все цвета", "под заказ", "на заказ", "наш склад", "со склада",
+    "магазин на авито", "отзывы о магазине", "постоянным покупателям", "скидка при покупке от",
 )
 SHOP_NAME_MARKERS = (
     "shop", "store", "магазин", "бутик", "outlet", "аутлет", "showroom", "шоурум",
@@ -1560,11 +1601,11 @@ def evaluate_resale_economics(
 # ---------------------------------------------------------------------------
 # Продавец, клоны, риск подделки
 # ---------------------------------------------------------------------------
-def detect_seller_type(text: str, seller: str = "") -> str:
+def detect_seller_type(text: str, seller: str = "", is_shop: bool = False) -> str:
     """'shop' — магазин/перекуп с ассортиментом, 'private' — личный гардероб, '' — неизвестно."""
     t = _norm(text)
     s = " " + _norm(seller) + " "
-    if any(m in s for m in SHOP_NAME_MARKERS) or any(m in t for m in SHOP_TEXT_MARKERS):
+    if is_shop or any(m in s for m in SHOP_NAME_MARKERS) or any(m in t for m in SHOP_TEXT_MARKERS):
         return "shop"
     if any(m in t for m in PRIVATE_WARDROBE_MARKERS):
         return "private"
@@ -1615,7 +1656,8 @@ def assess_authenticity(listing: dict, econ: dict | None = None, brand: str = ""
     # v4.2: цена — СЛАБАЯ улика. Дёшево ≠ подделка: незнающие продавцы, разбор шкафа, срочная продажа —
     # это и есть «жир». Штраф за цену маленький, а у ношеной вещи / частника / домашних фото — вдвое меньше;
     # сама по себе цена больше никогда не даёт 🔴 и «высокий риск».
-    seller_type = listing.get("seller_type") or detect_seller_type(f"{title} {desc}", listing.get("seller") or "")
+    seller_type = listing.get("seller_type") or detect_seller_type(
+        f"{title} {desc}", listing.get("seller") or "", bool(listing.get("seller_is_shop")))
     catalog = _to_int_or_none(listing.get("catalog_photo"))
     cheap_soft = (
         seller_type == "private"
@@ -2107,17 +2149,20 @@ def is_junk_listing(
             if b and (b == seller or (len(b) >= 4 and b in seller)):
                 return True, f"продавец в ЧС ({bs})"
 
-    if price is None or price < 200:
+    if price is None or price < 300:
         # Аукционы «от 1 рубля» на Мешке — не мусор, если это не фейковая цена фиксированного лота
-        # v4.2: порог 300 → 200 ₽ — дешёвые футболки/поло за 200–300 ₽ это находки, а не «договорная цена»
+        # v4.4: порог снова 300 ₽ (как в 4.1) — на 200–300 ₽ в выдаче в основном носки, бельё и мелочёвка
         if not (listing.get("deal_type") == "auction" and price and price >= 1):
-            return True, "фейковая/договорная цена (< 200 ₽)"
+            return True, "фейковая/договорная цена (< 300 ₽)"
     if price and price > 600_000:
         return True, "аномальная цена"
 
     title_norm = _norm(title)
     if TITLE_JUNK_RE.search(title_norm):
         return True, "упаковка/фурнитура/скупка"
+    nc = non_clothing_title(title)
+    if nc:
+        return True, f"не одежда ({nc})"
 
     cleaned_text = _strip_safe_negations(_norm(f"{title} {strip_comparison_mentions(desc)}"))
 
