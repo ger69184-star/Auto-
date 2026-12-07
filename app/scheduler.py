@@ -8,7 +8,7 @@ import re
 import time
 from datetime import datetime, timezone
 
-from app import blacklist, credibility, db, fetcher, guest_engine, hunter, settings, telegram, vision, vision_ai, vision_local
+from app import blacklist, credibility, db, fetcher, guest_engine, hunter, peak_time, settings, telegram, vision, vision_ai, vision_local
 from app.common import count_unreliable, count_junk_reason, deep_reseller_reason, stage1_reset, stage1_snapshot, unreliable_snapshot
 from app.avito import reset_all_engines
 from app.config import HIGH_FAKE_RISK_BRANDS, SOURCES, resolve_scan_sources
@@ -49,6 +49,11 @@ STATE = {
     "sniper_last_error": "",
     "sniper_next_sec": 0,
     "sniper_night": False,
+    "sniper_phase": "",
+    "sniper_phase_label": "",
+    "blind_last_at": None,
+    "blind_last_found": 0,
+    "blind_last_error": "",
 }
 
 
@@ -252,7 +257,10 @@ def store_items_for_filter(
     replicas = 0
     comm = float(cfg.get("commission_pct", 7.0) or 7.0)
     pipe = {"banned": 0, "photo_dupes": 0, "deep_fetched": 0, "candidates": 0, "trust_red": 0, "resellers": 0,
-            "notified": 0, "vision_checked": 0, "vision_ai_queued": 0, "unreliable": 0, "few_photos": 0}
+            "notified": 0, "vision_checked": 0, "vision_ai_queued": 0, "unreliable": 0, "few_photos": 0,
+            "price_drops": 0, "drop_notified": 0, "blind_found": 0}
+    drop_pct = cfg.get("price_drop_pct", db.DEFAULT_DROP_PCT)
+    drop_ids: list[int] = []
     cred_on = bool(cfg.get("cred_enabled", True))
     stored_rows: list[dict] = []
 
@@ -348,11 +356,24 @@ def store_items_for_filter(
                 count_junk_reason(raw.get("source") or "", credibility.short(cr))
                 count_unreliable(cr)
                 continue
+        if raw.get("blind_find"):
+            # v5.3 👁 Слепая охота: вещь без бренда, которую vision-модель признала архивом / люксом / редким стритвиром
+            bf = raw["blind_find"]
+            guess = (bf.get("guess") or "дизайнерская вещь")[:80]
+            raw["hunter"] = {**(raw.get("hunter") or {}), "blind": guess}
+            score = min(100, score + 10)
+            reasons = [f"👁 Находка ИИ: {guess}"] + [r for r in reasons if not str(r).startswith("👁 Находка ИИ")]
+            pipe["blind_found"] += 1
         raw["score"] = score
         raw["reasons"] = reasons
         raw["filter_id"] = fid
+        raw["drop_threshold_pct"] = drop_pct
         lid, is_new = db.upsert_listing(raw)
         stored += 1
+        if raw.get("price_drop_event"):
+            # v5.3 📉 цена упала на ≥ порог: прибыль/ROI уже пересчитаны по новой цене, лот поднимается наверх ленты
+            drop_ids.append(lid)
+            pipe["price_drops"] += 1
         if raw.get("trust_level") == "red":
             pipe["trust_red"] += 1  # v5.1: раньше счётчик объявлялся, но никогда не увеличивался
         stored_rows.append({**raw, "id": lid})
@@ -412,6 +433,15 @@ def store_items_for_filter(
             except Exception as e:  # noqa: BLE001
                 log.info("Telegram ⚡: %s", e)
 
+    if drop_ids and cfg.get("tg_enabled") and cfg.get("price_drop_tg", True):
+        # v5.3 📉 алерт о снижении — даже если лот раньше был выше коридора цены / порога прибыли
+        try:
+            n = telegram.notify_price_drop(drop_ids, cfg)
+            pipe["drop_notified"] += n
+            pipe["notified"] += n
+        except Exception as e:  # noqa: BLE001
+            log.info("Telegram 📉: %s", e)
+
     if new_ids and cfg.get("tg_enabled"):
         try:
             pipe["notified"] += telegram.notify_new(new_ids, cfg)
@@ -453,6 +483,10 @@ def pipeline_report(replicas: int) -> dict:
         "notified": int(LAST_PIPELINE.get("notified") or 0),
         "vision_checked": int(LAST_PIPELINE.get("vision_checked") or 0),
         "vision_ai_queued": int(LAST_PIPELINE.get("vision_ai_queued") or 0),
+        # v5.3: 📉 подешевевшие на ≥ порог (и сколько из них ушло в Telegram), 👁 находки «Слепой охоты»
+        "price_drops": int(LAST_PIPELINE.get("price_drops") or 0),
+        "drop_notified": int(LAST_PIPELINE.get("drop_notified") or 0),
+        "blind_found": int(LAST_PIPELINE.get("blind_found") or 0),
         # v5.2: 🧾 недостоверные (по выдаче + после догрузки), из них «меньше N фото», разбивка по причинам
         "unreliable": unreliable_total(),
         "few_photos": int(unreliable_snapshot().get("few_photos", 0)),
@@ -501,7 +535,8 @@ async def run_manual_scan(params: dict) -> dict:
     STATE["started_ts"] = time.time()
     pipeline_reset()
     names = ", ".join(SOURCES[s]["label"] for s in sources)
-    _set_progress(0, 1, f"{'🔥 Весь жир' if mode == 'fat' else 'Скан'}: подготовка запросов ({names})…")
+    title = {"fat": "🔥 Весь жир", "archive": "💎 Архив и Люкс"}.get(mode, "Скан")
+    _set_progress(0, 1, f"{title}: подготовка запросов ({names})…")
     try:
         res = await asyncio.wait_for(
             asyncio.to_thread(scan_marketplaces, params, sources, mode, _set_progress),
@@ -511,7 +546,8 @@ async def run_manual_scan(params: dict) -> dict:
         STATE["progress_label"] = "Оценка состояния, подделок, маржи и сохранение в базу…"
         virtual_filter = {
             "id": None,
-            "brands": params.get("query", "") if mode != "fat" else "",
+            # 💎 Архив и Люкс: бренд по пулу и «народные» запросы без бренда не штрафуются за «не тот бренд»
+            "brands": params.get("query", "") if mode not in ("fat", "archive") else "",
             "exclude_keywords": params.get("exclude_keywords", ""),
             "item_type": params.get("item_type", "both"),
             "min_price": params.get("min_price"),
@@ -582,6 +618,7 @@ async def run_manual_scan(params: dict) -> dict:
         return {
             "skipped": False,
             "mode": mode,
+            "query_used": res.get("query_used") or "",
             "raw_found": res["raw_found"],
             "junk_filtered": total_junk,
             "stored": stored,
@@ -852,16 +889,97 @@ async def run_sniper_once(cfg: dict | None = None) -> dict:
         STATE["progress_label"] = "Готово"
 
 
+BLIND_TIMEOUT_SEC = 420.0  # скан выдачи ~1 мин + до 8 vision-запросов по 10–40 с
+
+
+async def run_blind_hunt(cfg: dict | None = None) -> dict:
+    """
+    v5.3 👁 Слепая охота: широкие запросы без бренда → Avito «сначала новые» (s=104), потолок 6000 ₽ → вещи без
+    бренда с ≥ 2 фото смотрит vision-модель → «ДА» сохраняется в ленту с бейджем «👁 Находка ИИ».
+    """
+    from app import blind_hunt
+
+    cfg = cfg or settings.load_settings()
+    if not vision_ai.configured(cfg):
+        return {"skipped": True, "message": "Для «Слепой охоты» нужна vision-модель: Настройки → 👁️ ИИ-зрение "
+                                            "(Ollama qwen3-vl:8b или OpenAI-совместимый сервер)"}
+    if _check_stuck_running():
+        return {"skipped": True, "message": "Идёт другой скан — подождите пару секунд."}
+    qs = blind_hunt.queries(cfg)
+    cap = blind_hunt.max_price(cfg)
+    STATE["running"] = True
+    STATE["started_ts"] = time.time()
+    pipeline_reset()
+    _set_progress(0, 1, f"👁 Слепая охота: {', '.join(qs)} (≤ {cap} ₽, сначала новые)")
+    fetcher.set_scan_deadline(time.time() + 150)
+    try:
+        from app.avito import scan_avito_pipeline
+
+        res = await asyncio.wait_for(asyncio.to_thread(
+            scan_avito_pipeline,
+            query=", ".join(qs), item_type="both", region=cfg.get("region") or "all", pages=1, sort_avito="date",
+            max_price=cap, only_delivery=False, expand_cyrillic=False, folk=False, on_progress=_set_progress,
+            mode="sniper",
+        ), timeout=180)
+        fetcher.clear_scan_deadline()
+        cands = blind_hunt.candidates(res.get("items") or [], cfg, int(cfg.get("blind_vision_limit") or 8))
+        found, vstats = await asyncio.wait_for(
+            asyncio.to_thread(blind_hunt.judge, cands, cfg, _set_progress), timeout=BLIND_TIMEOUT_SEC - 180)
+        STATE["progress_label"] = "👁 Слепая охота: сохранение находок…"
+        vf = {"id": None, "brands": "", "item_type": "both", "max_price": cap, "condition": "any"}
+        stored, new_cnt, c_cnt, fw_cnt, fat_cnt, by_src, replicas = await asyncio.to_thread(store_items_for_filter, found, vf)
+        STATE.update({"blind_last_at": _now_str(), "blind_last_found": stored, "blind_last_error": vstats.get("last_error") or ""})
+        warnings = list(res.get("warnings") or [])
+        if vstats.get("errors"):
+            warnings.append(f"ИИ-зрение: {vstats['errors']} ошибок — {vstats.get('last_error') or ''}".strip())
+        await asyncio.to_thread(db.add_scan_log, {
+            "mode": "blind", "query_label": "👁 " + ", ".join(qs), "engine": res.get("engine") or "",
+            "raw_found": res.get("raw_found") or 0, "junk_filtered": res.get("junk_filtered") or 0, "stored": stored,
+            "clothing_count": c_cnt, "footwear_count": fw_cnt, "fat_count": fat_cnt, "sources": "avito",
+            "blocked": bool(res.get("blocked")), "warning_text": "; ".join(warnings),
+            "hunter_stats": f"👁 спрошено {vstats['asked']}, ДА {vstats['yes']}",
+        })
+        return {"skipped": False, "mode": "blind", "queries": qs, "max_price": cap, "raw_found": res.get("raw_found") or 0,
+                "candidates": len(cands), "asked": vstats["asked"], "yes": vstats["yes"], "stored": stored,
+                "newly_added": new_cnt, "replicas_filtered": replicas, "warnings": warnings,
+                "blocked": bool(res.get("blocked")), "pipeline": pipeline_report(replicas), "by_source": by_src}
+    except asyncio.TimeoutError:
+        reset_all_engines(clear_cookies=False)
+        STATE["blind_last_error"] = "таймаут"
+        return {"skipped": False, "error": "timeout", "message": "Слепая охота не уложилась во время — попробуйте ещё раз"}
+    except Exception as e:  # noqa: BLE001
+        log.info("Слепая охота: %s", e)
+        STATE["blind_last_error"] = str(e)[:200]
+        return {"skipped": False, "error": str(e)[:200], "message": f"Слепая охота: {str(e)[:160]}"}
+    finally:
+        fetcher.clear_scan_deadline()
+        STATE["running"] = False
+        STATE["progress_pct"] = 100
+        STATE["progress_label"] = "Готово"
+
+
 async def _loop() -> None:
     """
     Фоновый планировщик v4.0:
-      🎯 снайпер — каждые 30–60 с (sniper_enabled, sniper_interval_sec);
-      🧹 пылесос — все фильтры, все площадки, глубокие страницы, каждые 10–15 мин (auto_scan, scan_interval_min).
+      🎯 снайпер — каждые 30–60 с (sniper_enabled, sniper_interval_sec); v5.3 — 🔥 пик-тайм;
+      🧹 пылесос — все фильтры, все площадки, глубокие страницы, каждые 10–15 мин (auto_scan, scan_interval_min);
+      👁 слепая охота — раз в blind_interval_min минут (blind_hunt_enabled + настроенное ИИ-зрение).
     """
     while True:
         await asyncio.sleep(5)
         cfg = settings.load_settings()
         now_ts = asyncio.get_running_loop().time()
+        if cfg.get("blind_hunt_enabled") and vision_ai.configured(cfg) and not STATE["running"]:
+            last_b = getattr(_loop, "_last_blind_ts", None)
+            if last_b is None:
+                _loop._last_blind_ts = now_ts  # type: ignore[attr-defined]  # первый прогон — через интервал
+            elif now_ts - last_b >= max(10, int(cfg.get("blind_interval_min") or 30)) * 60:
+                _loop._last_blind_ts = now_ts  # type: ignore[attr-defined]
+                try:
+                    await run_blind_hunt(cfg)
+                except Exception as e:  # noqa: BLE001
+                    log.info("Слепая охота пропущена: %s", e)
+                continue
         if cfg.get("auto_scan"):
             interval_sec = max(120, int(cfg.get("scan_interval_min", 15)) * 60)
             last_ts = getattr(_loop, "_last_auto_ts", 0.0)
@@ -874,14 +992,23 @@ async def _loop() -> None:
                 continue
         if cfg.get("sniper_enabled"):
             # v4.2: интервал со случайным разбросом; ночью (00:00–08:00) — 240–420 с, чтобы не светиться
-            interval = getattr(_loop, "_sniper_interval", 0) or guest_engine.sniper_interval(cfg)
+            # v5.3 🔥 пик-тайм: Пт 16:00 – Вс 23:59 — 30–45 с, будни днём — 180–300 с (меньше капч)
+            interval = getattr(_loop, "_sniper_interval", 0) or peak_time.sniper_interval(cfg)
+            ph = peak_time.phase(cfg)
+            if ph != getattr(_loop, "_sniper_phase", ph):
+                interval = min(interval, peak_time.sniper_interval(cfg))  # начался пик — не досиживаем «будничную» паузу
+            _loop._sniper_phase = ph  # type: ignore[attr-defined]
             last_s = getattr(_loop, "_last_sniper_ts", 0.0)
             if now_ts - last_s >= interval and not STATE["running"]:
                 _loop._last_sniper_ts = now_ts  # type: ignore[attr-defined]
-                _loop._sniper_interval = guest_engine.sniper_interval(cfg)  # type: ignore[attr-defined]
+                _loop._sniper_interval = peak_time.sniper_interval(cfg)  # type: ignore[attr-defined]
                 STATE["sniper_next_sec"] = int(_loop._sniper_interval)  # type: ignore[attr-defined]
-                STATE["sniper_night"] = guest_engine.is_night()
+                STATE["sniper_night"] = ph == "night"
+                STATE["sniper_phase"] = ph
+                STATE["sniper_phase_label"] = peak_time.PHASE_LABELS.get(ph, "")
                 await run_sniper_once(cfg)
+            else:
+                _loop._sniper_interval = interval  # type: ignore[attr-defined]
 
 
 def start() -> asyncio.Task:

@@ -229,7 +229,8 @@ async function refreshCounters() {
     if (sc.running) {
       side.textContent = `⏳ ${sc.progress_label || "Сканирование…"}`;
     } else if (appSettings.sniper_enabled && sc.sniper_last_at) {
-      side.textContent = `🎯${sc.sniper_night ? "🌙" : ""} Снайпер: ${sc.sniper_last_at.slice(11, 19)} · новых +${sc.sniper_last_new || 0}${sc.sniper_next_sec ? ` · след. через ~${sc.sniper_next_sec} с` : ""}${sc.sniper_last_error ? " · ⚠️ " + sc.sniper_last_error : ""}`;
+      side.title = sc.sniper_phase_label || "";
+      side.textContent = `🎯${sc.sniper_night ? "🌙" : sc.sniper_phase === "peak" ? "🔥" : ""} Снайпер: ${sc.sniper_last_at.slice(11, 19)} · новых +${sc.sniper_last_new || 0}${sc.sniper_next_sec ? ` · след. через ~${sc.sniper_next_sec} с` : ""}${sc.sniper_last_error ? " · ⚠️ " + sc.sniper_last_error : ""}`;
     } else if (sc.last_scan_at) {
       const eng = sc.last_engine && sc.last_engine.includes("browser") ? "Браузер" : "Chrome TLS";
       const fatTxt = sc.last_fat ? ` · 🔥 ${sc.last_fat}` : "";
@@ -289,7 +290,7 @@ function aiBoxHtml(l) {
   const reasons = (a.reasons || []).map((r) =>
     `<li class="${r.weight > 0 ? "neg" : "pos"}"><span class="w">${r.weight > 0 ? "+" : ""}${r.weight}</span> ${esc(r.text)}</li>`).join("");
   const checklist = (a.checklist || []).map((c) => `<li>${esc(c)}</li>`).join("");
-  const strictLbl = { max: "максимальная", high: "высокая", normal: "обычная" }[a.strictness] || a.strictness;
+  const strictLbl = { max: "максимальная", high: "высокая", hunter: "⚖️ охотник", normal: "обычная" }[a.strictness] || a.strictness;
   return `<div class="ai-box ai-${esc(a.verdict)}">
     <div class="ai-head">
       <b>🤖 ИИ-проверка оригинальности: ${esc(a.label)}</b>
@@ -479,6 +480,7 @@ function hunterBadgesHtml(l) {
   if (h.instant) b.push(`<span class="nuance-badge hk-instant" title="Цена ${fmtPrice(l.price)} + доставка ${fmtPrice(h.ship || 0)} = ${fmtPrice(h.total || l.price)} · нижняя граница рынка (средняя ${h.floor_n || 5} самых дешёвых${h.floor_kind ? ", " + esc(h.floor_kind) : ""}): ${fmtPrice(h.floor)} — после комиссии дешевле на ${pct(h.discount)}%">⚡ Мгновенный выкуп −${pct(h.discount)}%</span>`);
   if (h.gem) b.push(`<span class="nuance-badge hk-gem" title="Hidden Gem: бренд написан как ${esc(h.gem)} — такие лоты видят немногие">💎 ${esc(h.gem)}</span>`);
   if (h.arbitrage) b.push(`<span class="nuance-badge hk-arb" title="Межсезонный арбитраж: несезонная вещь со скидкой ≥ 55 % к рынку. Не смешивается с «Жиром»: купить сейчас, продать в сезон">❄ Арбитраж</span>`);
+  if (h.blind) b.push(`<span class="nuance-badge hk-blind" title="Слепая охота: бренд в объявлении не указан, vision-модель по крою, фурнитуре и биркам считает вещь архивом/люксом/редким стритвиром. Догадка: ${esc(h.blind)}. Проверьте бирки сами!">👁 Находка ИИ: ${esc(String(h.blind).slice(0, 40))}</span>`);
   if (h.household) b.push(`<span class="nuance-badge hk-good" title="В профиле бытовые вещи и 1–2 брендовые: гарантированный частник">🏠 Бытовой профиль</span>`);
   if (h.uninformed) b.push(`<span class="nuance-badge hk-good" title="Признак незнающего продавца: ${esc(h.uninformed)}">🙈 Частник</span>`);
   if (h.sliv) b.push(`<span class="nuance-badge hk-good" title="Короткое описание, мало фото и низкая цена: похоже на слив">🧾 Слив</span>`);
@@ -519,7 +521,7 @@ function cardHtml(l) {
   const condBadge = `<span class="cond-pill cond-${esc(condGrade)} ${l.condition_estimated ? "is-estimated" : ""}" title="Авто-оценка состояния: ${esc(condTip)}">${esc(condShort)}</span>`;
 
   const drop = l.price_drop > 0
-    ? `<span class="drop-badge" title="Старая цена: ${fmtPrice(l.prev_price)}">📉 −${l.price_drop_pct}%</span>`
+    ? `<span class="drop-badge${l.price_drop_fresh ? " drop-fresh" : ""}" title="Старая цена: ${fmtPrice(l.prev_price)}${l.initial_price && l.initial_price > l.prev_price ? ` · первая цена ${fmtPrice(l.initial_price)} (всего −${l.price_drop_total_pct}%)` : ""}${l.price_drop_fresh ? " · подешевел недавно — поднят наверх ленты" : ""}">📉 −${l.price_drop_pct}%</span>`
     : "";
   const localBadge = l.local_pickup
     ? `<span class="drop-badge" title="Лот в вашем городе (Настройки → Мой город): забираете сами, доставка до ПВЗ не учитывается">🏠 Мой город</span>`
@@ -1200,6 +1202,43 @@ document.addEventListener("keydown", (e) => {
 });
 
 // ---------- Ручной скан Avito, сброс сессии и живой прогресс ----------
+// v5.3: 💎 Архив и Люкс — скан строго по пулу (поле запроса не используется), 👁 Слепая охота
+document.getElementById("archlux-scan-btn").addEventListener("click", () => {
+  document.getElementById("m-type").value = "both";
+  runScan("archive");
+});
+
+document.getElementById("blind-scan-btn").addEventListener("click", async (e) => {
+  if (scanInFlight) {
+    toast("Скан уже идёт — дождитесь завершения");
+    return;
+  }
+  const btn = e.currentTarget;
+  const old = btn.textContent;
+  scanInFlight = true;
+  btn.disabled = true;
+  btn.textContent = "⏳ ИИ смотрит вещи без бренда…";
+  startProgressPolling();
+  try {
+    const r = await api("POST", "/api/scan/blind", {});
+    if (r.skipped || r.error) {
+      toast(r.message || r.error || "Слепая охота не запустилась", true);
+    } else {
+      toast(`👁 Слепая охота: выдача ${r.raw_found}, без бренда на проверку ${r.candidates}, ИИ сказал «ДА» ${r.yes}, в ленту ${r.stored}`);
+      if (r.warnings && r.warnings.length) setTimeout(() => toast(r.warnings[0], true), 1800);
+      if (r.stored > 0) document.getElementById("filter-hunter").value = "blind";
+      await Promise.all([loadFeed(), loadFeedBrands(), refreshCounters()]);
+    }
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    stopProgressPolling();
+    scanInFlight = false;
+    btn.disabled = false;
+    btn.textContent = old;
+  }
+});
+
 document.querySelectorAll("[data-preset]").forEach((chip) => {
   chip.addEventListener("click", () => {
     const p = PRESETS[chip.dataset.preset];
@@ -1294,6 +1333,8 @@ function pipelineHtml(p, replicas) {
     ${p.trust_red ? `<span class="metric-pill" style="color:var(--red)" title="Сохранено с низким доверием к продавцу — проверяйте вручную">🔴 Низкое доверие: <b>${p.trust_red}</b></span>` : ""}
     ${p.banned ? `<span class="metric-pill">🚫 Забаненные продавцы: <b>${p.banned}</b></span>` : ""}
     ${p.notified ? `<span class="metric-pill">📲 В Telegram: <b>${p.notified}</b></span>` : ""}
+    ${p.price_drops ? `<span class="metric-pill" title="Уже найденные лоты подешевели на порог и больше: прибыль пересчитана, лоты подняты наверх ленты${p.drop_notified ? `, в Telegram ушло ${p.drop_notified}` : ""}">📉 Подешевели: <b>${p.price_drops}</b></span>` : ""}
+    ${p.blind_found ? `<span class="metric-pill" title="Вещи без бренда, которые vision-модель признала архивом / люксом / редким стритвиром">👁 Находки ИИ: <b>${p.blind_found}</b></span>` : ""}
     ${hunterPills(p)}
   </div>${ex ? `<details class="pipe-ex"><summary class="muted">Что отсеяла ступень 1</summary><ul>${ex}</ul></details>` : ""}`;
 }
@@ -1479,7 +1520,11 @@ async function runScan(mode) {
   scanInFlight = true;
   btns.forEach((b) => { b.disabled = true; });
   const active = mode === "fat" ? btns[1] : btns[0];
-  active.textContent = mode === "fat" ? "⏳ Ищем жир…" : "⏳ Идёт сканирование…";
+  active.textContent = mode === "fat" ? "⏳ Ищем жир…" : mode === "archive" ? "⏳ 💎 Архив и Люкс…" : "⏳ Идёт сканирование…";
+  const archBtn = document.getElementById("archlux-scan-btn");
+  const archOld = archBtn.textContent;
+  archBtn.disabled = true;
+  if (mode === "archive") archBtn.textContent = "⏳ Сканируем пул архива и люкса…";
   if (mode === "fat") btns[2].textContent = "⏳ Ищем жир на всех площадках…";
   startProgressPolling();
 
@@ -1496,6 +1541,9 @@ async function runScan(mode) {
       if (mode === "fat") {
         toast(`🔥 Найдено жирных сделок: ${r.fat_count} из ${r.stored} годных`);
         if (document.getElementById("tab-fat").classList.contains("active")) await loadFat();
+      } else if (mode === "archive") {
+        toast(`💎 Архив и Люкс: годных ${r.stored} (👕 ${r.clothing_count}, 👟 ${r.footwear_count}). Запросы: ${r.query_used || "пул"}`);
+        document.getElementById("archlux-hint").textContent = r.query_used ? `последний скан: ${r.query_used}` : "";
       } else {
         toast(`Готово: годных ${r.stored} (👕 ${r.clothing_count}, 👟 ${r.footwear_count}, 🔥 ${r.fat_count ?? 0})`);
       }
@@ -1507,6 +1555,8 @@ async function runScan(mode) {
     stopProgressPolling();
     scanInFlight = false;
     btns.forEach((b, i) => { b.disabled = false; b.textContent = oldTexts[i]; });
+    archBtn.disabled = false;
+    archBtn.textContent = archOld;
   }
 }
 
@@ -2511,6 +2561,16 @@ async function loadSettings() {
     document.getElementById("set-vai-second").checked = s.vision_ai_second_pass !== false;
     document.getElementById("set-vai-hide").checked = s.vision_ai_hide !== false;
     document.getElementById("set-cred").checked = s.cred_enabled !== false;
+    // v5.3
+    document.getElementById("set-drop-tg").checked = s.price_drop_tg !== false;
+    document.getElementById("set-drop-pct").value = s.price_drop_pct ?? 10;
+    document.getElementById("set-drop-hours").value = s.price_drop_top_hours ?? 24;
+    document.getElementById("set-sniper-peak").checked = s.sniper_peak_mode !== false;
+    document.getElementById("set-blind").checked = !!s.blind_hunt_enabled;
+    document.getElementById("set-blind-queries").value = s.blind_queries || "";
+    document.getElementById("set-blind-max").value = s.blind_max_price ?? 6000;
+    document.getElementById("set-blind-limit").value = s.blind_vision_limit ?? 8;
+    document.getElementById("set-blind-interval").value = s.blind_interval_min ?? 30;
     document.getElementById("set-min-photos").value = s.min_photos ?? 2;
     document.getElementById("set-cred-min").value = s.cred_min_score ?? 45;
     fillHunterForm(s);
@@ -2652,6 +2712,16 @@ document.getElementById("save-settings").addEventListener("click", async () => {
     cred_enabled: document.getElementById("set-cred").checked,
     min_photos: numOr(document.getElementById("set-min-photos").value, 2),
     cred_min_score: numOr(document.getElementById("set-cred-min").value, 45),
+    // v5.3
+    price_drop_tg: document.getElementById("set-drop-tg").checked,
+    price_drop_pct: numOr(document.getElementById("set-drop-pct").value, 10),
+    price_drop_top_hours: numOr(document.getElementById("set-drop-hours").value, 24),
+    sniper_peak_mode: document.getElementById("set-sniper-peak").checked,
+    blind_hunt_enabled: document.getElementById("set-blind").checked,
+    blind_queries: document.getElementById("set-blind-queries").value.trim(),
+    blind_max_price: numOr(document.getElementById("set-blind-max").value, 6000),
+    blind_vision_limit: numOr(document.getElementById("set-blind-limit").value, 8),
+    blind_interval_min: numOr(document.getElementById("set-blind-interval").value, 30),
   };
   if (!payload.sources_enabled.length) {
     toast("Оставьте включённой хотя бы одну площадку", true);

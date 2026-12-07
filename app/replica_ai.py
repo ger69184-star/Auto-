@@ -64,8 +64,13 @@ STRICTNESS_LEVELS = {
     "max": (0.70, 0.22),
     "high": (0.80, 0.30),
     "normal": (0.88, 0.40),
+    # v5.3 ⚖️ «Охотник»: хайп-бренд у частника с бытовым профилем, аккаунтом > 1 года и живыми домашними фото
+    # не понижается 🟢 → 🟡 только из-за отсутствия чека / Certilogo; живые фото в интерьере весят в 1.5 раза больше
+    "hunter": (0.82, 0.34),
 }
 DEFAULT_STRICTNESS = "max"
+HUNTER_HOME_PHOTO_MULT = 1.5
+HUNTER_MIN_ACCOUNT_MONTHS = 12
 
 # Стоп-фразы, после которых сомнений нет — вердикт 🔴 независимо от остальных признаков
 HARD_REPLICA_LABELS = {
@@ -116,6 +121,7 @@ TAGS = {
     "nick": ("🏪", "Ник байера"),
     "new_ads": ("📦", "Магазин «новых» вещей"),
     "household": ("🛋️", "Обычный человек (бытовые лоты)"),
+    "private_ok": ("⚖️", "Частник: чек не обязателен"),
     "low_trust": ("⛔", "Низкое доверие к продавцу"),
     # v4.3: 👁️ зрение
     "vision_ok": ("👁️", "ИИ-зрение: похоже на оригинал"),
@@ -133,7 +139,7 @@ _TAG_TONE = {
     "legit_check": "green", "article": "green", "wardrobe": "green", "home_photo": "green", "trusted": "green",
     "worn": "green", "unknowing": "green", "fair_price": "green", "low_data": "info", "hype": "info",
     "bait": "red", "stuffing": "red", "new_cheap": "red", "photo_dup": "red", "nick": "red", "new_ads": "red",
-    "household": "green", "low_trust": "red",
+    "household": "green", "private_ok": "green", "low_trust": "red",
     "vision_ok": "green", "vision_bad": "red", "vision_unclear": "info", "tag_photo": "green", "detail_photo": "green",
     "collage": "yellow", "few_photos": "yellow",
 }
@@ -394,6 +400,27 @@ def ai_vision_evidence(vai: dict, hype: bool) -> list[tuple[float, str, str]]:
         out.append((-0.3, "tag_photo", "👁️ ИИ-зрение прочитало бирки" + (f" (артикул {vai['style_code'][:20]})"
                                                                              if vai.get("style_code") else "")))
     return out
+
+
+def hunter_private_seller(listing: dict, trust: dict | None, months: int | None, catalog: int | None,
+                          loc: dict | None, contrib: list | None = None) -> bool:
+    """
+    v5.3 ⚖️ «Охотник»: обычный частник — бытовой профиль (бытовые вещи + 1–2 брендовые), аккаунт старше года и
+    живые домашние фото (не каталог). Такому продавцу чек / Certilogo для хайп-бренда не нужен.
+    """
+    trust = trust or {}
+    loc = loc or {}
+    if trust.get("reseller_profile"):
+        return False
+    household = bool(trust.get("household_profile")) or (_to_int_or_none(listing.get("seller_household")) or 0) > 0
+    if not household:
+        return False
+    if months is None or months < HUNTER_MIN_ACCOUNT_MONTHS:
+        return False
+    live, studio = int(loc.get("live") or 0), int(loc.get("studio") or 0)
+    if loc.get("foreign") or catalog == 1 or (studio and studio >= live):
+        return False
+    return catalog == 0 or live >= 1 or any(t == "home_photo" and w < 0 for w, t, _ in (contrib or []))
 
 
 def normalize_strictness(v) -> str:
@@ -659,6 +686,13 @@ def analyze(
     if text_k < 1.0:
         contrib = [(round(w * text_k, 2) if k == "text" else w, t, why) for (w, t, why), k in zip(contrib, kinds, strict=True)]
 
+    # ---------------- v5.3 ⚖️ «Охотник»: обычный частник ----------------
+    private_ok = False
+    if strictness == "hunter":
+        contrib = [(round(w * HUNTER_HOME_PHOTO_MULT, 2) if (t == "home_photo" and w < 0) else w, t, why)
+                   for w, t, why in contrib]
+        private_ok = hunter_private_seller(listing, trust, months, catalog, loc, contrib)
+
     # ---------------- итог ----------------
     z = prior + sum(w for w, _, _ in contrib)
     prob = _sigmoid(z)
@@ -699,7 +733,7 @@ def analyze(
     vision_strong_bad = vai_ok and vai.get("verdict") == "replica" and vconf >= 75
     if hard or (prob >= t_rep and (len(red_groups) >= 2 or (behavioral and prob >= 0.9) or vision_strong_bad)):
         verdict = "replica"
-    elif prob >= t_chk:
+    elif prob >= t_chk and not (private_ok and not red_groups and prob < t_rep):
         verdict = "check"
     else:
         verdict = "original"
@@ -707,6 +741,8 @@ def analyze(
         if hype and strictness == "max" and not positive_evidence:
             verdict = "check"
         elif strictness in ("max", "high") and confidence < 40 and hype:
+            verdict = "check"
+        elif strictness == "hunter" and hype and confidence < 40 and not private_ok:
             verdict = "check"
 
     # ---------------- теги ----------------
@@ -734,6 +770,8 @@ def analyze(
             hint = AUTH_TAG_HINTS.get("Ralph Lauren", "")
     if verdict == "check" or (hype and verdict == "original" and not any(t in seen for t in ("proof", "legit_check"))):
         tag("ask_tag", hint or "фото внутренних бирок, изнанки и швов")
+    if private_ok and verdict == "original":
+        tag("private_ok", "бытовой профиль + аккаунт > 1 года + живые домашние фото — чек/Certilogo не обязателен")
     if hype and verdict != "replica":
         tag("hype", f"{brand} «{rl_series.group(0).strip().title()}» — серия, которую часто подделывают" if rl_series
             else f"{brand} входит в топ подделываемых брендов")
@@ -785,6 +823,7 @@ def analyze(
         "prob": int(round(prob * 100)),
         "confidence": int(confidence),
         "strictness": strictness,
+        "private_ok": private_ok,
         "hard": hard,
         "tags": tags[:9],
         "reasons": reasons,

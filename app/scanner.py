@@ -15,7 +15,16 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, wait
 
 from app import fetcher, guest_engine, settings
-from app.config import CASUAL_DRIP_QUERIES, FAT_DEFAULT_QUERIES, SOURCES, resolve_scan_sources
+from app.config import (
+    ARCHIVE_BRANDS_PER_SCAN,
+    ARCHIVE_FOLK_PER_SCAN,
+    ARCHIVE_FOLK_QUERIES,
+    ARCHIVE_LUX_QUERIES,
+    CASUAL_DRIP_QUERIES,
+    FAT_DEFAULT_QUERIES,
+    SOURCES,
+    resolve_scan_sources,
+)
 from app.common import junk_reasons_reset, junk_reasons_snapshot
 from app.matcher import normalize_title_for_clone
 
@@ -43,6 +52,38 @@ def _empty_result(src: str, warning: str = "", blocked: bool = False) -> dict:
 
 
 _FAT_ROTATION = [0]
+SCAN_MODES = ("normal", "fat", "archive")
+
+
+def _archive_step() -> int:
+    try:
+        from app.avito import rotation_step
+
+        return rotation_step()
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def archive_pick(step: int | None = None) -> tuple[list[str], list[str]]:
+    """
+    v5.3 💎 Архив и Люкс: (бренды пула, «народные» запросы) для текущего скана. Каждый скан сдвигает ротацию —
+    за ~6 сканов проходится весь пул из 21 бренда, «народные» запросы тоже идут по кругу.
+    """
+    st = _archive_step() if step is None else int(step)
+    nb = max(1, min(ARCHIVE_BRANDS_PER_SCAN, len(ARCHIVE_LUX_QUERIES)))
+    nf = max(0, min(ARCHIVE_FOLK_PER_SCAN, len(ARCHIVE_FOLK_QUERIES)))
+    b0 = (st * nb) % len(ARCHIVE_LUX_QUERIES)
+    brands = [ARCHIVE_LUX_QUERIES[(b0 + i) % len(ARCHIVE_LUX_QUERIES)] for i in range(nb)]
+    folk: list[str] = []
+    if nf and ARCHIVE_FOLK_QUERIES:
+        f0 = (st * nf) % len(ARCHIVE_FOLK_QUERIES)
+        folk = [ARCHIVE_FOLK_QUERIES[(f0 + i) % len(ARCHIVE_FOLK_QUERIES)] for i in range(nf)]
+    return brands, folk
+
+
+def archive_extra(mode: str) -> list[str] | None:
+    """«Народные» запросы режима 💎 — принудительно, даже если в Настройках folk_queries выключены."""
+    return archive_pick()[1] if mode == "archive" else None
 
 
 def effective_query(params: dict, mode: str) -> str:
@@ -51,6 +92,9 @@ def effective_query(params: dict, mode: str) -> str:
     (Barbour, Fred Perry, Lyle & Scott, Lacoste, Napapijri…) — за несколько сканов охватываем весь список.
     """
     q = (params.get("query") or "").strip()
+    if mode == "archive":
+        # v5.3: скан строго по пулу «💎 Архив и Люкс» (запрос из поля не используется)
+        return ", ".join(archive_pick()[0])
     if mode == "fat" and not q:
         core = list(FAT_DEFAULT_QUERIES[:4])
         drip = [x for x in CASUAL_DRIP_QUERIES if x not in core]
@@ -71,6 +115,9 @@ def _run_source(src: str, params: dict, mode: str, on_progress: Callable[[int, i
         pages = 1
     min_p = params.get("min_price")
     max_p = params.get("max_price")
+    extra = archive_extra(mode)
+    # 💎: кириллические дубли брендов съели бы места пула и «народных» запросов
+    cyr_avito = False if mode == "archive" else params.get("expand_cyrillic")
 
     if src == "avito":
         from app.avito import scan_avito_pipeline
@@ -86,14 +133,16 @@ def _run_source(src: str, params: dict, mode: str, on_progress: Callable[[int, i
             min_price=min_p,
             max_price=max_p,
             only_delivery=bool(params.get("only_delivery", False)),
-            expand_cyrillic=params.get("expand_cyrillic"),
+            expand_cyrillic=cyr_avito,
             on_progress=on_progress,
+            forced_extra=extra,
         )
 
     from app.avito import _plan_queries
 
     queries = _plan_queries(
-        query, item_type=item_type, include_keywords=params.get("include_keywords") or "", expand_cyrillic=True
+        query, item_type=item_type, include_keywords=params.get("include_keywords") or "",
+        expand_cyrillic=mode != "archive", forced_extra=extra,
     )  # v5.1: на Юле и Мешке частники чаще пишут бренд кириллицей («стон айленд») — ищем оба написания
     if src == "youla":
         from app.youla import scan_youla
@@ -160,8 +209,9 @@ def scan_marketplaces(
     """
     cfg = settings.load_settings()
     srcs = resolve_scan_sources(sources, cfg.get("sources_enabled"))
-    mode = mode if mode in ("normal", "fat") else "normal"
-    if not (params.get("query") or "").strip() and not (params.get("include_keywords") or "").strip():
+    mode = mode if mode in SCAN_MODES else "normal"
+    if mode == "archive" or (not (params.get("query") or "").strip()
+                             and not (params.get("include_keywords") or "").strip()):
         try:
             from app.avito import advance_rotation
 
@@ -246,6 +296,8 @@ def scan_marketplaces(
         warnings.append("По запросу не нашлось вещей выбранного типа — показаны ближайшие совпадения (без мусора и реплик)")
 
     query_used = effective_query(params, mode)
+    if mode == "archive":
+        query_used = ", ".join([query_used] + (archive_extra(mode) or []))
     if mode == "fat" and not (params.get("query") or "").strip():
         _FAT_ROTATION[0] += 2  # следующий «Весь жир» возьмёт следующую пару casual-брендов
     return {

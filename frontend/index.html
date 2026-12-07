@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Auto-Avito 5.2 — Avito · Юла · Мешок · комбайн ресейлера</title>
+  <title>Auto-Avito 5.3 — Avito · Юла · Мешок · комбайн ресейлера</title>
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
@@ -14,7 +14,7 @@
         <div class="brand-left">
           <div class="logo-mark">A</div>
           <div class="logo-texts">
-            <div class="logo-title">Auto-Avito <span class="ver-tag">5.2</span></div>
+            <div class="logo-title">Auto-Avito <span class="ver-tag">5.3</span></div>
             <div class="logo-sub">Avito · Юла · Мешок</div>
           </div>
         </div>
@@ -107,6 +107,12 @@
               <button type="button" class="chip" data-preset="casual">🧥 Casual (Ralph Lauren, Barbour)</button>
               <button type="button" class="chip" data-preset="drip">💧 Casual drip ≤1200 ₽ (Barbour, Fred Perry, Lyle &amp; Scott…)</button>
               <button type="button" class="chip" data-preset="lux">💎 Люкс (Prada, Balenciaga, Loro Piana)</button>
+            </div>
+            <div class="preset-bar preset-bar-hunt">
+              <span class="preset-label">Охота v5.3:</span>
+              <button type="button" class="chip chip-run chip-archlux" id="archlux-scan-btn" title="Скан строго по пулу из 21 бренда (Rick Owens, DRKSHDW, Raf Simons, Margiela, MM6, Balenciaga, Vetements, Undercover, Number (N)ine, Yohji Yamamoto, CDG, Stone Island, C.P. Company, Arc'teryx, Acne Studios, Our Legacy, Martine Rose, ERD, Lanvin, Givenchy, Marcelo Burlon) — по 4 бренда за скан по кругу + 2 «народных» запроса («кофта с компасом», «кроссовки таби», «худи с крыльями»…), даже если «народные» запросы выключены в Настройках. Поле запроса не используется">💎 Архив и Люкс — сканировать пул</button>
+              <button type="button" class="chip chip-run chip-blind" id="blind-scan-btn" title="Широкие запросы без бренда («худи оверсайз плотное», «джинсы клеш черные», «кроссовки массивные», «куртка мембрана»), Avito «сначала новые», до 6000 ₽. Вещи без бренда с 2+ фото смотрит vision-модель (Настройки → 👁️ ИИ-зрение): «ДА» — в ленту с бейджем «👁 Находка ИИ»">👁 Слепая охота (ИИ-зрение)</button>
+              <span class="muted" id="archlux-hint"></span>
             </div>
 
             <div class="source-bar" id="source-pills">
@@ -293,6 +299,7 @@
                 <option value="gem">💎 Hidden Gems</option>
                 <option value="arbitrage">❄ Арбитраж (несезон)</option>
                 <option value="household">🏠 Бытовой профиль</option>
+                <option value="blind">👁 Находки ИИ (слепая охота)</option>
                 <option value="uninformed">🙈 Незнающий продавец</option>
                 <option value="sliv">🧾 Слив</option>
                 <option value="geo">📍 Регион</option>
@@ -584,6 +591,48 @@
                 </div>
               </div>
               <label class="check-card">
+                <input type="checkbox" id="set-drop-tg" />
+                <div>
+                  <div class="check-title">📉 Трекер снижения цены: алерт в Telegram</div>
+                  <div class="muted">Если лот, уже найденный раньше, подешевел на порог и больше — прибыль и ROI пересчитываются, бейдж «📉 −X%», лот поднимается наверх ленты и сразу уходит в Telegram (даже если раньше был выше коридора цены и порога прибыли). Реплики и недостоверные не шлются</div>
+                </div>
+              </label>
+              <div class="form-grid-2">
+                <div class="field">
+                  <label for="set-drop-pct">📉 Порог снижения цены, % (3–50)</label>
+                  <input id="set-drop-pct" type="number" min="3" max="50" step="1" />
+                </div>
+                <div class="field">
+                  <label for="set-drop-hours">⬆️ Держать подешевевший лот наверху ленты, ч (1–168)</label>
+                  <input id="set-drop-hours" type="number" min="1" max="168" step="1" />
+                </div>
+              </div>
+              <label class="check-card">
+                <input type="checkbox" id="set-blind" />
+                <div>
+                  <div class="check-title">👁 Слепая охота в фоне (нужно ИИ-зрение)</div>
+                  <div class="muted">Раз в N минут: широкие запросы без бренда, «сначала новые», до потолка цены → vision-модель ищет дизайнерский архив, люкс и редкий стритвир среди вещей без бренда. Каждый лот — 10–40 с работы модели, поэтому за прогон смотрим не больше заданного числа</div>
+                </div>
+              </label>
+              <div class="field">
+                <label for="set-blind-queries">👁 Запросы слепой охоты (через запятую, до 6)</label>
+                <input id="set-blind-queries" type="text" placeholder="худи оверсайз плотное, джинсы клеш черные, кроссовки массивные, куртка мембрана" />
+              </div>
+              <div class="form-grid-3">
+                <div class="field">
+                  <label for="set-blind-max">👁 Потолок цены, ₽</label>
+                  <input id="set-blind-max" type="number" min="500" max="100000" step="500" />
+                </div>
+                <div class="field">
+                  <label for="set-blind-limit">👁 Лотов на проверку ИИ за прогон (1–20)</label>
+                  <input id="set-blind-limit" type="number" min="1" max="20" step="1" />
+                </div>
+                <div class="field">
+                  <label for="set-blind-interval">👁 Интервал в фоне, мин (10–720)</label>
+                  <input id="set-blind-interval" type="number" min="10" max="720" step="5" />
+                </div>
+              </div>
+              <label class="check-card">
                 <input type="checkbox" id="set-price-cap" />
                 <div>
                   <div class="check-title">🎯 Умный потолок цены в запросе</div>
@@ -602,6 +651,7 @@
                 <select id="set-ai-strictness">
                   <option value="max">🧠 Максимальная — хайп-бренд без доказательств оригинала всегда «🟡 Надо проверить» (рекомендуется)</option>
                   <option value="high">Высокая — меньше 🟡, реплика от 80%</option>
+                  <option value="hunter">⚖️ Охотник — частник с бытовым профилем, аккаунтом > 1 года и домашними фото остаётся 🟢 без чека/Certilogo; живые фото весят ×1.5</option>
                   <option value="normal">Обычная — только самые очевидные реплики (от 88%)</option>
                 </select>
               </div>
@@ -836,6 +886,7 @@
               <div class="scan-options-row">
                 <label class="inline-check"><input type="checkbox" id="set-sniper-delivery" /><span>📦 Только с Авито Доставкой</span></label>
                 <label class="inline-check" title="С 00:00 до 08:00 по часам ПК снайпер стреляет раз в 240–420 с со случайным разбросом — меньше риск капчи"><input type="checkbox" id="set-sniper-night" /><span>🌙 Ночной режим (00–08: раз в 4–7 мин)</span></label>
+                <label class="inline-check" title="Пятница 16:00 – воскресенье 23:59 (по часам ПК): снайпер стреляет каждые 30–45 с — больше всего вещей выкладывают в выходные. В будни днём — раз в 180–300 с, чтобы не ловить капчу. Интервал из поля выше при этом не используется"><input type="checkbox" id="set-sniper-peak" /><span>🔥 Пик-тайм (Пт 16:00 – Вс: 30–45 с, будни: 3–5 мин)</span></label>
                 <button type="button" id="sniper-run-btn" class="btn sm">🎯 Выстрелить сейчас</button>
                 <span id="sniper-status" class="muted"></span>
               </div>

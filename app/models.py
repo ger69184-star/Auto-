@@ -70,7 +70,7 @@ class ScanManual(BaseModel):
     only_delivery: bool = False
     expand_cyrillic: Optional[bool] = None
     sources: list[str] = Field(default_factory=list, description="avito / youla / meshok; пусто = из настроек")
-    mode: str = "normal"  # normal | fat («🔥 Весь жир»)
+    mode: str = "normal"  # normal | fat («🔥 Весь жир») | archive (v5.3 «💎 Архив и Люкс» — строго по пулу)
 
 
 class BlacklistSellerRequest(BaseModel):

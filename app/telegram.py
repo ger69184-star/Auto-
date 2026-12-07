@@ -237,3 +237,89 @@ def notify_instant(listing_ids: list[int], cfg: dict | None = None, limit: int =
                 break
     db.mark_notified(sent)
     return len(sent)
+
+
+# ---------------------------------------------------------------------------
+# v5.3 📉 Трекер снижения цены: лот подешевел на ≥ порог (10 %) — алерт сразу, даже если раньше он был выше
+# коридора цены / порога прибыли tg_min_profit (поэтому порог прибыли здесь не проверяется). Реплики, 🔴, дубли
+# фото, недостоверные (1 фото, предоплата на карту …) и проданные/отклонённые не шлём никогда.
+# ---------------------------------------------------------------------------
+def drop_qualifies(item: dict, cfg: dict) -> bool:
+    if not cfg.get("tg_enabled") or not cfg.get("tg_token") or not cfg.get("tg_chat_id"):
+        return False
+    if not cfg.get("price_drop_tg", True):
+        return False
+    if not item or not item.get("price_drop") or not item.get("price_dropped_at"):
+        return False
+    if item.get("ai_verdict") == "replica" or item.get("legit") == "red" or item.get("dup_of") or item.get("cred_reject"):
+        return False
+    if (item.get("hunter") or {}).get("reseller_profile"):
+        return False
+    return item.get("status") not in ("fake", "skipped", "sold")
+
+
+def build_drop_message(item: dict) -> tuple[str, dict]:
+    title = html.escape((item.get("title") or "Лот")[:110])
+    prev, price = item.get("prev_price"), item.get("price")
+    pct = int(item.get("price_drop_pct") or 0)
+    lines = [f"📉 <b>Цена упала −{pct}%</b> · {title}",
+             f"💰 Было {_fmt_rub(prev)} → <b>стало {_fmt_rub(price)}</b>"]
+    init = item.get("initial_price")
+    if init and prev and init > prev and price:
+        lines.append(f"🕰 Первая цена {_fmt_rub(init)} — всего −{int(round((init - price) / init * 100))}%")
+    market = item.get("market_est") or item.get("est_resale")
+    if market:
+        lines.append(f"🏷 Рынок ≈ {_fmt_rub(market)}")
+    if item.get("est_profit") is not None:
+        roi = item.get("est_roi")
+        sign = "+" if (item.get("est_profit") or 0) >= 0 else ""
+        lines.append(f"📈 Прибыль по новой цене: <b>{sign}{_fmt_rub(item['est_profit'])}</b>" + (f" · ROI {roi}%" if roi is not None else ""))
+    meta = []
+    if item.get("brand"):
+        meta.append(html.escape(item["brand"]))
+    sn = item.get("size_norm") or {}
+    if sn.get("label") or item.get("size"):
+        meta.append("размер " + html.escape(sn.get("label") or str(item.get("size"))))
+    if item.get("legit_label"):
+        meta.append(html.escape(item["legit_label"]))
+    if meta:
+        lines.append(" · ".join(meta))
+    src = item.get("source_label") or item.get("source") or ""
+    loc = item.get("location") or ""
+    if src or loc:
+        lines.append("📍 " + html.escape(" · ".join(x for x in (src, loc) if x)))
+    markup = {"inline_keyboard": [[{"text": "📉 Открыть объявление", "url": item.get("url") or "https://www.avito.ru"}]]}
+    return "\n".join(lines), markup
+
+
+def notify_price_drop(listing_ids: list[int], cfg: dict | None = None, limit: int = 5) -> int:
+    """Шлёт алерты о снижении цены (каждое снижение — одно сообщение). Возвращает число отправленных."""
+    from app import db, settings
+
+    cfg = cfg or settings.load_settings()
+    if not cfg.get("tg_enabled") or not listing_ids:
+        return 0
+    comm = float(cfg.get("commission_pct", 7.0) or 7.0)
+    token, chat = cfg.get("tg_token") or "", cfg.get("tg_chat_id") or ""
+    sent = 0
+    for lid in listing_ids:
+        if sent >= limit:
+            break
+        it = db.get_listing(lid, comm)
+        if not it or not drop_qualifies(it, cfg):
+            continue
+        text, markup = build_drop_message(it)
+        photo = it.get("image_url") or ((it.get("images") or [None])[0])
+        res: dict = {}
+        if photo and str(photo).startswith("http"):
+            res = _call(token, "sendPhoto", {"chat_id": chat, "photo": photo, "caption": text[:1020], "parse_mode": "HTML",
+                                             "reply_markup": markup})
+        if not res.get("ok"):
+            res = _call(token, "sendMessage", {"chat_id": chat, "text": text, "parse_mode": "HTML", "reply_markup": markup})
+        if res.get("ok"):
+            sent += 1
+        else:
+            log.info("Telegram 📉: %s", res.get("description"))
+            if "Unauthorized" in str(res.get("description")):
+                break
+    return sent

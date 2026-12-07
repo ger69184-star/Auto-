@@ -9,7 +9,7 @@ import io
 import json
 import pickle
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from app.config import ALL_SOURCES, DB_PATH, SOURCES
@@ -117,7 +117,19 @@ CREATE INDEX IF NOT EXISTS idx_listings_source_ext ON listings(source, external_
 CREATE INDEX IF NOT EXISTS idx_listings_fat ON listings(fat_score);
 CREATE INDEX IF NOT EXISTS idx_listings_fav ON listings(favorite);
 CREATE INDEX IF NOT EXISTS idx_listings_hash ON listings(image_hash);
+CREATE INDEX IF NOT EXISTS idx_listings_dropped ON listings(price_dropped_at);
 """
+
+
+def table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    """Имена колонок таблицы (PRAGMA table_info) — для безопасных миграций старой базы."""
+    try:
+        return {str(r[1]) for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    except sqlite3.Error:
+        return set()
+
+
+DEFAULT_DROP_PCT = 10  # v5.3: снижение цены от этого порога (%) — событие 📉: наверх ленты + Telegram
 
 
 def _connect() -> sqlite3.Connection:
@@ -213,15 +225,31 @@ def init_db() -> None:
             ("listings", "seller_branded_ads", "INTEGER DEFAULT -1"),
             # v5.2: 🧾 достоверность — точное число фото (страница объявления / счётчик площадки)
             ("listings", "photo_count", "INTEGER"),
+            # v5.3: 📉 трекер снижения цены — первая увиденная цена и момент последнего снижения ≥ порога
+            # (предыдущая цена хранится в prev_price с v1 — в API она отдаётся и как previous_price)
+            ("listings", "initial_price", "INTEGER"),
+            ("listings", "price_dropped_at", "TEXT DEFAULT ''"),
+            ("listings", "price_drop_pct_last", "INTEGER DEFAULT 0"),
             ("scan_logs", "hunter_stats", "TEXT DEFAULT ''"),
             ("scan_logs", "fat_count", "INTEGER DEFAULT 0"),
             ("scan_logs", "sources", "TEXT DEFAULT ''"),
         )
+        # v5.3: колонка добавляется, только если её ещё нет (PRAGMA table_info) — старая база data\auto_avito.db
+        # любой версии (1.x–5.2) обновляется на месте, данные и статусы сохраняются; повторный запуск — без изменений
+        cols_cache: dict[str, set[str]] = {}
         for table, col, typ in migrations:
+            if table not in cols_cache:
+                cols_cache[table] = table_columns(conn, table)
+            if col in cols_cache[table]:
+                continue
             try:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
+                cols_cache[table].add(col)
             except sqlite3.OperationalError:
                 pass
+        # v5.3: у лотов из старой базы первая цена неизвестна — берём цену до последнего изменения (или текущую)
+        conn.execute("UPDATE listings SET initial_price = COALESCE(prev_price, price) "
+                     "WHERE initial_price IS NULL AND price IS NOT NULL")
 
         conn.executescript(_INDEXES)
         conn.execute("UPDATE listings SET source = 'avito' WHERE source IS NULL OR source = ''")
@@ -451,7 +479,8 @@ def _find_existing(conn: sqlite3.Connection, source: str, external_id: str, url:
     cols = (
         "id, price, prev_price, target_price, prep_cost, condition_grade, "
         "image_hash, images, description, params, size, brand, seller, seller_rating, has_delivery, "
-        "condition_manual, seller_type, seller_since, seller_reviews, catalog_photo, title, location, posted_at, category"
+        "condition_manual, seller_type, seller_since, seller_reviews, catalog_photo, title, location, posted_at, category, "
+        "initial_price, price_dropped_at"
     )  # v4-поля добираются отдельно в _apply_v4_fields
     if external_id:
         row = conn.execute(
@@ -525,15 +554,18 @@ def _hydrate_listing(row: sqlite3.Row | dict, commission_pct: float = 7.0, cfg: 
     except Exception:  # noqa: BLE001
         key, hit = None, None
     if hit is not None:
-        return pickle.loads(hit)  # независимая копия (в ~5 раз быстрее deepcopy)
-    d = _hydrate_listing_raw(row, commission_pct, cfg)
-    if key is not None:
-        if len(_HYDRATE_CACHE) >= _HYDRATE_CACHE_MAX:
-            _HYDRATE_CACHE.clear()
-        try:
-            _HYDRATE_CACHE[key] = pickle.dumps(d, protocol=pickle.HIGHEST_PROTOCOL)
-        except Exception:  # noqa: BLE001
-            pass
+        d = pickle.loads(hit)  # независимая копия (в ~5 раз быстрее deepcopy)
+    else:
+        d = _hydrate_listing_raw(row, commission_pct, cfg)
+        if key is not None:
+            if len(_HYDRATE_CACHE) >= _HYDRATE_CACHE_MAX:
+                _HYDRATE_CACHE.clear()
+            try:
+                _HYDRATE_CACHE[key] = pickle.dumps(d, protocol=pickle.HIGHEST_PROTOCOL)
+            except Exception:  # noqa: BLE001
+                pass
+    # v5.3 📉 «свежесть» снижения зависит от текущего времени — считаем вне кэша
+    d["price_drop_fresh"] = bool(d.get("price_drop") and is_fresh_drop(d.get("price_dropped_at"), cfg or {}))
     return d
 
 
@@ -564,6 +596,11 @@ def _hydrate_listing_raw(row: sqlite3.Row | dict, commission_pct: float = 7.0, c
     else:
         d["price_drop"] = 0
         d["price_drop_pct"] = 0
+    # v5.3 📉 трекер: previous_price — то же, что prev_price (имя из ТЗ); «свежее» снижение ≥ порога — наверх ленты
+    d["previous_price"] = prev
+    d["price_dropped_at"] = d.get("price_dropped_at") or ""
+    init = d.get("initial_price")
+    d["price_drop_total_pct"] = round((init - price) / init * 100) if (init and price and init > price) else 0
 
     cond = _resolve_condition(d)
     d["condition_grade"] = cond["grade"]
@@ -620,7 +657,7 @@ def _hydrate_listing_raw(row: sqlite3.Row | dict, commission_pct: float = 7.0, c
         from app import hunter
 
         h = hunter.annotate(d, cfg, trust)
-        for k in ("instant", "floor", "floor_n", "floor_kind", "discount", "total", "ship"):
+        for k in ("instant", "floor", "floor_n", "floor_kind", "discount", "total", "ship", "blind"):
             if k in stored_h:
                 h[k] = stored_h[k]
         d["hunter"] = h
@@ -655,6 +692,34 @@ def _load_cfg() -> dict:
         return {}
 
 
+DEFAULT_DROP_TOP_HOURS = 24
+
+
+def _drop_cutoff(cfg: dict | None = None) -> str:
+    """Граница «свежего» снижения: лоты, подешевевшие позже неё, стоят первыми в ленте."""
+    cfg = cfg if cfg is not None else _load_cfg()
+    try:
+        hours = max(1, min(168, int(cfg.get("price_drop_top_hours", DEFAULT_DROP_TOP_HOURS))))
+    except (TypeError, ValueError):
+        hours = DEFAULT_DROP_TOP_HOURS
+    return (datetime.now(timezone.utc) - timedelta(hours=hours)).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def is_fresh_drop(dropped_at: str | None, cfg: dict | None = None) -> bool:
+    return bool(dropped_at) and str(dropped_at) >= _drop_cutoff(cfg)
+
+
+def _drop_threshold(data: dict | None = None) -> float:
+    """Порог события «📉 цена упала» в % (настройка price_drop_pct, по умолчанию 10)."""
+    v = (data or {}).get("drop_threshold_pct")
+    if v is None:
+        v = _load_cfg().get("price_drop_pct", DEFAULT_DROP_PCT)
+    try:
+        return max(1.0, min(90.0, float(v)))
+    except (TypeError, ValueError):
+        return float(DEFAULT_DROP_PCT)
+
+
 def _int_or(v, default: int) -> int:
     if v is None or v == "":
         return default
@@ -682,8 +747,20 @@ def upsert_listing(data: dict) -> tuple[int, bool]:
         if existing:
             old_price = existing["price"]
             prev_price = existing["prev_price"]
+            initial_price = existing["initial_price"] or prev_price or old_price or new_price
+            dropped_at = existing["price_dropped_at"] or ""
+            drop_event = None
             if old_price and new_price and new_price != old_price:
                 prev_price = old_price
+                # v5.3 📉 трекер: снижение на ≥ порог (10 %) относительно прошлой цены — событие «упала цена»
+                thr = _drop_threshold(data)
+                if new_price <= old_price * (1 - thr / 100.0):
+                    dropped_at = _now()
+                    drop_event = {"old": int(old_price), "new": int(new_price), "initial": initial_price,
+                                  "pct": int(round((old_price - new_price) / old_price * 100)), "at": dropped_at}
+                elif new_price > old_price:
+                    dropped_at = ""  # цену подняли — лот больше не «упавший»
+            data["price_drop_event"] = drop_event
 
             keep_hash = data.get("image_hash") or existing["image_hash"] or ""
             old_imgs = _parse_json(existing["images"])
@@ -717,7 +794,7 @@ def upsert_listing(data: dict) -> tuple[int, bool]:
             if prev_price and new_price and new_price < prev_price:
                 drop_pct = round((prev_price - new_price) / prev_price * 100)
                 score = min(100, score + 12)
-                drop_msg = f"Цена снижена: {prev_price} → {new_price} ₽ (-{drop_pct}%)"
+                drop_msg = f"📉 Цена снижена: {prev_price} → {new_price} ₽ (-{drop_pct}%)"
                 if drop_msg not in reasons:
                     reasons.insert(0, drop_msg)
 
@@ -729,7 +806,8 @@ def upsert_listing(data: dict) -> tuple[int, bool]:
                     location=?, seller=?, seller_rating=?, has_delivery=?, posted_at=?,
                     score=?, reasons=?, nuances=?, filter_id=COALESCE(?, filter_id),
                     deal_type=?, bids=?, fake_risk=?, fat_score=?, clone_count=?, seller_type=?,
-                    seller_since=?, seller_reviews=?, catalog_photo=?, updated_at=?
+                    seller_since=?, seller_reviews=?, catalog_photo=?, updated_at=?,
+                    initial_price=?, price_dropped_at=?, price_drop_pct_last=COALESCE(?, price_drop_pct_last)
                 WHERE id=?
                 """,
                 (
@@ -765,6 +843,9 @@ def upsert_listing(data: dict) -> tuple[int, bool]:
                     reviews_val,
                     catalog_val,
                     _now(),
+                    initial_price,
+                    dropped_at,
+                    drop_event["pct"] if drop_event else (0 if not dropped_at else None),
                     existing["id"],
                 ),
             )
@@ -780,9 +861,9 @@ def upsert_listing(data: dict) -> tuple[int, bool]:
                  image_url, images, image_hash, location, seller, seller_rating, has_delivery,
                  posted_at, score, reasons, nuances, deal_type, bids, fake_risk, fat_score,
                  clone_count, seller_type, seller_since, seller_reviews, catalog_photo,
-                 condition_manual, status, updated_at)
+                 condition_manual, status, updated_at, initial_price, price_dropped_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'new', ?)
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'new', ?, ?, '')
             """,
             (
                 data.get("filter_id"),
@@ -821,8 +902,10 @@ def upsert_listing(data: dict) -> tuple[int, bool]:
                 _int_or(data.get("seller_reviews"), -1),
                 _int_or(data.get("catalog_photo"), -1),
                 _now(),
+                new_price,
             ),
         )
+        data["price_drop_event"] = None
         _apply_v4_fields(conn, int(cur.lastrowid), data)
         conn.commit()
         return int(cur.lastrowid), True
@@ -962,6 +1045,10 @@ def list_listings(
             like = f"%{q_esc}%"
             params.extend([like] * 6)
 
+        cfg = _load_cfg()
+        # v5.3 📉 подешевевшие на ≥ порог за последние сутки — первыми в ленте (сортировки «по баллу» и «новые»)
+        drop_first = sort not in ("price_asc", "price_desc", "fat", "fav", "profit", "fast_sell", "roi")
+        cutoff = _drop_cutoff(cfg)
         order = {
             "score": "score DESC, id DESC",
             "price_asc": "CASE WHEN price IS NULL THEN 1 ELSE 0 END, price ASC, id DESC",
@@ -970,9 +1057,12 @@ def list_listings(
             "fat": "fat_score DESC, score DESC, id DESC",
             "fav": "fav_at DESC, id DESC",
         }.get(sort, "score DESC, id DESC")
+        if drop_first:
+            order = ("CASE WHEN COALESCE(price_dropped_at, '') >= ? AND prev_price IS NOT NULL AND price < prev_price "
+                     "THEN 0 ELSE 1 END, " + order)
+            params.append(cutoff)
         sql += f" ORDER BY {order} LIMIT ?"
         # Исправление v3.0: сортировки/фильтры, считаемые в Python, больше не обрезаются на 400 строках
-        cfg = _load_cfg()
         # v3.6: при включённом «отсеивать реплики» явные реплики скрыты из ленты (видны только фильтром «🔴 ИИ»)
         auto_hide_replicas = bool(cfg.get("replica_ai_enabled", True)) and bool(cfg.get("replica_ai_drop", True))
         # v5.2 🧾 недостоверные (1 фото, приманка ценой, предоплата на карту, противоречия) скрыты из ленты;
@@ -1011,7 +1101,7 @@ def list_listings(
         if fat_only:
             out = [x for x in out if x.get("is_fat")]
         # v5.0: 🎯 Smart Hunter — ⚡ выкуп / ❄ арбитраж / 💎 опечатки / 🏠 бытовой профиль / 📍 регионы / 🧾 слив
-        if hunter in ("arbitrage", "gem", "household", "geo", "sliv", "uninformed"):
+        if hunter in ("arbitrage", "gem", "household", "geo", "sliv", "uninformed", "blind"):
             out = [x for x in out if (x.get("hunter") or {}).get(hunter)]
         if hide_fakes:
             # v3.5/3.6: прячем всё «красное»: вердикт ИИ «явная реплика», стоп-фразы, каталожные фото на хайпе
@@ -1042,6 +1132,8 @@ def list_listings(
             # v5.0: ⚡ сначала, дальше по Enrichment_Score (прибыль × ликвидность + незнающий продавец − риск)
             out.sort(key=lambda x: (bool((x.get("hunter") or {}).get("instant")), (x.get("hunter") or {}).get("enrich") or -999999),
                      reverse=True)
+        if drop_first:
+            out.sort(key=lambda x: not x.get("price_drop_fresh"))  # стабильная: внутри групп порядок сохраняется
 
         return out[:limit]
     finally:

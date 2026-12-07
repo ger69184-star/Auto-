@@ -5,6 +5,7 @@
 import json
 import os
 
+from app.config import BLIND_HUNT_MAX_PRICE, BLIND_HUNT_QUERIES
 from app.config import DEFAULT_PACKAGING_COST, DEFAULT_PVZ_COST, HUNTER_DEFAULTS, HUNTER_LIMITS
 from app.config import ALL_SOURCES, DATA_DIR, DEFAULT_REGION, MAX_PAGES, SOURCES, normalize_region, normalize_sources
 
@@ -44,7 +45,7 @@ VISION_PRESETS = {
 
 
 
-SETTINGS_REV = 52  # v5.2: версия схемы настроек (миграции в _migrate)
+SETTINGS_REV = 53  # v5.3: версия схемы настроек (миграции в _migrate)
 
 def _env_proxies() -> list[str]:
     raw = os.getenv("AVITO_PROXIES", "")
@@ -135,6 +136,18 @@ def defaults() -> dict:
         "cred_enabled": True,
         "min_photos": 2,
         "cred_min_score": 45,
+        # v5.3 📉 трекер снижения цены: порог события, Telegram-алерт, сколько часов лот держится наверху ленты
+        "price_drop_pct": 10,
+        "price_drop_tg": True,
+        "price_drop_top_hours": 24,
+        # v5.3 🔥 пик-тайм снайпера: Пт 16:00 – Вс 23:59 — 30–45 с, будни днём — 180–300 с
+        "sniper_peak_mode": True,
+        # v5.3 👁 слепая охота (по желанию): широкие запросы без бренда + vision-модель
+        "blind_hunt_enabled": False,
+        "blind_queries": ", ".join(BLIND_HUNT_QUERIES),
+        "blind_max_price": BLIND_HUNT_MAX_PRICE,
+        "blind_vision_limit": 8,
+        "blind_interval_min": 30,
     }
 
 
@@ -192,7 +205,7 @@ def _normalize(s: dict) -> dict:
     s["photo_check_scan"] = _to_bool(s.get("photo_check_scan", True))
     s["replica_ai_enabled"] = _to_bool(s.get("replica_ai_enabled", True))
     strict = str(s.get("replica_ai_strictness") or "max").strip().lower()
-    s["replica_ai_strictness"] = strict if strict in ("max", "high", "normal") else "max"
+    s["replica_ai_strictness"] = strict if strict in ("max", "high", "hunter", "normal") else "max"
     s["replica_ai_drop"] = _to_bool(s.get("replica_ai_drop", True))
     s["hide_resellers"] = _to_bool(s.get("hide_resellers", True))
     s["folk_queries"] = _to_bool(s.get("folk_queries", False))
@@ -244,6 +257,19 @@ def _normalize(s: dict) -> dict:
     s["cred_enabled"] = _to_bool(s.get("cred_enabled", True))
     s["min_photos"] = max(1, min(5, _to_int(s.get("min_photos"), 2)))
     s["cred_min_score"] = max(0, min(90, _to_int(s.get("cred_min_score"), 45)))
+    s["price_drop_pct"] = max(3, min(50, _to_int(s.get("price_drop_pct"), 10)))
+    s["price_drop_tg"] = _to_bool(s.get("price_drop_tg", True))
+    s["price_drop_top_hours"] = max(1, min(168, _to_int(s.get("price_drop_top_hours"), 24)))
+    s["sniper_peak_mode"] = _to_bool(s.get("sniper_peak_mode", True))
+    s["blind_hunt_enabled"] = _to_bool(s.get("blind_hunt_enabled", False))
+    bq = s.get("blind_queries") or ""
+    if isinstance(bq, list):
+        bq = ", ".join(str(x).strip() for x in bq if str(x).strip())
+    bq_parts = [p.strip() for p in str(bq).replace("\n", ",").replace(";", ",").split(",") if p.strip()][:6]
+    s["blind_queries"] = ", ".join(bq_parts) or ", ".join(BLIND_HUNT_QUERIES)
+    s["blind_max_price"] = max(500, min(100_000, _to_int(s.get("blind_max_price"), BLIND_HUNT_MAX_PRICE)))
+    s["blind_vision_limit"] = max(1, min(20, _to_int(s.get("blind_vision_limit"), 8)))
+    s["blind_interval_min"] = max(10, min(720, _to_int(s.get("blind_interval_min"), 30)))
 
     mode = str(s.get("engine_mode") or "auto").lower()
     if mode not in ("auto", "browser", "http"):
@@ -328,6 +354,8 @@ def save_settings(data: dict) -> dict:
         "speed_profile", "parallel_per_site", "photo_check_limit", "extra_pages",
         "vision_local", "vision_ai_enabled", "vision_ai_provider", "vision_ai_base_url", "vision_ai_model",
         "vision_ai_key", "vision_ai_auto", "vision_ai_photos", "vision_ai_second_pass", "vision_ai_hide",
+        "price_drop_pct", "price_drop_tg", "price_drop_top_hours", "sniper_peak_mode",
+        "blind_hunt_enabled", "blind_queries", "blind_max_price", "blind_vision_limit", "blind_interval_min",
         "cred_enabled", "min_photos", "cred_min_score",
         *HUNTER_DEFAULTS.keys(),
     )

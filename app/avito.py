@@ -521,7 +521,21 @@ def _plan_queries(
     expand_cyrillic: bool = False,
     folk: bool | None = None,
     max_queries: int = 6,
+    forced_extra: list[str] | None = None,
 ) -> list[str]:
+    """
+    Запросы скана. forced_extra (v5.3 💎 Архив и Люкс) — «народные» запросы, которые добавляются ВСЕГДА
+    (независимо от настройки folk_queries) и не вытесняются брендами: под них резервируются последние места.
+    """
+    forced = [q.strip() for q in (forced_extra or []) if q and q.strip()]
+    if forced:
+        base = _plan_queries(raw_query, item_type, include_keywords, expand_cyrillic, folk=False,
+                             max_queries=max(1, max_queries - len(forced)))
+        out = list(base)
+        for q in forced:
+            if q.lower() not in [x.lower() for x in out]:
+                out.append(q)
+        return out[:max_queries]
     if folk is None:
         try:
             folk = bool(settings.load_settings().get("folk_queries", False))
@@ -1204,6 +1218,7 @@ def scan_avito_pipeline(
     on_progress: Callable[[int, int, str], None] | None = None,
     folk: bool | None = None,
     mode: str = "normal",
+    forced_extra: list[str] | None = None,
 ) -> dict:
     cfg = settings.load_settings()
     engine_mode = cfg.get("engine_mode", "auto")
@@ -1215,7 +1230,8 @@ def scan_avito_pipeline(
     item_type = (item_type or "both").lower()
 
     queries = _plan_queries(
-        query, item_type=item_type, include_keywords=include_keywords, expand_cyrillic=use_cyr, folk=folk
+        query, item_type=item_type, include_keywords=include_keywords, expand_cyrillic=use_cyr, folk=folk,
+        forced_extra=forced_extra,
     )
     # v5.0 🎯 Smart Hunter, этап 1 — матрица запросов: «Свежий улов» (сначала новые + коридор цены),
     # основной поиск на всю глубину (как в 4.5), «Опечатки и сленг», «Несезонный арбитраж» (20 % бюджета).

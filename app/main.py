@@ -62,7 +62,7 @@ async def lifespan(app: FastAPI):
         pass
 
 
-app = FastAPI(title="Auto-Avito — комбайн ресейлера одежды и обуви", version="5.2.0", lifespan=lifespan)
+app = FastAPI(title="Auto-Avito — комбайн ресейлера одежды и обуви", version="5.3.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -83,7 +83,7 @@ def _comm() -> float:
 # ---------------------------------------------------------------------------
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "version": "5.2.0"}
+    return {"status": "ok", "version": "5.3.0"}
 
 
 @app.get("/api/brands")
@@ -129,6 +129,28 @@ async def scan_manual(payload: ScanManual):
             res.get("fat_count"),
         )
     return res
+
+
+@app.post("/api/scan/blind")
+async def scan_blind():
+    """v5.3 👁 Слепая охота: широкие запросы без бренда → vision-модель → «👁 Находка ИИ» в ленте."""
+    log.info("Слепая охота: запуск")
+    res = await scheduler.run_blind_hunt()
+    if not res.get("skipped") and not res.get("error"):
+        log.info("Слепая охота: сырых=%s, кандидатов=%s, спрошено ИИ=%s, ДА=%s, в ленту=%s", res.get("raw_found"),
+                 res.get("candidates"), res.get("asked"), res.get("yes"), res.get("stored"))
+    return res
+
+
+@app.get("/api/sniper/phase")
+def sniper_phase():
+    """v5.3 🔥 пик-тайм: текущая фаза снайпера и диапазон интервала."""
+    from app import peak_time
+
+    cfg = settings.load_settings()
+    ph = peak_time.phase(cfg)
+    return {"phase": ph, "label": peak_time.PHASE_LABELS.get(ph, ""), "peak": peak_time.is_peak(),
+            "peak_mode": bool(cfg.get("sniper_peak_mode", True))}
 
 
 @app.post("/api/scan/now")
