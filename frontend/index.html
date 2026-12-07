@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Auto-Avito 5.1 — Avito · Юла · Мешок · комбайн ресейлера</title>
+  <title>Auto-Avito 5.2 — Avito · Юла · Мешок · комбайн ресейлера</title>
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
@@ -14,7 +14,7 @@
         <div class="brand-left">
           <div class="logo-mark">A</div>
           <div class="logo-texts">
-            <div class="logo-title">Auto-Avito <span class="ver-tag">4.0</span></div>
+            <div class="logo-title">Auto-Avito <span class="ver-tag">5.2</span></div>
             <div class="logo-sub">Avito · Юла · Мешок</div>
           </div>
         </div>
@@ -91,7 +91,7 @@
                 <button type="button" id="reset-session-btn" class="btn" title="Перезапустить TLS и браузерную сессию, если Avito подтормаживает">
                   🔄 Сброс сессии
                 </button>
-                <button type="button" id="unlock-avito-top" class="btn warn-outline" title="Открыть окно Chrome/Edge текущего гостевого профиля и один раз пройти капчу. Входить в аккаунт не нужно — авторизационные куки всё равно удаляются (гостевой режим)">
+                <button type="button" id="unlock-avito-top" class="btn warn-outline" title="Открыть окно Chrome/Edge с профилем программы и один раз пройти капчу — куки сохранятся для следующих сканов">
                   🔓 Капча / Куки
                 </button>
               </div>
@@ -280,6 +280,12 @@
                 <option value="yellow">🟡 Средние</option>
                 <option value="red">🔴 Подозрительные</option>
                 <option value="unknown">⚪ Неизвестно (не догружены)</option>
+              </select>
+              <select id="filter-cred" title="🧾 Достоверность: недостоверные (1 фото, «цена в лс», предоплата на карту, ИИ-зрение видит другой бренд) скрыты из ленты">
+                <option value="">🧾 Достоверные</option>
+                <option value="warn">🟡 Есть вопросы</option>
+                <option value="bad">🧾 Недостоверные (скрытые)</option>
+                <option value="all">🧾 Все, без отсева</option>
               </select>
               <select id="filter-hunter" title="🎯 Smart Hunter v5: триггеры умного подбора">
                 <option value="">🎯 Все находки</option>
@@ -561,6 +567,23 @@
                 </div>
               </label>
               <label class="check-card">
+                <input type="checkbox" id="set-cred" />
+                <div>
+                  <div class="check-title">🧾 Скрывать недостоверные объявления</div>
+                  <div class="muted">Меньше N фото (по одному снимку подлинность не проверить), «реальная цена в лс», «продано», «фото не мои», предоплата на карту, противоречия бренда/размера/состояния, ИИ-зрение видит другой бренд или другую вещь. Посмотреть скрытое — фильтр «🧾 Недостоверные»</div>
+                </div>
+              </label>
+              <div class="form-grid-2">
+                <div class="field">
+                  <label for="set-min-photos">📷 Минимум фото в объявлении (1–5)</label>
+                  <input id="set-min-photos" type="number" min="1" max="5" step="1" />
+                </div>
+                <div class="field">
+                  <label for="set-cred-min">🧾 Порог доверия, ниже — скрыть (0–90)</label>
+                  <input id="set-cred-min" type="number" min="0" max="90" step="5" />
+                </div>
+              </div>
+              <label class="check-card">
                 <input type="checkbox" id="set-price-cap" />
                 <div>
                   <div class="check-title">🎯 Умный потолок цены в запросе</div>
@@ -769,6 +792,20 @@
                   <input id="set-vai-photos" type="number" min="1" max="8" step="1" />
                 </div>
               </div>
+              <label class="check-card">
+                <input type="checkbox" id="set-vai-second" />
+                <div>
+                  <div class="check-title">🔁 Второй заход, если детали не видны</div>
+                  <div class="muted">Модель ответила «не видно бирок» — отправляем оставшиеся фото (там часто бирки и швы) и объединяем выводы</div>
+                </div>
+              </label>
+              <label class="check-card">
+                <input type="checkbox" id="set-vai-hide" />
+                <div>
+                  <div class="check-title">🙈 Скрывать, если ИИ-зрение видит другой бренд или другую вещь</div>
+                  <div class="muted">Заявлен Stone Island — на фото логотип Zara; заявлена куртка — на фото кроссовки</div>
+                </div>
+              </label>
               <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:6px 0 12px">
                 <button type="button" class="btn sm" id="vai-test-btn">🔌 Проверить подключение</button>
                 <span class="muted" id="vai-test-result"></span>

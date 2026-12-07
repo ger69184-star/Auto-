@@ -38,6 +38,8 @@ def qualifies(item: dict, cfg: dict) -> bool:
         return False
     if item.get("ai_verdict") == "replica" or item.get("legit") == "red" or item.get("dup_of"):
         return False
+    if item.get("cred_reject"):  # v5.2 🧾 1 фото / приманка ценой / ИИ-зрение видит другой бренд
+        return False
     if cfg.get("tg_only_green", True):
         if item.get("ai_verdict") not in ("original", "") and item.get("legit") != "green":
             return False
@@ -161,7 +163,7 @@ def instant_qualifies(item: dict, cfg: dict) -> bool:
     if not cfg.get("tg_enabled") or not cfg.get("tg_token") or not cfg.get("tg_chat_id"):
         return False
     h = item.get("hunter") or {}
-    if not h.get("instant") or item.get("notified_at") or item.get("dup_of"):
+    if not h.get("instant") or item.get("notified_at") or item.get("dup_of") or item.get("cred_reject"):
         return False
     if item.get("ai_verdict") == "replica" or item.get("legit") == "red" or h.get("reseller_profile"):
         return False

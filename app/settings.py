@@ -44,7 +44,7 @@ VISION_PRESETS = {
 
 
 
-SETTINGS_REV = 51  # v5.1: версия схемы настроек (миграции в _migrate)
+SETTINGS_REV = 52  # v5.2: версия схемы настроек (миграции в _migrate)
 
 def _env_proxies() -> list[str]:
     raw = os.getenv("AVITO_PROXIES", "")
@@ -127,8 +127,14 @@ def defaults() -> dict:
         "vision_ai_base_url": VISION_PRESETS["ollama"]["base_url"],
         "vision_ai_model": VISION_PRESETS["ollama"]["model"],
         "vision_ai_key": "",
-        "vision_ai_auto": 3,
-        "vision_ai_photos": 4,
+        "vision_ai_auto": 5,  # v5.2: 3 → 5 лотов на скан
+        "vision_ai_photos": 6,  # v5.2: 4 → 6 (бирки, швы и фурнитура чаще попадают в выборку)
+        "vision_ai_second_pass": True,  # v5.2: «не видно деталей» → второй заход с оставшимися фото
+        "vision_ai_hide": True,  # v5.2: скрывать лоты, где ИИ-зрение увидело другой бренд / другую вещь
+        # v5.2 🧾 достоверность: минимум фото и порог доверия (1 фото / приманка ценой / противоречия → скрыть)
+        "cred_enabled": True,
+        "min_photos": 2,
+        "cred_min_score": 45,
     }
 
 
@@ -231,8 +237,13 @@ def _normalize(s: dict) -> dict:
     s["vision_ai_base_url"] = str(s.get("vision_ai_base_url") or "").strip().rstrip("/")[:200]
     s["vision_ai_model"] = str(s.get("vision_ai_model") or "").strip()[:120]
     s["vision_ai_key"] = str(s.get("vision_ai_key") or "").strip()[:300]
-    s["vision_ai_auto"] = max(0, min(15, _to_int(s.get("vision_ai_auto"), 3)))
-    s["vision_ai_photos"] = max(1, min(8, _to_int(s.get("vision_ai_photos"), 4)))
+    s["vision_ai_auto"] = max(0, min(15, _to_int(s.get("vision_ai_auto"), 5)))
+    s["vision_ai_photos"] = max(1, min(8, _to_int(s.get("vision_ai_photos"), 6)))
+    s["vision_ai_second_pass"] = _to_bool(s.get("vision_ai_second_pass", True))
+    s["vision_ai_hide"] = _to_bool(s.get("vision_ai_hide", True))
+    s["cred_enabled"] = _to_bool(s.get("cred_enabled", True))
+    s["min_photos"] = max(1, min(5, _to_int(s.get("min_photos"), 2)))
+    s["cred_min_score"] = max(0, min(90, _to_int(s.get("cred_min_score"), 45)))
 
     mode = str(s.get("engine_mode") or "auto").lower()
     if mode not in ("auto", "browser", "http"):
@@ -293,6 +304,10 @@ def _migrate(s: dict, rev: int) -> dict:
     """v4.5: разовые правки сохранённых настроек, ухудшавших подбор в 4.0–4.4."""
     if rev < 45:
         s["folk_queries"] = False
+    if rev < 52 and _to_int(s.get("vision_ai_photos"), 4) == 4:
+        s["vision_ai_photos"] = 6  # v5.2: старое значение по умолчанию → новое
+    if rev < 52 and _to_int(s.get("vision_ai_auto"), 3) == 3:
+        s["vision_ai_auto"] = 5
     return s
 
 
@@ -312,7 +327,8 @@ def save_settings(data: dict) -> dict:
         "browser_block_media",
         "speed_profile", "parallel_per_site", "photo_check_limit", "extra_pages",
         "vision_local", "vision_ai_enabled", "vision_ai_provider", "vision_ai_base_url", "vision_ai_model",
-        "vision_ai_key", "vision_ai_auto", "vision_ai_photos",
+        "vision_ai_key", "vision_ai_auto", "vision_ai_photos", "vision_ai_second_pass", "vision_ai_hide",
+        "cred_enabled", "min_photos", "cred_min_score",
         *HUNTER_DEFAULTS.keys(),
     )
     # v4.3: ручная правка параметра пресета без явного выбора профиля → профиль «custom»

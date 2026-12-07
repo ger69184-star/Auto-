@@ -5,8 +5,9 @@
   * Ollama на этом же ПК (бесплатно, офлайн, без блокировок): `ollama pull qwen3-vl:8b` → провайдер «ollama»;
   * любой OpenAI-совместимый сервер /v1/chat/completions (ProxyAPI.ru, OpenRouter, свой прокси) — нужен ключ.
 
-Модели отправляются только фото (до 4–6 штук, уменьшенные до 896 px) + бренд и тип вещи. Цена, описание и
-продавец НЕ передаются — чтобы вердикт был чисто визуальным. Ответ — строгий JSON:
+Модели отправляются только фото (до 6 штук, уменьшенные до 896 px) + заголовок, бренд, тип и размер. Цена, описание
+и продавец НЕ передаются — чтобы вердикт был чисто визуальным. v5.2: модель ещё проверяет достоверность объявления —
+та ли вещь на фото, одна ли вещь на всех фото, не фото ли из интернета, какой размер на бирке. Ответ — строгий JSON:
 вердикт original / replica / unclear, уверенность, что видно на фото, пункты проверки бренда и что запросить.
 Результат кэшируется в базе (listings.vision_json) и учитывается 🤖 ИИ-антирепликой с большим весом.
 """
@@ -66,28 +67,50 @@ BRAND_CHECKS = {
     "Питерский Щит": "щит-логотип (ровные контуры, шелкография без трещин), бирка ворота «Питерский Щит»",
 }
 
-PROMPT = """Ты — опытный эксперт по легит-чеку (проверке подлинности) брендовой одежды и обуви для ресейла.
-Тебе дают ТОЛЬКО фотографии вещи из объявления. Цена, описание и продавец намеренно скрыты — оценивай исключительно то,
-что видно на фото. Не делай выводов из качества съёмки или фона — смотри на саму вещь.
+PROMPT = """Ты — опытный эксперт по легит-чеку (проверке подлинности) брендовой одежды и обуви для ресейла и
+по выявлению недостоверных объявлений. Тебе дают ТОЛЬКО фотографии из объявления (по порядку: фото 1, фото 2, …)
+и то, что заявил продавец. Цена, описание и продавец намеренно скрыты — оценивай только то, что видно на фото.
 
+Заявлено продавцом (это не доказательство — проверь по фото): «{title}»
 Заявленный бренд: {brand}
-Тип вещи: {category}
+Тип вещи: {category}{size_line}
+Фото: {photo_hints}
 Что проверить для этого бренда: {brand_checks}
 Общие пункты: {generic}
 
+Порядок работы:
+1. Что за вещь на каждом фото? Одна ли это вещь на всех фото (цвет, модель, детали совпадают)? → same_item.
+2. Совпадает ли вещь на фото с заявленной (тип, модель)? → item_match. Чей логотип/бирка видны? → brand_seen, brand_match.
+3. Это снимки самого продавца (дом, вешалка, пол, рука, зеркало, разный свет) или фото из интернета/каталога
+   (идеальный студийный фон, рендер, модель в студии, водяные знаки магазина, Poizon/1688)? → stock_photos.
+4. Прочитай бирки и ярлыки: размер, артикул/style code, страна → size_on_tag, style_code, tags_seen.
+5. Пройди пункты проверки бренда → checks, затем вердикт.
+6. Состояние по фото от 1 до 10 и замеченные дефекты (пятна, потёртости, катышки, дыры) → condition_score, defects.
+
 Правила:
-- «replica» — только если на фото есть КОНКРЕТНЫЕ визуальные признаки подделки (кривой/неправильный логотип, ошибки на бирке,
-  неправильная фурнитура и т.п.). Назови их.
-- «original» — только если видны характерные детали оригинала (бирки, логотип, фурнитура) и нет признаков подделки.
-- «unclear» — если ключевые детали (логотип крупно, бирки) не видны или фото слишком мелкие. Это нормальный ответ.
-- confidence — 0..100, насколько ты уверен по увиденному. Не завышай.
-- Пиши кратко и по-русски.
+- «replica» — только если на фото есть КОНКРЕТНЫЕ визуальные признаки подделки (кривой/неправильный логотип, ошибки на
+  бирке, неправильная фурнитура, неверный шрифт). Назови их в red_flags. Уверенность выше 70 — только при двух и более признаках.
+- «original» — только если крупно видны характерные детали оригинала (бирки, логотип, фурнитура) и нет признаков подделки.
+- «unclear» — если ключевые детали не видны или фото мелкие. Это нормальный ответ, не угадывай.
+- confidence — 0..100: выше 80 только когда бирка или логотип видны крупно и чётко. Не завышай.
+- brand_match «no» — только если на фото явно ДРУГОЙ бренд или логотип не того бренда; не видно — «unknown».
+- item_match «no» — только если на фото явно другая вещь (заявлена куртка — на фото кроссовки; другой цвет/модель).
+- Неизвестное поле — null или «unknown». Пиши кратко и по-русски.
 
 Ответь СТРОГО одним JSON-объектом без пояснений вокруг:
 {{"verdict": "original|replica|unclear", "confidence": 0-100, "item": "что за вещь на фото (тип, цвет, модель если узнаёшь)",
-"brand_visible": true/false, "brand_match": "yes|no|unknown",
-"checks": [{{"point": "что проверял", "status": "ok|bad|unknown", "note": "что видно"}}],
-"red_flags": ["..."], "green_flags": ["..."], "condition": "состояние по фото", "ask_seller": ["какие фото запросить"]}}"""
+"item_match": "yes|no|unknown", "same_item": "yes|no|unknown", "brand_visible": true/false, "brand_seen": "бренд на логотипе/бирке или null",
+"brand_match": "yes|no|unknown", "stock_photos": true/false, "photos_real": "сколько фото похожи на снимки самого продавца (число)",
+"tags_seen": ["какие бирки/ярлыки видны: ворот, состав, Certilogo, артикул на языке…"], "size_on_tag": "размер с бирки или null",
+"style_code": "артикул с бирки или null",
+"checks": [{{"point": "что проверял", "status": "ok|bad|unknown", "note": "что видно (номер фото)"}}],
+"red_flags": ["..."], "green_flags": ["..."], "condition": "состояние по фото", "condition_score": 1-10,
+"defects": ["..."], "ask_seller": ["какие фото запросить"]}}"""
+
+REPAIR_PROMPT = """Твой прошлый ответ не был корректным JSON. Посмотри на фото ещё раз и верни ТОЛЬКО один JSON-объект
+(без markdown, без пояснений) с полями: verdict (original|replica|unclear), confidence (0-100), item, item_match
+(yes|no|unknown), same_item, brand_visible, brand_seen, brand_match (yes|no|unknown), stock_photos, red_flags, green_flags,
+condition_score (1-10), defects, ask_seller. Заявленный бренд: {brand}. Заявлено: «{title}»."""
 
 
 def configured(cfg: dict | None = None) -> bool:
@@ -111,10 +134,11 @@ def _img_b64(data: bytes) -> str | None:
         return None
 
 
-def pick_photos(listing: dict, max_photos: int) -> list[str]:
+def photo_plan(listing: dict, max_photos: int) -> list[tuple[str, str]]:
     """
-    Какие фото отправить: сначала крупные планы бирок/деталей (их нашёл локальный осмотр), потом первое фото,
-    потом остальные по порядку. Дубли снимков пропускаем.
+    v5.2: какие фото отправить и с какой подсказкой: сначала крупные планы бирок (их нашёл локальный осмотр), потом
+    первое фото (общий вид), детали, живые снимки, в конце студийные. Одинаковые снимки (pHash) и мелкие/размытые
+    (если есть из чего выбрать) пропускаем. Возвращает [(url, «бирка крупно» / «общий вид» / …)].
     """
     imgs = listing.get("images") if isinstance(listing.get("images"), list) else []
     if not imgs and listing.get("image_url"):
@@ -122,31 +146,109 @@ def pick_photos(listing: dict, max_photos: int) -> list[str]:
     imgs = [u for u in imgs if str(u or "").startswith("http")]
     loc = ((listing.get("vision") or {}).get("local") or listing.get("vision_local") or {})
     per = loc.get("per_photo") or []
+    hashes = loc.get("hashes") or []
+    if not (per and len(per) <= len(imgs)):
+        per = []
+    meta = [per[i] if i < len(per) else {} for i in range(len(imgs))]
+
+    def poor(i: int) -> bool:
+        return bool(meta[i].get("blurry") or meta[i].get("lowres"))
+
     order: list[int] = []
-    if per and len(per) <= len(imgs):
-        order += [i for i, p in enumerate(per) if p.get("tag")]
-        order += [i for i, p in enumerate(per) if p.get("detail") and i not in order]
-    if 0 not in order and imgs:
+    order += [i for i, p in enumerate(meta) if p.get("tag")]
+    if imgs and 0 not in order:
         order.insert(min(1, len(order)), 0)
+    order += [i for i, p in enumerate(meta) if p.get("detail") and i not in order]
+    order += [i for i, p in enumerate(meta) if p.get("live") and not poor(i) and i not in order]
+    order += [i for i in range(len(imgs)) if i not in order and not meta[i].get("studio") and not poor(i)]
     order += [i for i in range(len(imgs)) if i not in order]
-    return [imgs[i] for i in order[:max(1, max_photos)]]
+    # дубли одного снимка не отправляем — место под другое фото
+    seen_h: set = set()
+    uniq: list[int] = []
+    for i in order:
+        h = hashes[i] if i < len(hashes) else None
+        if h and h in seen_h:
+            continue
+        if h:
+            seen_h.add(h)
+        uniq.append(i)
+    n = max(1, max_photos)
+    good = [i for i in uniq if not poor(i)]
+    chosen = (good + [i for i in uniq if poor(i)])[:n] if len(good) >= min(n, 2) else uniq[:n]
+    chosen.sort(key=lambda i: uniq.index(i))
+
+    def hint(i: int) -> str:
+        p = meta[i]
+        if p.get("tag"):
+            return "крупно бирка/этикетка"
+        if p.get("detail"):
+            return "крупный план детали"
+        if i == 0:
+            return "первое фото объявления (общий вид)"
+        if p.get("studio"):
+            return "студийный/каталожный фон"
+        if p.get("live"):
+            return "живой снимок"
+        return "фото объявления"
+
+    return [(imgs[i], hint(i)) for i in chosen]
+
+
+def pick_photos(listing: dict, max_photos: int) -> list[str]:
+    return [u for u, _ in photo_plan(listing, max_photos)]
+
+
+def _loads_loose(text: str) -> dict | None:
+    """JSON с типичными огрехами моделей: висячие запятые, True/False/None, «умные» кавычки, комментарии."""
+    for cand in (text, None):
+        t = cand if cand is not None else (
+            re.sub(r",\s*([}\]])", r"\1", re.sub(r"//[^\n]*", "", text))
+            .replace("\u201c", '"').replace("\u201d", '"').replace("\u00ab", '"').replace("\u00bb", '"'))
+        if cand is None:
+            t = re.sub(r"(?<=[:\[,\s])True(?=[\s,}\]])", "true", t)
+            t = re.sub(r"(?<=[:\[,\s])False(?=[\s,}\]])", "false", t)
+            t = re.sub(r"(?<=[:\[,\s])None(?=[\s,}\]])", "null", t)
+        try:
+            v = json.loads(t)
+            return v if isinstance(v, dict) else None
+        except Exception:  # noqa: BLE001
+            continue
+    return None
 
 
 def _extract_json(text: str) -> dict | None:
     if not text:
         return None
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)  # рассуждения qwen3 / deepseek
     text = re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.MULTILINE).strip()
-    try:
-        return json.loads(text)
-    except Exception:  # noqa: BLE001
-        pass
+    v = _loads_loose(text)
+    if v is not None:
+        return v
+    start = text.find("{")
+    if start < 0:
+        return None
+    # первый сбалансированный объект {...}
+    depth, in_str, esc = 0, False, False
+    for i in range(start, len(text)):
+        ch = text[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return _loads_loose(text[start:i + 1])
     m = re.search(r"\{.*\}", text, flags=re.DOTALL)
-    if m:
-        try:
-            return json.loads(m.group(0))
-        except Exception:  # noqa: BLE001
-            return None
-    return None
+    return _loads_loose(m.group(0)) if m else None
 
 
 def normalize_result(raw: dict | None, model: str = "") -> dict:
@@ -176,13 +278,54 @@ def normalize_result(raw: dict | None, model: str = "") -> dict:
             checks.append({"point": str(c["point"])[:120], "status": st if st in ("ok", "bad", "unknown") else "unknown",
                            "note": str(c.get("note") or "")[:200]})
     bm = str(raw.get("brand_match") or "unknown").lower()
+
+    def _yn(key: str) -> str:
+        v = raw.get(key)
+        if isinstance(v, bool):
+            return "yes" if v else "no"
+        v = str(v or "unknown").strip().lower()
+        v = {"да": "yes", "нет": "no", "true": "yes", "false": "no"}.get(v, v)
+        return v if v in ("yes", "no", "unknown") else "unknown"
+
+    def _bool(key: str):
+        v = raw.get(key)
+        if isinstance(v, bool):
+            return v
+        v = str(v or "").strip().lower()
+        return True if v in ("true", "yes", "да", "1") else (False if v in ("false", "no", "нет", "0") else None)
+
+    def _str(key: str, n: int = 40) -> str:
+        v = str(raw.get(key) or "").strip()
+        return "" if v.lower() in ("null", "none", "unknown", "нет", "не видно", "-", "n/a") else v[:n]
+
+    def _num(key: str, lo: int, hi: int):
+        try:
+            m = re.search(r"\d+(?:[.,]\d+)?", str(raw.get(key)))
+            return max(lo, min(hi, int(round(float(m.group(0).replace(",", ".")))))) if m else None
+        except (TypeError, ValueError):
+            return None
+
+    brand_seen = _str("brand_seen", 60)
+    if brand_seen.lower() in ("no", "false", "не виден", "не видно", "нет логотипа"):
+        brand_seen = ""
     return {
         "verdict": verdict,
         "confidence": conf,
         "item": str(raw.get("item") or "")[:160],
         "brand_visible": bool(raw.get("brand_visible")),
         "brand_match": bm if bm in ("yes", "no", "unknown") else "unknown",
-        "checks": checks[:8],
+        # v5.2: достоверность по фото — та ли вещь, одна ли вещь на всех фото, чужие/каталожные фото, бирки
+        "brand_seen": brand_seen,
+        "item_match": _yn("item_match"),
+        "same_item": _yn("same_item"),
+        "stock_photos": _bool("stock_photos"),
+        "photos_real": _num("photos_real", 0, 20),
+        "tags_seen": _list("tags_seen", 6),
+        "size_on_tag": _str("size_on_tag", 20),
+        "style_code": _str("style_code", 40),
+        "condition_score": _num("condition_score", 1, 10),
+        "defects": _list("defects", 5),
+        "checks": checks[:10],
         "red_flags": _list("red_flags"),
         "green_flags": _list("green_flags"),
         "condition": str(raw.get("condition") or "")[:160],
@@ -201,7 +344,12 @@ def _post(url: str, payload: dict, headers: dict, timeout: int) -> dict:
     return r.json()
 
 
-def call_model(images_b64: list[str], prompt: str, cfg: dict, timeout: int = TIMEOUT_SEC) -> str:
+def call_model(images_b64: list[str], prompt: str, cfg: dict, timeout: int = TIMEOUT_SEC,
+               closeups: set[int] | None = None) -> str:
+    """
+    Один запрос к vision-модели. closeups — индексы фото-крупных планов (бирки): для OpenAI-совместимых серверов они
+    уходят с detail=high (мелкий текст бирок читается), остальные — detail=auto.
+    """
     provider = cfg.get("vision_ai_provider") or "custom"
     base = str(cfg.get("vision_ai_base_url") or "").rstrip("/")
     model = cfg.get("vision_ai_model") or ""
@@ -213,59 +361,150 @@ def call_model(images_b64: list[str], prompt: str, cfg: dict, timeout: int = TIM
         root = re.sub(r"/v1$", "", base)
         data = _post(f"{root}/api/chat", {
             "model": model, "stream": False, "format": "json",
-            "options": {"temperature": 0.1, "num_ctx": 12288},
+            "options": {"temperature": 0.1, "num_ctx": 16384},
             "messages": [{"role": "user", "content": prompt, "images": images_b64}],
         }, {}, timeout)
         return str(((data or {}).get("message") or {}).get("content") or "")
     url = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
     headers = {"Authorization": f"Bearer {key}"} if key else {}
     content: list[dict] = [{"type": "text", "text": prompt}]
-    content += [{"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b}"}} for b in images_b64]
-    data = _post(url, {"model": model, "temperature": 0.1, "max_tokens": 900,
-                       "messages": [{"role": "user", "content": content}]}, headers, timeout)
+    closeups = closeups or set()
+    content += [{"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b}",
+                                                    "detail": "high" if i in closeups else "auto"}}
+                for i, b in enumerate(images_b64)]
+    payload = {"model": model, "temperature": 0.1, "max_tokens": 1400, "messages": [{"role": "user", "content": content}]}
+    if provider in ("proxyapi", "openrouter"):
+        payload["response_format"] = {"type": "json_object"}
+    try:
+        data = _post(url, payload, headers, timeout)
+    except RuntimeError as e:
+        if "response_format" not in payload or "HTTP 4" not in str(e):
+            raise
+        payload.pop("response_format")  # сервер/модель не поддерживает JSON-режим — повторяем без него
+        data = _post(url, payload, headers, timeout)
     try:
         return str(data["choices"][0]["message"]["content"] or "")
     except Exception as e:  # noqa: BLE001
         raise RuntimeError(f"неожиданный ответ сервера: {str(data)[:200]}") from e
 
 
-def build_prompt(brand: str, category: str) -> str:
+def build_prompt(brand: str, category: str, title: str = "", size: str = "", hints: list[str] | None = None) -> str:
     cat = category if category in GENERIC_CHECKS else "clothing"
     bc = BRAND_CHECKS.get(brand) or AUTH_TAG_HINTS.get(brand) or (SNEAKER_AUTH_HINT if cat == "footwear" else "")
+    hints = hints or []
+    ph = "; ".join(f"фото {i + 1} — {h}" for i, h in enumerate(hints)) if hints else "по порядку объявления"
     return PROMPT.format(
+        title=(title or "").strip()[:140] or "не указано",
         brand=brand or "не указан (определи по логотипу, если виден)",
         category={"clothing": "одежда", "footwear": "обувь"}.get(cat, "одежда"),
+        size_line=f"\nЗаявленный размер: {size.strip()[:20]}" if (size or "").strip() else "",
+        photo_hints=ph,
         brand_checks=bc or "логотип, бирки, качество исполнения",
         generic="; ".join(GENERIC_CHECKS[cat]),
     )
 
 
-def analyze_listing(listing: dict, cfg: dict | None = None, timeout: int = TIMEOUT_SEC) -> dict:
-    """Скачивает фото, спрашивает vision-модель и возвращает нормализованный вердикт (или {'error': ...})."""
-    cfg = cfg or settings.load_settings()
-    urls = pick_photos(listing, int(cfg.get("vision_ai_photos", 4) or 4))
-    if not urls:
-        return {"error": "у лота нет фото", "ts": int(time.time())}
-    b64s: list[str] = []
-    for u in urls:
+def _download(urls: list[str]) -> list[tuple[int, str]]:
+    """Скачивает фото параллельно (по 10 с на фото) → [(индекс в urls, base64)] в исходном порядке."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _one(u: str) -> str | None:
         resp = fetcher.fetch_binary(u, timeout=10)
         if resp is not None and resp.status_code == 200 and resp.content:
-            b = _img_b64(resp.content)
-            if b:
-                b64s.append(b)
-    if not b64s:
+            return _img_b64(resp.content)
+        return None
+
+    if not urls:
+        return []
+    with ThreadPoolExecutor(max_workers=min(6, len(urls))) as ex:
+        res = list(ex.map(_one, urls))
+    return [(i, b) for i, b in enumerate(res) if b]
+
+
+def _ask(b64s: list[str], hints: list[str], listing: dict, cfg: dict, timeout: int) -> tuple[dict | None, str]:
+    """Запрос + одна попытка починить ответ, если модель вернула не JSON."""
+    brand = listing.get("brand") or ""
+    title = str(listing.get("title") or "")
+    prompt = build_prompt(brand, listing.get("category") or "clothing", title, str(listing.get("size") or ""), hints)
+    closeups = {i for i, h in enumerate(hints) if "бирк" in h or "крупный" in h}
+    text = call_model(b64s, prompt, cfg, timeout=timeout, closeups=closeups)
+    raw = _extract_json(text)
+    if raw is None or not (raw.get("verdict") or raw.get("item")):
+        text2 = call_model(b64s, REPAIR_PROMPT.format(brand=brand or "не указан", title=title[:120] or "не указано"),
+                           cfg, timeout=timeout)
+        raw2 = _extract_json(text2)
+        if raw2 is not None:
+            return raw2, text2
+    return raw, text
+
+
+def _merge_passes(first: dict, second: dict) -> dict:
+    """Итог двух заходов: берём более определённый вердикт, флаги и бирки — объединяем."""
+    def rank(r: dict) -> tuple:
+        return (r.get("verdict") != "unclear", r.get("confidence") or 0)
+
+    best, other = (second, first) if rank(second) > rank(first) else (first, second)
+    out = dict(best)
+    for k in ("red_flags", "green_flags", "tags_seen", "defects", "ask_seller"):
+        merged = list(dict.fromkeys((best.get(k) or []) + (other.get(k) or [])))
+        out[k] = merged[:6]
+    for k in ("brand_seen", "size_on_tag", "style_code"):
+        out[k] = best.get(k) or other.get(k) or ""
+    for k in ("item_match", "same_item", "brand_match"):
+        if best.get(k) == "unknown" and other.get(k) in ("yes", "no"):
+            out[k] = other[k]
+    if out.get("stock_photos") is None:
+        out["stock_photos"] = other.get("stock_photos")
+    out["brand_visible"] = bool(best.get("brand_visible") or other.get("brand_visible"))
+    out["checks"] = (best.get("checks") or []) + [c for c in (other.get("checks") or [])
+                                                  if c.get("point") not in {x.get("point") for x in best.get("checks") or []}]
+    out["checks"] = out["checks"][:10]
+    out["passes"] = 2
+    return out
+
+
+def analyze_listing(listing: dict, cfg: dict | None = None, timeout: int = TIMEOUT_SEC) -> dict:
+    """
+    Скачивает фото, спрашивает vision-модель и возвращает нормализованный вердикт (или {'error': ...}).
+    v5.2: до 6 фото (бирки первыми, без дублей и размытых), подсказки «фото 2 — бирка крупно», починка не-JSON ответа,
+    второй заход с оставшимися фото, если ключевые детали не видны (vision_ai_second_pass).
+    """
+    cfg = cfg or settings.load_settings()
+    n = int(cfg.get("vision_ai_photos", 6) or 6)
+    plan = photo_plan(listing, 12)
+    if not plan:
+        return {"error": "у лота нет фото", "ts": int(time.time())}
+    first = plan[:n]
+    got = _download([u for u, _ in first])
+    if not got:
         return {"error": "не удалось скачать фото с площадки", "ts": int(time.time())}
-    prompt = build_prompt(listing.get("brand") or "", listing.get("category") or "clothing")
+    b64s = [b for _, b in got]
+    hints = [first[i][1] for i, _ in got]
+    model = str(cfg.get("vision_ai_model") or "")
     t0 = time.time()
     try:
-        text = call_model(b64s, prompt, cfg, timeout=timeout)
+        raw, text = _ask(b64s, hints, listing, cfg, timeout)
     except Exception as e:  # noqa: BLE001
         return {"error": f"ИИ-зрение недоступно: {str(e)[:200]}", "ts": int(time.time())}
-    raw = _extract_json(text)
     if raw is None:
         return {"error": f"модель ответила не JSON: {text[:160]}", "ts": int(time.time())}
-    res = normalize_result(raw, str(cfg.get("vision_ai_model") or ""))
+    res = normalize_result(raw, model)
     res["photos"] = len(b64s)
+    res["passes"] = 1
+    rest = plan[n:]
+    if (cfg.get("vision_ai_second_pass", True) and res["verdict"] == "unclear" and res["confidence"] < 60
+            and len(rest) >= 2 and time.time() - t0 < timeout * 0.6):
+        # второй заход: оставшиеся фото (+ первое для контекста) — часто там бирки и швы
+        second = [plan[0]] + rest[:max(1, n - 1)]
+        got2 = _download([u for u, _ in second])
+        if len(got2) >= 2:
+            try:
+                raw2, _ = _ask([b for _, b in got2], [second[i][1] for i, _ in got2], listing, cfg, timeout)
+            except Exception:  # noqa: BLE001
+                raw2 = None
+            if raw2 is not None:
+                res = _merge_passes(res, normalize_result(raw2, model))
+                res["photos"] = len(b64s) + len(got2) - 1
     res["sec"] = round(time.time() - t0, 1)
     return res
 
@@ -349,6 +588,18 @@ def auto_candidates(rows: list[dict], limit: int) -> list[int]:
         v = r.get("vision") or {}
         return bool((v.get("ai") or {}).get("verdict"))
 
-    cand = [r for r in rows if r.get("id") and r.get("brand") and not _has_ai(r) and r.get("ai_verdict") != "replica"]
-    cand.sort(key=lambda r: (0 if r.get("brand") in HIGH_FAKE_RISK_BRANDS else 1, -(r.get("est_profit") or 0)))
+    def _n_photos(r: dict) -> int:
+        return len([u for u in (r.get("images") or []) if u]) or (1 if r.get("image_url") else 0)
+
+    def _tags(r: dict) -> int:
+        loc = (r.get("vision") or {}).get("local") or r.get("vision_local") or {}
+        return int(loc.get("tags") or 0) + int(loc.get("details") or 0)
+
+    # v5.2: недостоверные и лоты с одним фото не тратят запросы; среди хайп-брендов первыми — спорные
+    # (вердикт «проверить») и те, где локальный осмотр нашёл крупные планы бирок (модели есть что читать)
+    cand = [r for r in rows if r.get("id") and r.get("brand") and not _has_ai(r) and r.get("ai_verdict") != "replica"
+            and not r.get("cred_reject") and _n_photos(r) >= 2]
+    cand.sort(key=lambda r: (0 if r.get("brand") in HIGH_FAKE_RISK_BRANDS else 1,
+                             0 if r.get("ai_verdict") == "check" else 1,
+                             -min(2, _tags(r)), -(r.get("est_profit") or 0)))
     return [int(r["id"]) for r in cand[:max(0, limit)]]

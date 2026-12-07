@@ -1716,3 +1716,15 @@ label.check-title { display: block; cursor: pointer; }
 .nuance-badge.hk-bad { background: rgba(248, 113, 113, .12); color: #fca5a5; border-color: rgba(248, 113, 113, .4); }
 .metric-pill.hk-pill { border-color: rgba(250, 204, 21, .35); }
 .hk-log { margin-top: 3px; font-size: 11.5px; }
+
+/* v5.2 🧾 достоверность объявления + факты ИИ-зрения */
+.cred-badge { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 600; border: 1px solid var(--line); white-space: nowrap; }
+.cred-badge b { font-weight: 800; }
+.cred-badge.cred-bad { color: var(--red); border-color: rgba(239, 68, 68, .45); background: rgba(239, 68, 68, .08); }
+.cred-badge.cred-warn { color: var(--yellow); border-color: rgba(245, 158, 11, .45); background: rgba(245, 158, 11, .08); }
+.cred-box { margin: 8px 0; padding: 8px 10px; border-radius: 10px; border: 1px solid rgba(245, 158, 11, .35); background: rgba(245, 158, 11, .06); }
+.cred-box.cred-bad { border-color: rgba(239, 68, 68, .45); background: rgba(239, 68, 68, .06); }
+.cred-box.cred-ok { border-color: rgba(34, 197, 94, .35); background: rgba(34, 197, 94, .05); }
+.cred-box li.warn { color: var(--yellow); }
+.vai-facts { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
+.vai-facts span { font-size: 12px; padding: 2px 8px; border-radius: 8px; background: rgba(255, 255, 255, .05); }

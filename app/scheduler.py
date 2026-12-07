@@ -8,8 +8,8 @@ import re
 import time
 from datetime import datetime, timezone
 
-from app import blacklist, db, fetcher, guest_engine, hunter, settings, telegram, vision, vision_ai, vision_local
-from app.common import count_junk_reason, deep_reseller_reason, stage1_reset, stage1_snapshot
+from app import blacklist, credibility, db, fetcher, guest_engine, hunter, settings, telegram, vision, vision_ai, vision_local
+from app.common import count_unreliable, count_junk_reason, deep_reseller_reason, stage1_reset, stage1_snapshot, unreliable_snapshot
 from app.avito import reset_all_engines
 from app.config import HIGH_FAKE_RISK_BRANDS, SOURCES, resolve_scan_sources
 from app.matcher import score_against_filter
@@ -160,6 +160,8 @@ def _deep_fetch_candidates(cands: list[dict], cfg: dict) -> int:
         if len(full.get("images") or []) > len(it.get("images") or []):
             it["images"] = full["images"]
             it["image_url"] = full.get("image_url") or it.get("image_url")
+        if full.get("photo_count"):
+            it["photo_count"] = int(full["photo_count"])  # v5.2: точное число фото со страницы
         for k in ("seller", "seller_rating", "seller_since", "seller_reviews", "seller_type", "seller_id", "seller_url",
                   "seller_active_ads", "seller_new_ads", "seller_household", "location", "size"):
             if full.get(k) not in (None, "", -1) and it.get(k) in (None, "", -1):
@@ -250,7 +252,8 @@ def store_items_for_filter(
     replicas = 0
     comm = float(cfg.get("commission_pct", 7.0) or 7.0)
     pipe = {"banned": 0, "photo_dupes": 0, "deep_fetched": 0, "candidates": 0, "trust_red": 0, "resellers": 0,
-            "notified": 0, "vision_checked": 0, "vision_ai_queued": 0}
+            "notified": 0, "vision_checked": 0, "vision_ai_queued": 0, "unreliable": 0, "few_photos": 0}
+    cred_on = bool(cfg.get("cred_enabled", True))
     stored_rows: list[dict] = []
 
     # ЧС продавцов (на случай лотов, пришедших не через enrich_and_filter — импорт, снайпер)
@@ -334,6 +337,17 @@ def store_items_for_filter(
             if drop_replicas and raw.get("ai_verdict") == "replica":
                 replicas += 1
                 continue
+        if cred_on:
+            # v5.2 🧾 после догрузки и осмотра фото: точное число фото (< 2 — не берём), дубли одного снимка,
+            # приманка ценой, предоплата на карту, противоречия заголовка/параметров/описания/фото
+            cr = credibility.check(raw, cfg)
+            if cr["reject"]:
+                pipe["unreliable"] += 1
+                if any(i["code"] == "few_photos" and i["sev"] == "hard" for i in cr["issues"]):
+                    pipe["few_photos"] += 1
+                count_junk_reason(raw.get("source") or "", credibility.short(cr))
+                count_unreliable(cr)
+                continue
         raw["score"] = score
         raw["reasons"] = reasons
         raw["filter_id"] = fid
@@ -412,6 +426,10 @@ def store_items_for_filter(
 LAST_PIPELINE: dict = {}
 
 
+def unreliable_total() -> int:
+    return int(sum(unreliable_snapshot().values()))
+
+
 def pipeline_reset() -> None:
     LAST_PIPELINE.clear()
     stage1_reset()
@@ -435,6 +453,11 @@ def pipeline_report(replicas: int) -> dict:
         "notified": int(LAST_PIPELINE.get("notified") or 0),
         "vision_checked": int(LAST_PIPELINE.get("vision_checked") or 0),
         "vision_ai_queued": int(LAST_PIPELINE.get("vision_ai_queued") or 0),
+        # v5.2: 🧾 недостоверные (по выдаче + после догрузки), из них «меньше N фото», разбивка по причинам
+        "unreliable": unreliable_total(),
+        "few_photos": int(unreliable_snapshot().get("few_photos", 0)),
+        "unreliable_by": unreliable_snapshot(),
+        "unreliable_labels": credibility.SHORT,
         # v5.0: 🎯 Smart Hunter — сработавшие триггеры (Hidden Gems, Бытовой профиль, Мгновенный выкуп …)
         "hunter": hunter.stats_snapshot(),
         "hunter_labels": hunter.TRIGGER_LABELS,

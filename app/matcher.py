@@ -2571,6 +2571,20 @@ def score_against_filter(
             listing["hunter_enrich"] = h.get("enrich", 0)
     except Exception:  # noqa: BLE001 — Smart Hunter не должен ломать базовую оценку
         pass
+    # v5.2 🧾 достоверность: мягкие вопросы (противоречия, контакты вне площадки, каталожные фото) снижают балл;
+    # жёсткие (1 фото, приманка ценой) отсекает конвейер скана и лента
+    try:
+        from app import credibility
+
+        cr = credibility.check(listing, cfg, listing.get("brand") or "", listing.get("category") or "")
+        listing["cred_score"] = cr["score"]
+        listing["cred_reject"] = cr["reject"]
+        soft = [i for i in cr["issues"] if i["sev"] == "soft"]
+        if soft and not cr["reject"]:
+            score -= min(12, (100 - cr["score"]) // 4)
+            reasons.append(f"🧾 Достоверность {cr['score']}/100: {soft[0]['text']}")
+    except Exception:  # noqa: BLE001
+        pass
 
     return max(0, min(100, score)), reasons, True
 

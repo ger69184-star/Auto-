@@ -298,6 +298,7 @@ def stage1_reset() -> None:
     with _STAGE1_LOCK:
         _STAGE1.update({"total": 0, "rules": {}, "examples": []})
         _JUNK_REASONS.clear()
+        _UNRELIABLE.clear()
 
 
 def stage1_snapshot() -> dict:
@@ -321,6 +322,34 @@ def _antifake_enabled() -> bool:
         return bool(cfg.get("replica_ai_enabled", True)) and bool(cfg.get("replica_ai_drop", True))
     except Exception:  # noqa: BLE001
         return True
+
+
+def _cred_cfg() -> dict:
+    try:
+        from app import settings
+
+        cfg = settings.load_settings()
+        return {k: cfg.get(k) for k in ("cred_enabled", "min_photos", "cred_min_score", "vision_ai_hide")}
+    except Exception:  # noqa: BLE001
+        return {"cred_enabled": True}
+
+
+# v5.2: счётчик отсеянных как недостоверные (по кодам) — для отчёта скана
+_UNRELIABLE: dict[str, int] = {}
+
+
+def count_unreliable(cred: dict) -> None:
+    with _STAGE1_LOCK:
+        hard = [i["code"] for i in cred.get("issues") or [] if i["sev"] == "hard"] or ["low_score"]
+        _UNRELIABLE[hard[0]] = _UNRELIABLE.get(hard[0], 0) + 1
+
+
+def unreliable_snapshot(reset: bool = False) -> dict[str, int]:
+    with _STAGE1_LOCK:
+        snap = dict(_UNRELIABLE)
+        if reset:
+            _UNRELIABLE.clear()
+        return snap
 
 
 def _hide_resellers() -> bool:
@@ -412,8 +441,10 @@ def enrich_and_filter(
     Обогащает карточки и отсекает мусор/реплики/аксессуары/не тот тип. Возвращает (чистые, отсеяно).
     v4.0: ступень 1 антифейк-конвейера (размерные ряды, цены-приманки, спам брендами) + ЧС продавцов из blacklist.json.
     """
-    from app import blacklist, hunter
+    from app import blacklist, credibility, hunter
     from app.replica_ai import stage1_check
+
+    cred_cfg = _cred_cfg()
 
     if antifake is None:
         antifake = _antifake_enabled()
@@ -484,6 +515,15 @@ def enrich_and_filter(
             if rr:
                 junk_cnt += 1
                 count_junk_reason(item.get("source") or "", "перекуп/магазин: " + rr)
+                continue
+        if cred_cfg.get("cred_enabled", True):
+            # v5.2 🧾 достоверность по выдаче: приманка ценой, «продано», «фото не мои», предоплата на карту,
+            # точно известное число фото < минимума (одна обложка в выдаче не считается — проверим после догрузки)
+            cr = credibility.check(item, cred_cfg)
+            if cr["reject"]:
+                junk_cnt += 1
+                count_junk_reason(item.get("source") or "", credibility.short(cr))
+                count_unreliable(cr)
                 continue
         if antifake:
             s1 = stage1_check(item)

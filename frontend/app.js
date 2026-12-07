@@ -305,6 +305,24 @@ function aiBoxHtml(l) {
   </div>`;
 }
 
+// v5.2: 🧾 достоверность объявления — фото, противоречия, приманки, мошеннические схемы
+function credBadgeHtml(l) {
+  const c = l.cred || {};
+  if (!c.label || c.level === "ok") return "";
+  const tip = (c.issues || []).filter((i) => i.sev !== "info").map((i) => i.text).join(" · ");
+  return `<span class="cred-badge cred-${esc(c.level)}" title="${esc(tip || c.label)}">🧾 ${c.level === "bad" ? "Недостоверно" : "Вопросы"} <b>${c.score}</b></span>`;
+}
+
+function credBoxHtml(l) {
+  const c = l.cred || {};
+  const issues = (c.issues || []);
+  if (!c.label || !issues.length) return "";
+  const sev = { hard: "neg", soft: "warn", info: "muted" };
+  const photos = c.photos != null ? ` · фото: ${c.photos}${c.photos_known ? "" : " (не проверено)"}` : "";
+  return `<div class="cred-box cred-${esc(c.level)}"><b>${esc(c.label)}</b><span class="muted">${photos}</span>
+    <ul class="ai-reasons">${issues.map((i) => `<li class="${sev[i.sev] || ""}">${esc(i.text)}</li>`).join("")}</ul></div>`;
+}
+
 // v4.3: 👁️ что увидело зрение — локальный осмотр всех фото и вердикт vision-модели
 function visionBoxHtml(l) {
   const vis = l.vision || {};
@@ -321,8 +339,23 @@ function visionBoxHtml(l) {
     const st = { ok: "✅", bad: "❌", unknown: "❔" };
     const checks = (ai.checks || []).map((c) => `<li>${st[c.status] || "❔"} <b>${esc(c.point)}</b>${c.note ? ` — ${esc(c.note)}` : ""}</li>`).join("");
     const flags = [...(ai.red_flags || []).map((x) => `<li class="neg">${esc(x)}</li>`), ...(ai.green_flags || []).map((x) => `<li class="pos">${esc(x)}</li>`)].join("");
-    parts.push(`<details class="ai-details" open><summary>👁️ ИИ-зрение (${esc(ai.model || "модель")}): <b>${lbl}</b>, уверенность ${ai.confidence ?? 0}%</summary>
+    const yn = { yes: "✅", no: "❌", unknown: "❔" };
+    const facts = [
+      ai.item_match && ai.item_match !== "unknown" ? `${yn[ai.item_match]} та вещь, что заявлена` : "",
+      ai.same_item && ai.same_item !== "unknown" ? `${yn[ai.same_item]} одна вещь на всех фото` : "",
+      ai.brand_match && ai.brand_match !== "unknown" ? `${yn[ai.brand_match]} бренд${ai.brand_seen ? ` на фото: ${esc(ai.brand_seen)}` : ""}` : "",
+      ai.stock_photos === true ? "❌ фото из интернета/каталога" : ai.stock_photos === false ? "✅ снимки продавца" : "",
+      ai.size_on_tag ? `🏷️ размер на бирке: <b>${esc(ai.size_on_tag)}</b>` : "",
+      ai.style_code ? `🔢 артикул: <b>${esc(ai.style_code)}</b>` : "",
+      ai.condition_score ? `🧼 состояние по фото: <b>${ai.condition_score}/10</b>` : "",
+      (ai.tags_seen || []).length ? `🏷️ видно: ${(ai.tags_seen || []).map(esc).join(", ")}` : "",
+    ].filter(Boolean);
+    const defects = (ai.defects || []).length ? `<div class="muted">Дефекты: ${(ai.defects || []).map(esc).join(" · ")}</div>` : "";
+    const ask = (ai.ask_seller || []).length ? `<div class="muted">📸 Запросить: ${(ai.ask_seller || []).map(esc).join(" · ")}</div>` : "";
+    parts.push(`<details class="ai-details" open><summary>👁️ ИИ-зрение (${esc(ai.model || "модель")}): <b>${lbl}</b>, уверенность ${ai.confidence ?? 0}%${ai.photos ? ` · ${ai.photos} фото` : ""}${ai.passes === 2 ? " · 2 захода" : ""}</summary>
       ${ai.item ? `<div class="muted">На фото: ${esc(ai.item)}${ai.condition ? ` · состояние: ${esc(ai.condition)}` : ""}</div>` : ""}
+      ${facts.length ? `<div class="vai-facts">${facts.map((f) => `<span>${f}</span>`).join("")}</div>` : ""}
+      ${defects}${ask}
       ${flags ? `<ul class="ai-reasons">${flags}</ul>` : ""}
       ${checks ? `<ul class="ai-checklist">${checks}</ul>` : ""}
     </details>`);
@@ -557,6 +590,7 @@ function cardHtml(l) {
         ${legitBadge}
         ${hasAi ? "" : fakeBadge}
         ${trustBadgeHtml(l)}
+        ${credBadgeHtml(l)}
       </div>
       ${aiTags}
       ${titleEl}
@@ -851,6 +885,7 @@ function renderInspectModal(l) {
       </div>
       ${l.auction_note ? `<div class="muted">🔨 ${esc(l.auction_note)}</div>` : ""}
       ${l.is_fat ? `<div class="fat-reasons"><b>🔥 Весь жир · ${l.fat_score}/100</b><br>${(l.fat_reasons || []).map(esc).join(" · ")}</div>` : ""}
+      ${credBoxHtml(l)}
       ${aiBoxHtml(l)}
       ${trustBoxHtml(l)}
       ${stageBadgesHtml(l) ? `<div class="meta-row">${stageBadgesHtml(l)}</div>` : ""}
@@ -1254,6 +1289,8 @@ function pipelineHtml(p, replicas) {
     <span class="metric-pill pipe-3" title="Одинаковые снимки у разных объявлений — оставлен самый дешёвый">🪞 Ступень 3 (дубли фото): <b>${p.stage3_photo_dupes || 0}</b></span>
     ${p.deep_fetched ? `<span class="metric-pill" title="Страницы открыты только у кандидатов (из ${p.candidates})">🔎 Догружено: <b>${p.deep_fetched}</b> из ${p.candidates}</span>` : ""}
     ${p.resellers ? `<span class="metric-pill" title="После догрузки профиля: продавец — перекуп/магазин (скрыто)">🏪 Перекупов скрыто: <b>${p.resellers}</b></span>` : ""}
+    ${p.unreliable ? `<span class="metric-pill" title="${esc(Object.entries(p.unreliable_by || {}).map(([k, v]) => `${(p.unreliable_labels || {})[k] || (k === "low_score" ? "низкий балл доверия" : k)}: ${v}`).join(" · "))}">🧾 Недостоверных скрыто: <b>${p.unreliable}</b></span>` : ""}
+    ${p.few_photos ? `<span class="metric-pill" title="Точно известно, что фото меньше минимума (страница открыта или площадка сообщила число фото)">📷 Меньше 2 фото: <b>${p.few_photos}</b></span>` : ""}
     ${p.trust_red ? `<span class="metric-pill" style="color:var(--red)" title="Сохранено с низким доверием к продавцу — проверяйте вручную">🔴 Низкое доверие: <b>${p.trust_red}</b></span>` : ""}
     ${p.banned ? `<span class="metric-pill">🚫 Забаненные продавцы: <b>${p.banned}</b></span>` : ""}
     ${p.notified ? `<span class="metric-pill">📲 В Telegram: <b>${p.notified}</b></span>` : ""}
@@ -1364,6 +1401,7 @@ function resetRestrictiveFeedFiltersIfNeeded(mode = "normal", itemType = "both")
   setVal("filter-status", "статус");
   setVal("filter-trust", "траст");
   setVal("filter-hunter", "Smart Hunter");
+  setVal("filter-cred", "достоверность");
   setVal("filter-ai", "ИИ");
   setVal("filter-condition", "состояние");
   setVal("filter-size", "размер", ["__mine__"]);
@@ -1684,6 +1722,8 @@ async function loadFeed() {
   if (trustVal) params.set("trust", trustVal);
   const hunterVal = document.getElementById("filter-hunter").value;
   if (hunterVal) params.set("hunter", hunterVal);
+  const credEl = document.getElementById("filter-cred");
+  if (credEl && credEl.value) params.set("cred", credEl.value);
 
   const feed = document.getElementById("feed");
   try {
@@ -1713,6 +1753,7 @@ document.getElementById("filter-status").addEventListener("change", loadFeed);
 document.getElementById("filter-size").addEventListener("change", loadFeed);
 document.getElementById("filter-trust").addEventListener("change", loadFeed);
 document.getElementById("filter-hunter").addEventListener("change", loadFeed);
+document.getElementById("filter-cred").addEventListener("change", loadFeed);
 document.getElementById("sort").addEventListener("change", loadFeed);
 
 // v4.0: «мой размер» — берём из Настроек (одежда или обувь — по выбранной категории ленты)
@@ -2465,8 +2506,13 @@ async function loadSettings() {
     document.getElementById("set-vai-url").value = s.vision_ai_base_url || "";
     document.getElementById("set-vai-model").value = s.vision_ai_model || "";
     document.getElementById("set-vai-key").value = s.vision_ai_key || "";
-    document.getElementById("set-vai-auto").value = s.vision_ai_auto ?? 3;
-    document.getElementById("set-vai-photos").value = s.vision_ai_photos ?? 4;
+    document.getElementById("set-vai-auto").value = s.vision_ai_auto ?? 5;
+    document.getElementById("set-vai-photos").value = s.vision_ai_photos ?? 6;
+    document.getElementById("set-vai-second").checked = s.vision_ai_second_pass !== false;
+    document.getElementById("set-vai-hide").checked = s.vision_ai_hide !== false;
+    document.getElementById("set-cred").checked = s.cred_enabled !== false;
+    document.getElementById("set-min-photos").value = s.min_photos ?? 2;
+    document.getElementById("set-cred-min").value = s.cred_min_score ?? 45;
     fillHunterForm(s);
     fatSettings = { fat_min_profit: s.fat_min_profit ?? 4000, fat_min_roi: s.fat_min_roi ?? 40 };
     if (s.hide_high_fake && !hideFakesFeed) {
@@ -2599,8 +2645,13 @@ document.getElementById("save-settings").addEventListener("click", async () => {
     vision_local: document.getElementById("set-vision-local").checked,
     ...visionFormValues(),
     ...hunterFormValues(),
-    vision_ai_auto: numOr(document.getElementById("set-vai-auto").value, 3),
-    vision_ai_photos: numOr(document.getElementById("set-vai-photos").value, 4),
+    vision_ai_auto: numOr(document.getElementById("set-vai-auto").value, 5),
+    vision_ai_photos: numOr(document.getElementById("set-vai-photos").value, 6),
+    vision_ai_second_pass: document.getElementById("set-vai-second").checked,
+    vision_ai_hide: document.getElementById("set-vai-hide").checked,
+    cred_enabled: document.getElementById("set-cred").checked,
+    min_photos: numOr(document.getElementById("set-min-photos").value, 2),
+    cred_min_score: numOr(document.getElementById("set-cred-min").value, 45),
   };
   if (!payload.sources_enabled.length) {
     toast("Оставьте включённой хотя бы одну площадку", true);

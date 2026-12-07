@@ -215,6 +215,7 @@ def parse_search_html(html: str, base_url: str = MESHOK_BASE) -> list[dict]:
             "url": canonical_item_url(iid),
             "image_url": images[0] if images else "",
             "images": images,
+            "photo_count": photo_cnt if m_cnt else None,  # v5.2: «фото: N» в карточке — точное число
             "location": city,
             "seller": seller,
             "seller_rating": "",

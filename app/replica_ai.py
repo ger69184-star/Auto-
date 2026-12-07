@@ -364,18 +364,35 @@ def ai_vision_evidence(vai: dict, hype: bool) -> list[tuple[float, str, str]]:
     reds = vai.get("red_flags") or []
     greens = vai.get("green_flags") or []
     bad_checks = [x for x in (vai.get("checks") or []) if x.get("status") == "bad"]
+    tags_seen = vai.get("tags_seen") or []
     if verdict == "replica":
         why = reds[0] if reds else (bad_checks[0]["point"] + ": " + bad_checks[0]["note"] if bad_checks else "визуальные признаки подделки")
-        out.append((1.2 + 2.8 * c, "vision_bad", f"👁️ ИИ-зрение ({int(c * 100)}%): {why}"[:200]))
+        # v5.2: несколько конкретных признаков (красные флаги + проваленные пункты) усиливают вердикт
+        extra = min(0.6, 0.2 * max(0, len(reds) + len(bad_checks) - 1))
+        out.append((1.2 + 2.8 * c + extra, "vision_bad", f"👁️ ИИ-зрение ({int(c * 100)}%): {why}"[:200]))
     elif verdict == "original":
         why = greens[0] if greens else "детали соответствуют оригиналу"
-        out.append((-(0.8 + 2.4 * c), "vision_ok", f"👁️ ИИ-зрение ({int(c * 100)}%): {why}"[:200]))
+        # v5.2: «оригинал» без видимых бирок/логотипа весит меньше — модель могла судить по общему виду
+        k = 1.0 if (tags_seen or vai.get("brand_visible") or vai.get("style_code")) else 0.6
+        out.append((-(0.8 + 2.4 * c) * k, "vision_ok", f"👁️ ИИ-зрение ({int(c * 100)}%): {why}"[:200]))
     else:
         out.append((0.0, "vision_unclear", "👁️ ИИ-зрение: ключевые детали (бирки, логотип) на фото не видны"))
     if vai.get("brand_match") == "no":
-        out.append((0.9, "vision_bad", "👁️ ИИ-зрение: логотип/бирки не похожи на заявленный бренд"))
+        seen = str(vai.get("brand_seen") or "").strip()
+        out.append((0.9 + (0.4 if seen else 0.0), "vision_bad",
+                    "👁️ ИИ-зрение: " + (f"на фото логотип {seen[:30]}" if seen else "логотип/бирки не похожи на заявленный бренд")))
     elif hype and verdict != "original" and not vai.get("brand_visible"):
         out.append((0.3, "few_photos", "👁️ логотип и бирки бренда на фото не видно"))
+    # v5.2: достоверность фото по мнению модели
+    if vai.get("stock_photos") is True:
+        out.append((0.9 if hype else 0.4, "catalog", "👁️ ИИ-зрение: фото из интернета/каталога, а не снимки продавца"))
+    if vai.get("same_item") == "no":
+        out.append((0.6, "vision_bad", "👁️ ИИ-зрение: на фото разные вещи"))
+    if vai.get("item_match") == "no":
+        out.append((0.6, "vision_bad", "👁️ ИИ-зрение: на фото не та вещь, что заявлена"))
+    if verdict != "replica" and (vai.get("style_code") or len(tags_seen) >= 2):
+        out.append((-0.3, "tag_photo", "👁️ ИИ-зрение прочитало бирки" + (f" (артикул {vai['style_code'][:20]})"
+                                                                             if vai.get("style_code") else "")))
     return out
 
 
@@ -596,8 +613,9 @@ def analyze(
             add(-0.8, "home_photo", "живые домашние фото")
         if n_loc == 1 and loc.get("tags"):
             add(-0.6, "tag_photo", "на фото крупно видна бирка/этикетка")
-        if len(imgs) == 1 and hype and len(desc) >= 20:
-            add(0.3, "catalog", "всего одно фото")
+        if len(imgs) == 1 and hype:
+            # v5.2: одно фото у хайп-бренда — подлинность не проверить (сильнее, если число фото точно известно)
+            add(0.6 if (listing.get("deep_fetched") or listing.get("photo_count")) else 0.3, "few_photos", "всего одно фото")
     # v4.3: 👁️ ИИ-зрение — вердикт vision-модели по самой вещи (логотип, бирки, швы, фурнитура)
     vai_ok = bool(vai.get("verdict")) and not vai.get("error")
     vconf = int(vai.get("confidence") or 0) if vai_ok else 0

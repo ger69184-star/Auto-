@@ -1,5 +1,5 @@
 """
-FastAPI-приложение Auto-Avito v5.1 Smart Hunter — Multi-Marketplace (антифейк-конвейер, траст продавца, снайпер, Telegram):
+FastAPI-приложение Auto-Avito v5.2 Smart Hunter — Multi-Marketplace (антифейк-конвейер, траст продавца, снайпер, Telegram):
   * параллельный скан Avito + Юла + Мешок (каждая площадка в своём потоке и со своим таймаутом);
   * режим «🔥 Весь жир» — только лоты с максимальной чистой маржой/ROI на всех площадках;
   * оценка стоимости с учётом линейки/коллаборации/материала, риск подделки, аукционы Мешка;
@@ -62,7 +62,7 @@ async def lifespan(app: FastAPI):
         pass
 
 
-app = FastAPI(title="Auto-Avito — комбайн ресейлера одежды и обуви", version="5.1.0", lifespan=lifespan)
+app = FastAPI(title="Auto-Avito — комбайн ресейлера одежды и обуви", version="5.2.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -83,7 +83,7 @@ def _comm() -> float:
 # ---------------------------------------------------------------------------
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "version": "5.1.0"}
+    return {"status": "ok", "version": "5.2.0"}
 
 
 @app.get("/api/brands")
@@ -288,6 +288,7 @@ def get_listings(
     favorite: bool = False,
     trust: str | None = None,
     hunter: str | None = None,
+    cred: str | None = None,
 ):
     return db.list_listings(
         status=status,
@@ -310,6 +311,7 @@ def get_listings(
         favorite=favorite,
         trust=trust or None,
         hunter=hunter or None,
+        cred=cred or None,
     )
 
 

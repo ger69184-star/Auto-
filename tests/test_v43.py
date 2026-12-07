@@ -339,9 +339,11 @@ class DbVisionTest(TmpBase):
         self.assertEqual(rows[0][4], "avito:777")
 
     def test_04_auto_candidates(self):
-        rows = [{"id": 1, "brand": "Nike", "est_profit": 5000}, {"id": 2, "brand": "Stone Island", "est_profit": 1000},
-                {"id": 3, "brand": "Stone Island", "est_profit": 900, "vision": {"ai": {"verdict": "original"}}},
-                {"id": 4, "brand": "", "est_profit": 9000}]
+        two = ["http://x/1.jpg", "http://x/2.jpg"]  # v5.2: лоты с одним фото ИИ-зрение не тратят
+        rows = [{"id": 1, "brand": "Nike", "est_profit": 5000, "images": two},
+                {"id": 2, "brand": "Stone Island", "est_profit": 1000, "images": two},
+                {"id": 3, "brand": "Stone Island", "est_profit": 900, "vision": {"ai": {"verdict": "original"}}, "images": two},
+                {"id": 4, "brand": "", "est_profit": 9000, "images": two}]
         self.assertEqual(vision_ai.auto_candidates(rows, 2), [2, 1])
 
 

@@ -211,6 +211,8 @@ def init_db() -> None:
             ("listings", "seller_brand_ads", "INTEGER DEFAULT -1"),
             ("listings", "seller_cat_ads", "INTEGER DEFAULT -1"),
             ("listings", "seller_branded_ads", "INTEGER DEFAULT -1"),
+            # v5.2: 🧾 достоверность — точное число фото (страница объявления / счётчик площадки)
+            ("listings", "photo_count", "INTEGER"),
             ("scan_logs", "hunter_stats", "TEXT DEFAULT ''"),
             ("scan_logs", "fat_count", "INTEGER DEFAULT 0"),
             ("scan_logs", "sources", "TEXT DEFAULT ''"),
@@ -629,6 +631,19 @@ def _hydrate_listing_raw(row: sqlite3.Row | dict, commission_pct: float = 7.0, c
     except Exception:  # noqa: BLE001
         d["hunter"] = stored_h
         d["instant_buy"] = bool(stored_h.get("instant"))
+    # v5.2 🧾 достоверность: число фото, противоречия, приманки, мошеннические схемы, вердикт ИИ-зрения
+    try:
+        from app import credibility
+
+        cred = credibility.check(d, cfg, d.get("brand") or "", d.get("category") or "")
+    except Exception as e:  # noqa: BLE001
+        cred_err = str(e)[:120]
+        cred = {"score": None, "level": "ok", "reject": False, "label": "", "issues": [], "photos": None,
+                "error": cred_err}
+    d["cred"] = cred
+    d["cred_score"] = cred.get("score")
+    d["cred_level"] = cred.get("level")
+    d["cred_reject"] = bool(cred.get("reject"))
     return d
 
 
@@ -838,6 +853,11 @@ def _apply_v4_fields(conn: sqlite3.Connection, lid: int, data: dict) -> None:
         vals.append(int(data["photo_dupes"]))
     if data.get("deep_fetched"):
         sets.append("deep_fetched=1")
+    pc = _int_or(data.get("photo_count"), -1)
+    if pc > 0:
+        # страница объявления надёжнее выдачи: после догрузки берём её число, иначе — максимум из известных
+        sets.append("photo_count=?" if data.get("deep_fetched") else "photo_count=MAX(COALESCE(photo_count,0), ?)")
+        vals.append(pc)
     if isinstance(data.get("hunter"), dict):
         h = {k: v for k, v in data["hunter"].items() if k != "enrich"}
         sets.append("hunter_json=?")
@@ -896,6 +916,7 @@ def list_listings(
     trust: str | None = None,
     include_banned: bool = False,
     hunter: str | None = None,
+    cred: str | None = None,
 ) -> list[dict]:
     from app import blacklist
 
@@ -954,10 +975,14 @@ def list_listings(
         cfg = _load_cfg()
         # v3.6: при включённом «отсеивать реплики» явные реплики скрыты из ленты (видны только фильтром «🔴 ИИ»)
         auto_hide_replicas = bool(cfg.get("replica_ai_enabled", True)) and bool(cfg.get("replica_ai_drop", True))
+        # v5.2 🧾 недостоверные (1 фото, приманка ценой, предоплата на карту, противоречия) скрыты из ленты;
+        # посмотреть их можно фильтром «🧾 Недостоверные» (cred=bad) или «все» (cred=all)
+        auto_hide_unreliable = bool(cfg.get("cred_enabled", True)) and cred not in ("bad", "all")
         size = (size or "").strip()
         banned_any = bool(blacklist.list_entries()) and not include_banned
         needs_python = (bool(min_condition) or fat_only or hide_fakes or bool(ai_verdict) or auto_hide_replicas
-                        or bool(size) or bool(trust) or banned_any or bool(hunter)
+                        or bool(size) or bool(trust) or banned_any or bool(hunter) or auto_hide_unreliable
+                        or cred in ("bad", "ok", "warn")
                         or sort in ("profit", "fast_sell", "fat", "roi", "hunter"))
         params.append(max(limit, 2000) if needs_python else limit)
 
@@ -993,6 +1018,12 @@ def list_listings(
             # v4.1: кроме сохранённых пользователем (⭐ «На выкуп», Закуп / Слежу / Оригинал) — они не «исчезают» после скана
             out = [x for x in out if _is_saved(x) or (x.get("legit") != "red" and x.get("ai_verdict") != "replica"
                    and not (x.get("fake_level") == "high" and not x.get("ai_verdict")))]
+        if cred == "bad":
+            out = [x for x in out if x.get("cred_reject")]
+        elif cred in ("ok", "warn"):
+            out = [x for x in out if x.get("cred_level") == cred]
+        elif auto_hide_unreliable and not favorite:
+            out = [x for x in out if _is_saved(x) or not x.get("cred_reject")]
         if ai_verdict in ("replica", "check", "original"):
             out = [x for x in out if x.get("ai_verdict") == ai_verdict]
         elif auto_hide_replicas and not favorite:
@@ -1527,7 +1558,7 @@ def known_photo_hashes(limit: int = 20000) -> list[tuple]:
 
 _DEEP_REUSE_FIELDS = ("description", "params", "images", "image_url", "seller", "seller_rating", "seller_since",
                       "seller_reviews", "seller_type", "seller_id", "seller_url", "seller_active_ads", "seller_new_ads",
-                      "seller_household", "has_delivery", "vision_json", "id")
+                      "seller_household", "has_delivery", "vision_json", "photo_count", "id")
 
 
 def deep_fetched_rows(items: list[dict]) -> dict[tuple[str, str], dict]:

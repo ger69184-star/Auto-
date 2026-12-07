@@ -324,6 +324,8 @@ def _parse_search_html_raw(html: str, base_url: str = AVITO_BASE) -> list[dict]:
                     cur["seller_is_shop"] = True
                 if ji.get("seller_id") and not cur.get("seller_id"):
                     cur["seller_id"] = ji["seller_id"]
+                if ji.get("photo_count") is not None:
+                    cur["photo_count"] = max(int(ji["photo_count"]), len(cur.get("images") or []))
             elif not dom_full:
                 results.append(ji)
 
@@ -435,6 +437,9 @@ def _parse_embedded_json(html: str, base_url: str) -> list[dict]:
                             if vals and vals[-1] not in images:
                                 images.append(vals[-1])
                 geo = obj.get("geo") if isinstance(obj.get("geo"), dict) else {}
+                # v5.2: точное число фото, если площадка его сообщила (для правила «минимум 2 фото»)
+                p_cnt = obj.get("imagesCount") if obj.get("imagesCount") is not None else obj.get("imageCount")
+                p_cnt = int(p_cnt) if isinstance(p_cnt, (int, float)) and not isinstance(p_cnt, bool) else None
                 has_deliv = bool(obj.get("delivery") or obj.get("hasDelivery"))
                 iva_step = str(obj.get("iva") or "")
                 s_name, s_id, s_shop = _json_seller(obj)
@@ -448,6 +453,7 @@ def _parse_embedded_json(html: str, base_url: str) -> list[dict]:
                     "url": urljoin(base_url, str(obj["urlPath"])).split("?")[0],
                     "image_url": images[0] if images else "",
                     "images": images,
+                    "photo_count": max(p_cnt, len(images)) if p_cnt is not None else None,
                     "location": str(geo.get("formattedAddress") or ""),
                     "seller": s_name,
                     "seller_id": s_id,
@@ -1631,6 +1637,7 @@ def fetch_avito_item(url: str) -> Optional[dict]:
         if clean_u not in images:
             images.append(clean_u)
 
+    photo_count = len(images)  # v5.2: все фото страницы, а не только первые 12
     images = images[:12]
     image_url = images[0] if images else ""
 
@@ -1662,6 +1669,7 @@ def fetch_avito_item(url: str) -> Optional[dict]:
         "url": url.split("?")[0],
         "image_url": image_url,
         "images": images,
+        "photo_count": photo_count or None,
         "location": location,
         "seller": seller,
         "seller_rating": seller_rating,

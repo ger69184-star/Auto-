@@ -213,7 +213,7 @@ class BugfixTest(Base):
         ids = Counter(re.findall(r'\bid="([^"]+)"', html))
         self.assertEqual([k for k, v in ids.items() if v > 1], [])
         self.assertNotIn("set-guest-mode", html)
-        self.assertIn("Auto-Avito 5.1", html)
+        self.assertRegex(html, r"Auto-Avito 5\.\d")
 
     def test_13_scan_time_budget_consistent(self):
         self.assertLess(scanner.SOURCE_BUDGET_SEC, scanner.SOURCE_TIMEOUT_SEC)
@@ -247,7 +247,7 @@ class RemovedTest(unittest.TestCase):
             self.assertNotIn(p, paths)
         for p in ("/api/health", "/api/sources", "/api/scan/manual", "/api/settings"):
             self.assertIn(p, paths)
-        self.assertEqual(main.app.version, "5.1.0")
+        self.assertRegex(main.app.version, r"^5\.\d+\.0$")
 
 
 if __name__ == "__main__":
