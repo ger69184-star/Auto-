@@ -514,6 +514,7 @@ FOOTWEAR_KEYWORDS = (
     "cylone", "anteei", "cylon", "geobasket", "ramones", "turbodrk", "drkstar",
     "tabi", "replica gat", "triple s", "balenciaga track", "track sneaker", "track.2", "balenciaga 3xl", "10xl", "speed trainer", "ботиночк", "туфельк", "сникерс",
     "balenciaga defender", "bouncer", "mostro", "speedcat", "cloudmonster",
+    "instapump", "инстапамп", "pump fury", "форсы",  # v5.4
 )
 
 CLOTHING_KEYWORDS = (
@@ -1346,6 +1347,21 @@ def _item_subtype_multiplier(title: str, category: str) -> float:
         return 0.66
     if kw_in(t, ("футболк", "тишк", "майк", "шорт", "t-shirt", "tee ", "shorts")):
         return 0.50
+    # v5.4: аксессуары (ищутся явно — чипы «🕶 Очки» / «👜 Аксессуары»)
+    if kw_in(t, ("очки", "очков", "оправа", "оправу", "солнцезащитн", "sunglasses", "eyewear", "glasses")):
+        return 0.75
+    if kw_in(t, ("сумк", "сумочк", "рюкзак", "клатч", "шоппер", "барсетк", "кроссбоди", "bag", "backpack", "tote")):
+        return 0.85
+    if kw_in(t, ("кошел", "кошельк", "портмоне", "картхолдер", "кардхолдер", "визитниц", "wallet", "cardholder")):
+        return 0.40
+    if kw_in(t, ("ремень", "ремня", "ремни", "belt")):
+        return 0.45
+    if kw_in(t, ("шарф", "платок", "палантин", "scarf")):
+        return 0.45
+    if kw_in(t, ("шапк", "кепк", "бейсболк", "панам", "балаклав", "beanie", "cap ", "bucket hat")):
+        return 0.35
+    if kw_in(t, ("перчатк", "варежк", "gloves")):
+        return 0.30
     return 0.90
 
 
@@ -2362,6 +2378,13 @@ def score_against_filter(
                 if detected_brand.lower() == fb:
                     return True
                 fb_canon = detect_brand(fb)
+                if not fb_canon:
+                    # v5.4: «rebook instant pump» → Reebok (опечатка в бренде / бренд + модель в одной части)
+                    try:
+                        from app.query_intent import parse_part
+                        fb_canon = parse_part(fb).get("brand") or ""
+                    except Exception:  # noqa: BLE001
+                        fb_canon = ""
                 if fb_canon and fb_canon.lower() == detected_brand.lower():
                     return True
             return False
@@ -2376,6 +2399,15 @@ def score_against_filter(
         bonus = 32 if detected_brand in TIER1_BRANDS else 24
         score += bonus
         reasons.append(f"Бренд: {detected_brand}")
+
+    # v5.4 🔎: совпадение с моделью из запроса («Bape shark x minion», «Reebok Instapump») — наверх ленты
+    mm = listing.get("model_match")
+    if mm == "full":
+        score += 14
+        reasons.insert(0, listing.get("model_label") or "🎯 Точная модель из запроса")
+    elif mm == "partial":
+        score -= 8
+        reasons.append(listing.get("model_label") or "≈ Похожая модель")
 
     inc = [k.strip().lower().replace("ё", "е") for k in (f.get("include_keywords") or "").split(",") if k.strip()]
     for k in inc:

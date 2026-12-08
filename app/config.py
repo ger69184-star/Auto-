@@ -1588,3 +1588,162 @@ SLANG_BRAND_HINTS = SLANG_BRAND_HINTS + (
 # ---------------------------------------------------------------------------
 BLIND_HUNT_QUERIES = ["худи оверсайз плотное", "джинсы клеш черные", "кроссовки массивные", "куртка мембрана"]
 BLIND_HUNT_MAX_PRICE = 6000
+
+
+# ---------------------------------------------------------------------------
+# v5.4 · 🔎 Любой бренд, любая модель, любая вещь
+#   * виды вещей (чипы «Что ищем»): куртки, кофты/худи, футболки, штаны, джинсы, очки, аксессуары, обувь;
+#   * пустой запрос + выбранные виды → ротация брендовых запросов именно этого вида;
+#   * очки и аксессуары (сумки, рюкзаки, кепки, ремни…) больше не отсеиваются, если их ищут явно.
+# ---------------------------------------------------------------------------
+BRAND_ALIASES.update({
+    # очки
+    "ray-ban": "Ray-Ban", "ray ban": "Ray-Ban", "rayban": "Ray-Ban", "рэй бэн": "Ray-Ban", "рей бен": "Ray-Ban",
+    "рейбен": "Ray-Ban", "рэйбэн": "Ray-Ban", "рэй-бэн": "Ray-Ban", "рей-бен": "Ray-Ban",
+    "gentle monster": "Gentle Monster", "джентл монстр": "Gentle Monster",
+    "persol": "Persol", "персол": "Persol",
+    "oliver peoples": "Oliver Peoples",
+    "maui jim": "Maui Jim", "мауи джим": "Maui Jim",
+    "moscot": "Moscot", "москот": "Moscot",
+    "mykita": "Mykita", "микита": "Mykita",
+    "carrera": "Carrera", "каррера": "Carrera",
+    "cartier": "Cartier", "картье": "Cartier",
+    "tom ford": "Tom Ford", "том форд": "Tom Ford",
+    # сумки и аксессуары
+    "porter yoshida": "Porter Yoshida", "yoshida porter": "Porter Yoshida", "head porter": "Porter Yoshida",
+    "porter-yoshida": "Porter Yoshida", "yoshida & co": "Porter Yoshida",
+    # просто «coach» не берём: «coach jacket» — это фасон (коуч-куртка), а не бренд
+    "coach new york": "Coach", "coach 1941": "Coach", "coach ny": "Coach",
+    "furla": "Furla", "фурла": "Furla",
+    "longchamp": "Longchamp", "лонгчамп": "Longchamp", "лоншан": "Longchamp",
+    "hysteric glamour": "Hysteric Glamour",
+})
+
+BRAND_EST_RESALE.update({
+    # база — «типичная вещь бренда»; для очков множитель вида 0.75 (база = цена очков б/у / 0.75)
+    "Ray-Ban": 7000,
+    "Gentle Monster": 13000,
+    "Persol": 11000,
+    "Oliver Peoples": 16000,
+    "Maui Jim": 9500,
+    "Moscot": 12000,
+    "Mykita": 16000,
+    "Carrera": 4700,
+    "Cartier": 52000,
+    "Tom Ford": 16000,
+    "Porter Yoshida": 9500,
+    "Coach": 8500,
+    "Furla": 6500,
+    "Longchamp": 6000,
+    "Hysteric Glamour": 9500,
+})
+HIGH_FAKE_RISK_BRANDS.update({"Cartier", "Ray-Ban", "Gentle Monster", "Tom Ford"})
+
+# Виды вещей: id → (подпись, эмодзи, слова для поиска на площадке)
+ITEM_KINDS: dict = {
+    "jackets": ("Куртки", "🧥", ("куртка", "пуховик", "ветровка")),
+    "sweaters": ("Кофты и худи", "🧶", ("худи", "свитшот", "кофта", "свитер")),
+    "tshirts": ("Футболки", "👕", ("футболка", "лонгслив")),
+    "pants": ("Штаны", "👖", ("штаны", "брюки", "карго")),
+    "jeans": ("Джинсы", "👖", ("джинсы",)),
+    "glasses": ("Очки", "🕶", ("очки",)),
+    "accessories": ("Аксессуары", "👜", ("сумка", "кепка", "рюкзак", "ремень")),
+    "footwear": ("Обувь", "👟", ("кроссовки", "ботинки")),
+}
+ACCESSORY_KINDS = ("glasses", "accessories")
+
+# Пустой запрос + выбранный вид → брендовые запросы этого вида (ротация по кругу, как обычная)
+KIND_QUERIES: dict = {
+    "jackets": [
+        "Stone Island куртка", "Arc'teryx куртка", "The North Face пуховик", "Moncler пуховик", "C.P. Company куртка",
+        "Carhartt куртка", "Barbour куртка", "Patagonia куртка", "Nike ACG куртка", "Canada Goose", "Supreme куртка",
+        "Rick Owens куртка", "Prada куртка", "Acronym куртка", "Ralph Lauren куртка", "Stussy куртка",
+    ],
+    "sweaters": [
+        "Stone Island свитшот", "C.P. Company худи", "Carhartt худи", "Supreme худи", "Stussy худи", "Ralph Lauren свитер",
+        "Acne Studios свитер", "Rick Owens худи", "BAPE худи", "Palace худи", "Comme des Garcons кофта",
+        "Maison Kitsune свитшот", "Arc'teryx флиска", "Polar Skate худи", "Fear of God худи", "Represent худи",
+    ],
+    "tshirts": [
+        "Stone Island футболка", "Comme des Garcons футболка", "Stussy футболка", "Supreme футболка", "BAPE футболка",
+        "Rick Owens футболка", "Vetements футболка", "Balenciaga футболка", "Raf Simons футболка", "Palace футболка",
+        "Carhartt футболка", "Maison Margiela футболка", "Undercover футболка", "Hysteric Glamour футболка",
+    ],
+    "pants": [
+        "Stone Island штаны", "Carhartt штаны", "Nike ACG штаны", "Arc'teryx штаны", "Rick Owens брюки", "Prada брюки",
+        "C.P. Company карго", "Our Legacy брюки", "Acronym штаны", "Y-3 штаны", "Maharishi штаны", "Stussy штаны",
+    ],
+    "jeans": [
+        "Levi's Vintage Clothing", "Diesel джинсы", "Acne Studios джинсы", "Evisu джинсы", "Rick Owens джинсы",
+        "Raf Simons джинсы", "Balenciaga джинсы", "Kapital джинсы", "Carhartt джинсы", "Our Legacy джинсы",
+        "Maison Margiela джинсы", "Helmut Lang джинсы", "Undercover джинсы", "A.P.C. джинсы", "Nudie Jeans",
+        "Number Nine джинсы",
+    ],
+    "glasses": [
+        "очки Ray-Ban", "очки Oakley", "очки Gentle Monster", "очки Persol", "очки Prada", "очки Gucci",
+        "очки Chrome Hearts", "очки Oliver Peoples", "очки Dior", "очки Balenciaga", "очки Maui Jim", "очки Mykita",
+        "очки Moscot", "очки Tom Ford", "очки Carrera", "очки Saint Laurent",
+    ],
+    "accessories": [
+        "сумка Prada", "рюкзак Arc'teryx", "кепка Stone Island", "сумка Stone Island", "сумка C.P. Company",
+        "ремень Gucci", "сумка Carhartt", "кепка Supreme", "шапка Carhartt", "рюкзак The North Face",
+        "сумка Porter Yoshida", "рюкзак Supreme", "сумка Coach", "шарф Burberry", "кепка Palace", "шапка Acne Studios",
+        "сумка Rick Owens", "кошелек Comme des Garcons",
+    ],
+    "footwear": [
+        "New Balance кроссовки", "Salomon кроссовки", "Nike кроссовки", "Asics кроссовки", "Adidas Samba",
+        "Rick Owens кроссовки", "Maison Margiela кроссовки", "Dr. Martens ботинки", "Reebok Instapump Fury",
+        "Balenciaga кроссовки", "Yohji Yamamoto кроссовки", "Clarks Wallabee",
+    ],
+}
+
+# Популярные модели: как их пишут с ошибками / по-русски → как ищем и сверяем (regex по нормализованному запросу)
+MODEL_ALIASES: list = [
+    (r"insta\s*pump|instant\s*pump|инста\s*памп|инстапамп|инстаппамп", "instapump"),
+    (r"pump\s*fury|памп\s*фьюри", "pump fury"),
+    (r"af\s*-?\s*1|форсы|форсики|(?:аир|эир|эйр)\s*форс\w*\s+1", "air force 1"),
+    (r"(?:аир|эир|эйр)\s*форс\w*", "air force"),
+    (r"(?:аир|эир|эйр)\s*макс\w*", "air max"),
+    (r"вапормакс\w*", "vapormax"),
+    (r"(?:данк|дунк)\w*", "dunk"),
+    (r"самб\w*", "samba"),
+    (r"газел+\w*", "gazelle"),
+    (r"кампус\w*", "campus"),
+    (r"спе[цз]иал\w*|спешл\w*", "spezial"),
+    (r"(?:изики|изи\s*буст\w*|изи)(?![а-я])", "yeezy"),
+    (r"нупси|нуптсе|нупце", "nuptse"),
+    (r"трипл\s*с|triple-s", "triple s"),
+    (r"(?<![а-я])таби(?![а-я])", "tabi"),
+    (r"геобаскет\w*|geo\s+basket", "geobasket"),
+    (r"рамонес\w*|рамонс\w*", "ramones"),
+    (r"гост\s*пис\w*|ghost\s*peace", "ghost piece"),
+    (r"вомеро", "vomero"),
+    (r"кайано|каяно", "kayano"),
+    (r"озвиго|ozwego", "ozweego"),
+    (r"xt\s*-?\s*6|хт\s*-?\s*6", "xt-6"),
+    (r"спид\s*трейнер\w*|speed\s*trainers?", "speed trainer"),
+    (r"бокс\s*лого|бокслого|box-logo|boxlogo", "box logo"),
+    (r"шадоу\s*проджект|shadow-project", "shadow project"),
+    (r"(?:кортез|кортец)\w*", "cortez"),
+    (r"(?:валлаби|уоллаби|вэллаби)\w*", "wallabee"),
+    (r"(?:акула|акулой|акулу|акулы)(?![а-я])", "shark"),
+    (r"миньон\w*", "minion"),
+    (r"камуфляж\w*|(?<![а-я])камо(?![а-я])", "camo"),
+]
+
+# Слова в запросе, которые НЕ являются частью модели (служебные / маркетинговые)
+QUERY_STOPWORDS = (
+    "x", "х", "и", "с", "со", "на", "в", "для", "от", "by", "the", "a", "and", "&", "collab", "коллаб", "коллаборация",
+    "оригинал", "оригинальные", "оригинальный", "оригинальная", "original", "ориг", "orig", "новые", "новый", "новая",
+    "новое", "new", "бу", "б/у", "мужские", "мужская", "мужской", "женские", "женская", "женский", "men", "women", "mens",
+    "унисекс", "unisex", "размер", "size", "vintage", "винтаж", "винтажный", "винтажная", "редкие", "редкий", "редкая",
+    "rare", "lot", "лот", "купить", "продам",
+)
+# Цвета — желательно совпадение, но не обязательно (продавец мог не указать цвет в заголовке)
+QUERY_SOFT_WORDS = (
+    "черные", "черный", "черная", "черное", "черн", "black", "белые", "белый", "белая", "white", "серые", "серый",
+    "серая", "grey", "gray", "синие", "синий", "синяя", "blue", "красные", "красный", "красная", "red", "зеленые",
+    "зеленый", "зеленая", "green", "бежевые", "бежевый", "бежевая", "beige", "коричневые", "коричневый", "brown",
+    "хаки", "khaki", "navy", "olive", "оливковый", "розовые", "розовый", "pink", "желтые", "желтый", "yellow",
+    "фиолетовые", "фиолетовый", "purple", "оранжевые", "оранжевый", "orange", "оверсайз", "oversize", "oversized",
+)

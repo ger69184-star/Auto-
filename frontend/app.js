@@ -128,6 +128,12 @@ function valOrNull(elId) {
   return v === "" ? null : Number(v);
 }
 
+// v5.4 🔎: виды вещей (чипы «Что ищем», бейдж на карточке, фильтр ленты)
+const KIND_LABELS = {
+  jackets: "🧥 Куртки", sweaters: "🧶 Кофты и худи", tshirts: "👕 Футболки", pants: "👖 Штаны",
+  jeans: "👖 Джинсы", glasses: "🕶 Очки", accessories: "👜 Аксессуары", footwear: "👟 Обувь",
+};
+
 function debounce(fn, ms) {
   let timer;
   return (...args) => {
@@ -476,6 +482,10 @@ function stageBadgesHtml(l) {
 function hunterBadgesHtml(l) {
   const h = l.hunter || {};
   const b = [];
+  // v5.4 🔎: совпадение с моделью из запроса
+  const modelReason = (l.reasons || []).find((r) => String(r).startsWith("🎯 Модель") || String(r).startsWith("≈ "));
+  if (l.model_match === "full") b.push(`<span class="nuance-badge hk-model" title="${esc(modelReason || "Все слова модели из запроса есть в объявлении")}">🎯 Точная модель</span>`);
+  else if (l.model_match === "partial") b.push(`<span class="nuance-badge hk-model-part" title="${esc(modelReason || "Совпала только часть слов модели")}">≈ Похожая модель</span>`);
   const pct = (x) => Math.round((x || 0) * 100);
   if (h.instant) b.push(`<span class="nuance-badge hk-instant" title="Цена ${fmtPrice(l.price)} + доставка ${fmtPrice(h.ship || 0)} = ${fmtPrice(h.total || l.price)} · нижняя граница рынка (средняя ${h.floor_n || 5} самых дешёвых${h.floor_kind ? ", " + esc(h.floor_kind) : ""}): ${fmtPrice(h.floor)} — после комиссии дешевле на ${pct(h.discount)}%">⚡ Мгновенный выкуп −${pct(h.discount)}%</span>`);
   if (h.gem) b.push(`<span class="nuance-badge hk-gem" title="Hidden Gem: бренд написан как ${esc(h.gem)} — такие лоты видят немногие">💎 ${esc(h.gem)}</span>`);
@@ -498,7 +508,9 @@ function cardHtml(l) {
     : `<span>Нет фото</span>`;
 
   let catBadge = "";
-  if (l.category === "clothing") {
+  if (l.kind && KIND_LABELS[l.kind]) {
+    catBadge = `<span class="cat-badge ${l.kind === "footwear" ? "cat-footwear" : l.category === "other" ? "cat-acc" : "cat-clothing"}">${KIND_LABELS[l.kind]}</span>`;
+  } else if (l.category === "clothing") {
     catBadge = `<span class="cat-badge cat-clothing">👕 Одежда</span>`;
   } else if (l.category === "footwear") {
     catBadge = `<span class="cat-badge cat-footwear">👟 Обувь</span>`;
@@ -1239,6 +1251,76 @@ document.getElementById("blind-scan-btn").addEventListener("click", async (e) =>
   }
 });
 
+// ---------------------------------------------------------------------------
+// v5.4 🔎 Любой бренд, любая модель, любая вещь: чипы «Что ищем» + подсказка «как понят запрос»
+// ---------------------------------------------------------------------------
+let selectedKinds = (() => {
+  try {
+    const v = JSON.parse(localStorage.getItem("auto_avito_kinds") || "[]");
+    return Array.isArray(v) ? v.filter((k) => KIND_LABELS[k]) : [];
+  } catch (_) { return []; }
+})();
+
+function kindsItemType(kinds = selectedKinds) {
+  if (!kinds.length) return document.getElementById("m-type").value;
+  if (kinds.some((k) => k === "glasses" || k === "accessories")) return "all";
+  const fw = kinds.includes("footwear");
+  const cl = kinds.some((k) => k !== "footwear");
+  return fw && cl ? "both" : fw ? "footwear" : "clothing";
+}
+
+function renderKindChips() {
+  document.querySelectorAll("#kind-chips .chip-kind").forEach((b) => b.classList.toggle("active", selectedKinds.includes(b.dataset.kind)));
+  document.getElementById("kind-clear").classList.toggle("hidden", !selectedKinds.length);
+  const typeSel = document.getElementById("m-type");
+  typeSel.disabled = selectedKinds.length > 0;
+  typeSel.title = selectedKinds.length ? "Выбраны виды вещей («Что ищем») — категория определяется по ним" : "";
+  localStorage.setItem("auto_avito_kinds", JSON.stringify(selectedKinds));
+}
+
+document.querySelectorAll("#kind-chips .chip-kind").forEach((b) => {
+  b.addEventListener("click", () => {
+    const k = b.dataset.kind;
+    selectedKinds = selectedKinds.includes(k) ? selectedKinds.filter((x) => x !== k) : [...selectedKinds, k];
+    renderKindChips();
+    updateQueryHint();
+  });
+});
+document.getElementById("kind-clear").addEventListener("click", () => {
+  selectedKinds = [];
+  renderKindChips();
+  updateQueryHint();
+});
+
+let queryHintSeq = 0;
+async function updateQueryHint() {
+  const el = document.getElementById("query-hint");
+  const q = document.getElementById("m-query").value.trim();
+  const seq = ++queryHintSeq;
+  if (!q && !selectedKinds.length) { el.innerHTML = ""; return; }
+  if (!q) {
+    el.innerHTML = `🔎 Пустой запрос: брендовые запросы вида <b>${selectedKinds.map((k) => esc(KIND_LABELS[k])).join(", ")}</b> по кругу — каждый скан берёт следующие бренды`;
+    return;
+  }
+  try {
+    const r = await api("GET", `/api/query/parse?q=${encodeURIComponent(q)}&kinds=${encodeURIComponent(selectedKinds.join(","))}`);
+    if (seq !== queryHintSeq) return;
+    const parts = (r.parts || []).map((p) => {
+      const fx = (p.fixes || []).length ? ` <span class="qh-fix" title="Исправлено автоматически">✎ ${esc(p.fixes.join(", "))}</span>` : "";
+      return `<span class="qh-part${p.strict ? " qh-strict" : ""}">${esc(p.label)}</span>${fx}`;
+    });
+    let tail = "";
+    if (r.strict) tail = ` · <span class="muted">в ленту — только совпадения${selectedKinds.length ? " выбранных видов" : ""}</span>`;
+    else tail = ` · <span class="muted">любые вещи бренда</span>`;
+    el.innerHTML = `🔎 ${parts.join(" · ")}${tail}${r.query && r.query !== q ? ` · ищем: <b>${esc(r.query)}</b>` : ""}`;
+  } catch (_) {
+    if (seq === queryHintSeq) el.innerHTML = "";
+  }
+}
+document.getElementById("m-query").addEventListener("input", debounce(updateQueryHint, 350));
+renderKindChips();
+updateQueryHint();
+
 document.querySelectorAll("[data-preset]").forEach((chip) => {
   chip.addEventListener("click", () => {
     const p = PRESETS[chip.dataset.preset];
@@ -1246,6 +1328,11 @@ document.querySelectorAll("[data-preset]").forEach((chip) => {
     document.getElementById("m-query").value = p.query;
     document.getElementById("m-type").value = p.type;
     document.getElementById("m-max").value = p.max;
+    if (selectedKinds.length) {
+      selectedKinds = [];  // подборка задаёт свою категорию — виды вещей сбрасываем
+      renderKindChips();
+    }
+    updateQueryHint();
     toast("Подборка подставлена — нажмите «Сканировать площадки» или «🔥 Весь ЖИР»");
   });
 });
@@ -1442,6 +1529,7 @@ function resetRestrictiveFeedFiltersIfNeeded(mode = "normal", itemType = "both")
   setVal("filter-status", "статус");
   setVal("filter-trust", "траст");
   setVal("filter-hunter", "Smart Hunter");
+  setVal("filter-kind", "вид вещи", ["model"]);
   setVal("filter-cred", "достоверность");
   setVal("filter-ai", "ИИ");
   setVal("filter-condition", "состояние");
@@ -1502,6 +1590,7 @@ function buildScanPayload(mode) {
     only_delivery: document.getElementById("m-delivery").checked,
     expand_cyrillic: document.getElementById("m-cyrillic").checked,
     sources: selectedSources(),
+    kinds: mode === "normal" ? selectedKinds.slice() : [],
     mode,
   };
 }
@@ -1535,7 +1624,7 @@ async function runScan(mode) {
     } else {
       renderScanReport(r);
       if (r.stored > 0) {
-        const wasReset = resetRestrictiveFeedFiltersIfNeeded(mode, payload.item_type);
+        const wasReset = resetRestrictiveFeedFiltersIfNeeded(mode, mode === "normal" ? kindsItemType() : payload.item_type);
         if (wasReset.length) setTimeout(() => toast(`Фильтры ленты сброшены (${wasReset.join(", ")}), чтобы показать новые лоты. ⭐ «На выкуп» и статусы сохранены`), 1600);
       }
       if (mode === "fat") {
@@ -1545,7 +1634,14 @@ async function runScan(mode) {
         toast(`💎 Архив и Люкс: годных ${r.stored} (👕 ${r.clothing_count}, 👟 ${r.footwear_count}). Запросы: ${r.query_used || "пул"}`);
         document.getElementById("archlux-hint").textContent = r.query_used ? `последний скан: ${r.query_used}` : "";
       } else {
-        toast(`Готово: годных ${r.stored} (👕 ${r.clothing_count}, 👟 ${r.footwear_count}, 🔥 ${r.fat_count ?? 0})`);
+        const extra = [];
+        if (r.model_full) extra.push(`🎯 точная модель: ${r.model_full}`);
+        if (r.intent_dropped) extra.push(`🔎 отсеяно других моделей/вещей: ${r.intent_dropped}`);
+        toast(`Готово: годных ${r.stored} (👕 ${r.clothing_count}, 👟 ${r.footwear_count}, 🔥 ${r.fat_count ?? 0})${extra.length ? " · " + extra.join(" · ") : ""}`);
+        if (r.model_full && r.stored) {
+          const fk = document.getElementById("filter-kind");
+          if (fk && !fk.value) setTimeout(() => toast("Подсказка: «🎯 Точная модель» в фильтре ленты покажет только точные совпадения"), 2600);
+        }
       }
       await Promise.all([loadFeed(), loadFeedBrands(), refreshCounters()]);
     }
@@ -1596,9 +1692,10 @@ document.getElementById("clear-cookies-btn").addEventListener("click", async () 
 document.getElementById("save-as-filter-btn").addEventListener("click", async () => {
   const q = document.getElementById("m-query").value.trim();
   const itemType = document.getElementById("m-type").value;
+  const kindsTxt = selectedKinds.map((k) => KIND_LABELS[k].replace(/^\S+\s/, "").toLowerCase()).join(", ");
   const name = q
-    ? `${q.slice(0, 38)} (${itemType === "clothing" ? "одежда" : itemType === "footwear" ? "обувь" : "всё"})`
-    : "Авто-подборка брендов (одежда и обувь)";
+    ? `${q.slice(0, 38)} (${kindsTxt || (itemType === "clothing" ? "одежда" : itemType === "footwear" ? "обувь" : "всё")})`
+    : (kindsTxt ? `Брендовые: ${kindsTxt}` : "Авто-подборка брендов (одежда и обувь)");
   const payload = {
     name,
     brands: q,
@@ -1612,6 +1709,7 @@ document.getElementById("save-as-filter-btn").addEventListener("click", async ()
     only_delivery: document.getElementById("m-delivery").checked,
     condition: "any",
     sources: (selectedSources().length ? selectedSources() : ALL_SOURCES).join(","),
+    kinds: selectedKinds.join(","),
     enabled: true,
   };
   try {
@@ -1772,6 +1870,8 @@ async function loadFeed() {
   if (trustVal) params.set("trust", trustVal);
   const hunterVal = document.getElementById("filter-hunter").value;
   if (hunterVal) params.set("hunter", hunterVal);
+  const kindVal = document.getElementById("filter-kind").value;
+  if (kindVal) params.set("kind", kindVal);
   const credEl = document.getElementById("filter-cred");
   if (credEl && credEl.value) params.set("cred", credEl.value);
 
@@ -1803,6 +1903,7 @@ document.getElementById("filter-status").addEventListener("change", loadFeed);
 document.getElementById("filter-size").addEventListener("change", loadFeed);
 document.getElementById("filter-trust").addEventListener("change", loadFeed);
 document.getElementById("filter-hunter").addEventListener("change", loadFeed);
+document.getElementById("filter-kind").addEventListener("change", loadFeed);
 document.getElementById("filter-cred").addEventListener("change", loadFeed);
 document.getElementById("sort").addEventListener("change", loadFeed);
 
@@ -2071,6 +2172,8 @@ function openFilterModal(id) {
   document.getElementById("f-delivery").checked = !!(f && f.only_delivery);
   const fsrc = String((f && f.sources) || ALL_SOURCES.join(",")).split(",");
   ALL_SOURCES.forEach((k) => { document.getElementById(`f-src-${k}`).checked = fsrc.includes(k); });
+  const fk = String((f && f.kinds) || "").split(",").filter(Boolean);
+  document.querySelectorAll("#f-kinds input[data-fkind]").forEach((cb) => { cb.checked = fk.includes(cb.dataset.fkind); });
   filterModal.classList.remove("hidden");
 }
 
@@ -2090,6 +2193,7 @@ document.getElementById("filter-form").addEventListener("submit", async (e) => {
     condition: document.getElementById("f-cond").value,
     only_delivery: document.getElementById("f-delivery").checked,
     sources: ALL_SOURCES.filter((k) => document.getElementById(`f-src-${k}`).checked).join(",") || ALL_SOURCES.join(","),
+    kinds: [...document.querySelectorAll("#f-kinds input[data-fkind]:checked")].map((cb) => cb.dataset.fkind).join(","),
   };
   try {
     if (id) await api("PUT", `/api/filters/${id}`, payload);

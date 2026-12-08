@@ -62,7 +62,7 @@ async def lifespan(app: FastAPI):
         pass
 
 
-app = FastAPI(title="Auto-Avito — комбайн ресейлера одежды и обуви", version="5.3.0", lifespan=lifespan)
+app = FastAPI(title="Auto-Avito — комбайн ресейлера одежды и обуви", version="5.4.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -83,7 +83,7 @@ def _comm() -> float:
 # ---------------------------------------------------------------------------
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "version": "5.3.0"}
+    return {"status": "ok", "version": "5.4.0"}
 
 
 @app.get("/api/brands")
@@ -116,8 +116,9 @@ def sources():
 @app.post("/api/scan/manual")
 async def scan_manual(payload: ScanManual):
     log.info(
-        "Ручной скан [%s]: запрос=%r, тип=%s, регион=%s, стр=%s, площадки=%s",
-        payload.mode, payload.query or "(топ-бренды)", payload.item_type, payload.region, payload.pages,
+        "Ручной скан [%s]: запрос=%r, тип=%s, виды=%s, регион=%s, стр=%s, площадки=%s",
+        payload.mode, payload.query or "(топ-бренды)", payload.item_type, ",".join(payload.kinds) or "-",
+        payload.region, payload.pages,
         ",".join(payload.sources) or "(из настроек)",
     )
     res = await scheduler.run_manual_scan(payload.model_dump())
@@ -311,6 +312,7 @@ def get_listings(
     trust: str | None = None,
     hunter: str | None = None,
     cred: str | None = None,
+    kind: str | None = None,
 ):
     return db.list_listings(
         status=status,
@@ -334,7 +336,23 @@ def get_listings(
         trust=trust or None,
         hunter=hunter or None,
         cred=cred or None,
+        kind=kind or None,
     )
+
+
+@app.get("/api/query/parse")
+def parse_query_api(q: str = "", kinds: str = ""):
+    """v5.4 🔎: как программа поняла запрос — бренд (с исправлением опечаток), модель, вид вещи."""
+    from app import query_intent
+
+    return query_intent.describe(q, kinds)
+
+
+@app.get("/api/kinds")
+def kinds_api():
+    from app.config import ITEM_KINDS
+
+    return [{"id": k, "label": v[0], "emoji": v[1], "words": list(v[2])} for k, v in ITEM_KINDS.items()]
 
 
 @app.get("/api/listings/{lid}")

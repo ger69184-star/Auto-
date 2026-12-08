@@ -190,6 +190,13 @@ def enrich_item(item: dict, query: str = "") -> dict:
             else:
                 cat = "clothing"
 
+    try:
+        from app.query_intent import detect_kind
+
+        item["kind"] = detect_kind(title, params, desc) or ("footwear" if cat == "footwear" else "")
+    except Exception:  # noqa: BLE001
+        item.setdefault("kind", "")
+
     nuances = detect_nuances(title, desc)
     if not item.get("seller_type"):
         item["seller_type"] = detect_seller_type(f"{title} {desc}", item.get("seller") or "", bool(item.get("seller_is_shop")))
@@ -450,6 +457,9 @@ def enrich_and_filter(
         antifake = _antifake_enabled()
     allow_kids = "детск" in (query or "").lower()
     item_type = (item_type or "both").lower()
+    # v5.4: item_type="all" — ищут очки / аксессуары: сумки, рюкзаки, кепки, ремни, очки проходят (носки, бельё,
+    # бижутерия, часы и зонты — по-прежнему мусор)
+    from app.query_intent import accessory_ok
     clean_out: list[dict] = []
     soft_rejects: list[dict] = []  # не тот тип / не одежда-обувь, но НЕ мусор и НЕ реплика
     junk_cnt = 0
@@ -479,11 +489,12 @@ def enrich_and_filter(
             item["seller_listings_in_scan"] = reps
         if reps >= RESELLER_REPEAT_MIN and (item.get("seller_type") or "") != "private":
             item["seller_type"] = "shop"
+        acc_wanted = item_type == "all" and item.get("category") == "other" and accessory_ok(item.get("title") or "")
         junk, _reason = is_junk_listing(
             item,
             extra_exclude=exclude_keywords,
             allow_kids=allow_kids,
-            strict_clothing_footwear=strict_junk,
+            strict_clothing_footwear=strict_junk and not acc_wanted,
             blocked_sellers=blocked_sellers,
         )
         if junk:
@@ -537,6 +548,7 @@ def enrich_and_filter(
             (item_type == "clothing" and cat != "clothing")
             or (item_type == "footwear" and cat != "footwear")
             or (item_type == "both" and cat not in ("clothing", "footwear"))
+            or (item_type == "all" and cat not in ("clothing", "footwear") and not acc_wanted)
         ):
             soft_rejects.append(item)
             continue

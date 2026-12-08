@@ -3,7 +3,7 @@ chcp 65001 >nul
 setlocal EnableExtensions
 cd /d "%~dp0"
 
-title Auto-Avito 5.3 Archive + Smart Drop — комбайн ресейлера одежды и обуви
+title Auto-Avito 5.4 Any Brand + Any Model — комбайн ресейлера одежды и обуви
 
 rem v3.5: проверки через "if errorlevel 1" вне скобок — %errorlevel% внутри ( ) раскрывается
 rem при разборе блока и давал ложные срабатывания / пропуски ошибок.

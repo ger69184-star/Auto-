@@ -14,7 +14,7 @@ import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, wait
 
-from app import fetcher, guest_engine, settings
+from app import fetcher, guest_engine, query_intent, settings
 from app.config import (
     ARCHIVE_BRANDS_PER_SCAN,
     ARCHIVE_FOLK_PER_SCAN,
@@ -25,7 +25,7 @@ from app.config import (
     SOURCES,
     resolve_scan_sources,
 )
-from app.common import junk_reasons_reset, junk_reasons_snapshot
+from app.common import count_junk_reason, junk_reasons_reset, junk_reasons_snapshot
 from app.matcher import normalize_title_for_clone
 
 log = logging.getLogger("scanner")
@@ -86,6 +86,18 @@ def archive_extra(mode: str) -> list[str] | None:
     return archive_pick()[1] if mode == "archive" else None
 
 
+def scan_kinds(params: dict, mode: str) -> list[str]:
+    """v5.4: выбранные виды вещей (чипы «Что ищем») — только для обычного скана."""
+    return query_intent.normalize_kinds(params.get("kinds")) if mode == "normal" else []
+
+
+def intent_query(params: dict, mode: str) -> str:
+    """Запрос, по которому сверяем модель/вид (у сохранённых фильтров — только поле «бренды», не имя фильтра)."""
+    if mode != "normal":
+        return ""
+    return str(params.get("intent_query") if "intent_query" in params else (params.get("query") or "")).strip()
+
+
 def effective_query(params: dict, mode: str) -> str:
     """
     Пустой запрос в режиме «🔥 Весь жир»: 4 главных хита + 2 casual-drip бренда по кругу
@@ -103,12 +115,21 @@ def effective_query(params: dict, mode: str) -> str:
         i = _FAT_ROTATION[0] % len(drip)
         picked = [drip[i], drip[(i + 1) % len(drip)]]
         return ", ".join(core + picked)
+    kinds = scan_kinds(params, mode)
+    if mode == "normal" and (q or kinds):
+        # v5.4 🔎: опечатки исправлены («rebook instant pump» → «Reebok instapump»), к брендам дописаны виды
+        # («Stone Island» + 🧥 → «Stone Island куртка, … пуховик, … ветровка»), пусто + вид → ротация вида
+        try:
+            return query_intent.expand_query(q, kinds, _archive_step()) or q
+        except Exception:  # noqa: BLE001
+            log.exception("v5.4: разбор запроса не удался — ищем как есть")
+            return q
     return q
 
 
 def _run_source(src: str, params: dict, mode: str, on_progress: Callable[[int, int, str], None] | None) -> dict:
     query = effective_query(params, mode)
-    item_type = (params.get("item_type") or "both").lower()
+    item_type = query_intent.kinds_item_type(scan_kinds(params, mode), params.get("item_type") or "both")
     exclude = params.get("exclude_keywords") or ""
     pages = int(params.get("pages") or settings.load_settings().get("max_pages", 2) or 2)
     if mode == "fat":
@@ -291,6 +312,28 @@ def scan_marketplaces(
 
     merged, cross = _collapse_cross_posts(all_items)
     junk_total += cross
+    # v5.4 🔎: только то, что ищут — модель из запроса («Bape shark x minion»), вид вещи из запроса или чипов
+    kinds = scan_kinds(params, mode)
+    iq = intent_query(params, mode)
+    intent_dropped = 0
+    model_full = 0
+    if kinds or iq:
+        try:
+            merged, dropped = query_intent.apply(merged, iq, kinds)
+        except Exception:  # noqa: BLE001
+            log.exception("v5.4: проверка модели/вида не удалась — показываем всё")
+            dropped = []
+        intent_dropped = len(dropped)
+        junk_total += intent_dropped
+        for it, why in dropped:
+            count_junk_reason(it.get("source") or "avito", "🔎 " + why)
+        for src_ in srcs:
+            by_source[src_]["junk_reasons"] = junk_reasons_snapshot(src_)
+            by_source[src_]["found"] = sum(1 for x in merged if (x.get("source") or "") == src_)
+        model_full = sum(1 for x in merged if x.get("model_match") == "full")
+        if dropped and not merged:
+            warnings.append(f"🔎 Точных совпадений нет: отсеяно {intent_dropped} объявл. других моделей / вещей. "
+                            "Попробуйте короче — бренд и главное слово модели")
     relaxed = any(it.get("relaxed_match") for it in merged)
     if relaxed:
         warnings.append("По запросу не нашлось вещей выбранного типа — показаны ближайшие совпадения (без мусора и реплик)")
@@ -315,6 +358,9 @@ def scan_marketplaces(
         "relaxed": relaxed,
         "mode": mode,
         "query_used": query_used,
+        "kinds": kinds,
+        "intent_dropped": intent_dropped,
+        "model_full": model_full,
         "elapsed_sec": round(time.time() - started, 1),
         "fetch_metrics": guest_engine.merge_metrics([by_source[s].get("fetch") or {} for s in srcs]),
     }
@@ -324,6 +370,8 @@ def filter_to_params(f: dict) -> dict:
     """Сохранённый фильтр -> параметры мульти-скана."""
     return {
         "query": f.get("brands") or f.get("name") or "",
+        "intent_query": f.get("brands") or "",  # v5.4: имя фильтра — не модель, сверяем только по брендам
+        "kinds": f.get("kinds") or "",
         "include_keywords": f.get("include_keywords") or "",
         "exclude_keywords": f.get("exclude_keywords") or "",
         "item_type": f.get("item_type") or "both",

@@ -18,6 +18,7 @@ class FilterCreate(BaseModel):
     only_delivery: bool = False
     sources: str = "avito,youla,meshok"
     enabled: bool = True
+    kinds: str = ""  # v5.4: виды вещей через запятую (jackets,sweaters,tshirts,pants,jeans,glasses,accessories,footwear)
 
 
 class FilterUpdate(BaseModel):
@@ -34,6 +35,7 @@ class FilterUpdate(BaseModel):
     only_delivery: Optional[bool] = None
     sources: Optional[str] = None
     enabled: Optional[bool] = None
+    kinds: Optional[str] = None
 
 
 class ListingUpdate(BaseModel):
@@ -70,6 +72,8 @@ class ScanManual(BaseModel):
     only_delivery: bool = False
     expand_cyrillic: Optional[bool] = None
     sources: list[str] = Field(default_factory=list, description="avito / youla / meshok; пусто = из настроек")
+    kinds: list[str] = Field(default_factory=list, description="v5.4: виды вещей — jackets, sweaters, tshirts, pants, "
+                             "jeans, glasses, accessories, footwear; пусто = по полю «Категория»")
     mode: str = "normal"  # normal | fat («🔥 Весь жир») | archive (v5.3 «💎 Архив и Люкс» — строго по пулу)
 
 

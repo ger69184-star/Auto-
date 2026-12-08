@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Auto-Avito 5.3 — Avito · Юла · Мешок · комбайн ресейлера</title>
+  <title>Auto-Avito 5.4 — Avito · Юла · Мешок · комбайн ресейлера</title>
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
@@ -14,7 +14,7 @@
         <div class="brand-left">
           <div class="logo-mark">A</div>
           <div class="logo-texts">
-            <div class="logo-title">Auto-Avito <span class="ver-tag">5.3</span></div>
+            <div class="logo-title">Auto-Avito <span class="ver-tag">5.4</span></div>
             <div class="logo-sub">Avito · Юла · Мешок</div>
           </div>
         </div>
@@ -128,8 +128,9 @@
 
               <div class="form-grid-main">
                 <div class="field field-wide">
-                  <label for="m-query">Бренды или поисковый запрос (через запятую — более 200 брендов + любые свои)</label>
-                  <input id="m-query" list="brands-datalist" type="text" placeholder="Напр.: Raf Simons, Rick Owens, Stone Island, New Balance (пусто = авто-подборка)" />
+                  <label for="m-query">Бренд, модель или вещь — через запятую (любой бренд, опечатки исправляются)</label>
+                  <input id="m-query" list="brands-datalist" type="text" autocomplete="off" placeholder="Напр.: Bape shark x minion, Reebok Instapump, Diesel джинсы, Stone Island (пусто = авто-подборка)" />
+                  <div class="query-hint" id="query-hint"></div>
                 </div>
                 <div class="field">
                   <label for="m-type">Категория вещей</label>
@@ -160,6 +161,19 @@
                     <option value="kaluga">Калуга</option>
                   </select>
                 </div>
+              </div>
+
+              <div class="kind-bar" id="kind-chips" title="Что ищем: можно выбрать несколько. Бренд из поля дописывается к каждому виду («Stone Island куртка», «Stone Island пуховик»…), пустое поле — брендовые запросы этого вида по кругу. В ленту попадают только выбранные виды; очки и аксессуары (сумки, рюкзаки, кепки, ремни) больше не отсеиваются">
+                <span class="preset-label">Что ищем:</span>
+                <button type="button" class="chip chip-kind" data-kind="jackets">🧥 Куртки</button>
+                <button type="button" class="chip chip-kind" data-kind="sweaters">🧶 Кофты и худи</button>
+                <button type="button" class="chip chip-kind" data-kind="tshirts">👕 Футболки</button>
+                <button type="button" class="chip chip-kind" data-kind="pants">👖 Штаны</button>
+                <button type="button" class="chip chip-kind" data-kind="jeans">👖 Джинсы</button>
+                <button type="button" class="chip chip-kind" data-kind="glasses">🕶 Очки</button>
+                <button type="button" class="chip chip-kind" data-kind="accessories">👜 Аксессуары</button>
+                <button type="button" class="chip chip-kind" data-kind="footwear">👟 Обувь</button>
+                <button type="button" class="chip chip-kind-clear" id="kind-clear" title="Сбросить — искать любые вещи (по полю «Категория вещей»)">✕ Любые вещи</button>
               </div>
 
               <div class="form-grid-sub">
@@ -261,6 +275,18 @@
 
             <div class="feed-filters">
               <input id="search" type="text" placeholder="Поиск по ленте (вещь, бренд, р-р)…" />
+              <select id="filter-kind" title="🔎 Вид вещи: куртки, кофты, футболки, штаны, джинсы, очки, аксессуары, обувь — или только точные совпадения с моделью из запроса">
+                <option value="">Все вещи</option>
+                <option value="model">🎯 Точная модель</option>
+                <option value="jackets">🧥 Куртки</option>
+                <option value="sweaters">🧶 Кофты и худи</option>
+                <option value="tshirts">👕 Футболки</option>
+                <option value="pants">👖 Штаны</option>
+                <option value="jeans">👖 Джинсы</option>
+                <option value="glasses">🕶 Очки</option>
+                <option value="accessories">👜 Аксессуары</option>
+                <option value="footwear">👟 Обувь</option>
+              </select>
               <select id="filter-brand" title="Фильтр по бренду">
                 <option value="">Все бренды</option>
               </select>
@@ -1144,8 +1170,21 @@
           </div>
         </div>
         <div class="field">
-          <label for="f-brands">Бренды (через запятую — каждый обходится отдельным запросом)</label>
-          <input id="f-brands" placeholder="Raf Simons, Stone Island, Carhartt, New Balance" />
+          <label for="f-brands">Бренды или модели (через запятую — каждый обходится отдельным запросом)</label>
+          <input id="f-brands" placeholder="Raf Simons, Stone Island, Reebok Instapump, Bape shark" />
+        </div>
+        <div class="field">
+          <label>Что ищем (пусто — любые вещи по «Категории»)</label>
+          <div class="kind-checks" id="f-kinds">
+            <label class="kind-check"><input type="checkbox" data-fkind="jackets" /> 🧥 Куртки</label>
+            <label class="kind-check"><input type="checkbox" data-fkind="sweaters" /> 🧶 Кофты и худи</label>
+            <label class="kind-check"><input type="checkbox" data-fkind="tshirts" /> 👕 Футболки</label>
+            <label class="kind-check"><input type="checkbox" data-fkind="pants" /> 👖 Штаны</label>
+            <label class="kind-check"><input type="checkbox" data-fkind="jeans" /> 👖 Джинсы</label>
+            <label class="kind-check"><input type="checkbox" data-fkind="glasses" /> 🕶 Очки</label>
+            <label class="kind-check"><input type="checkbox" data-fkind="accessories" /> 👜 Аксессуары</label>
+            <label class="kind-check"><input type="checkbox" data-fkind="footwear" /> 👟 Обувь</label>
+          </div>
         </div>
         <div class="field">
           <label for="f-inc">Уточняющие слова (необязательно)</label>

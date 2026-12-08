@@ -7,6 +7,7 @@
 import csv
 import io
 import json
+import logging
 import pickle
 import sqlite3
 from datetime import datetime, timedelta, timezone
@@ -15,6 +16,8 @@ from pathlib import Path
 from app.config import ALL_SOURCES, DB_PATH, SOURCES
 from app.matcher import CONDITION_GRADES, assess_condition, detect_nuances, full_assessment
 from app.sizes import normalize_size, size_matches
+
+log = logging.getLogger("db")
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -230,6 +233,11 @@ def init_db() -> None:
             ("listings", "initial_price", "INTEGER"),
             ("listings", "price_dropped_at", "TEXT DEFAULT ''"),
             ("listings", "price_drop_pct_last", "INTEGER DEFAULT 0"),
+            # v5.4: 🔎 вид вещи (куртки / кофты / футболки / штаны / джинсы / очки / аксессуары / обувь) и
+            # совпадение с моделью из запроса (full / partial); у фильтров — выбранные виды через запятую
+            ("listings", "kind", "TEXT DEFAULT ''"),
+            ("listings", "model_match", "TEXT DEFAULT ''"),
+            ("filters", "kinds", "TEXT DEFAULT ''"),
             ("scan_logs", "hunter_stats", "TEXT DEFAULT ''"),
             ("scan_logs", "fat_count", "INTEGER DEFAULT 0"),
             ("scan_logs", "sources", "TEXT DEFAULT ''"),
@@ -253,6 +261,7 @@ def init_db() -> None:
 
         conn.executescript(_INDEXES)
         conn.execute("UPDATE listings SET source = 'avito' WHERE source IS NULL OR source = ''")
+        _backfill_kinds(conn)
 
         conn.execute(
             """
@@ -327,8 +336,8 @@ def insert_filter(data: dict) -> int:
             """
             INSERT INTO filters
                 (name, brands, include_keywords, exclude_keywords, item_type,
-                 min_price, max_price, size, region, condition, only_delivery, sources, enabled)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 min_price, max_price, size, region, condition, only_delivery, sources, enabled, kinds)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 data["name"],
@@ -344,12 +353,35 @@ def insert_filter(data: dict) -> int:
                 1 if data.get("only_delivery", False) else 0,
                 _norm_sources_str(data.get("sources")),
                 1 if data.get("enabled", True) else 0,
+                _norm_kinds_str(data.get("kinds")),
             ),
         )
         conn.commit()
         return int(cur.lastrowid)
     finally:
         conn.close()
+
+
+def _backfill_kinds(conn) -> None:
+    """v5.4: вид вещи у лотов из старой базы (один раз; дальше заполняется при сохранении)."""
+    try:
+        if conn.execute("SELECT value FROM meta WHERE key = 'kind_backfill_v54'").fetchone():
+            return
+        from app.query_intent import detect_kind
+
+        rows = conn.execute("SELECT id, title, params FROM listings WHERE kind IS NULL OR kind = ''").fetchall()
+        for r in rows:
+            k = detect_kind(r["title"] or "", r["params"] or "")
+            if k:
+                conn.execute("UPDATE listings SET kind = ? WHERE id = ?", (k, r["id"]))
+        conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('kind_backfill_v54', '1')")
+    except Exception:  # noqa: BLE001
+        log.exception("v5.4: не удалось заполнить вид вещи у старых лотов")
+
+
+def _norm_kinds_str(raw) -> str:
+    from app.query_intent import normalize_kinds
+    return ",".join(normalize_kinds(raw or ""))
 
 
 def _norm_sources_str(raw) -> str:
@@ -383,7 +415,7 @@ def update_filter(fid: int, data: dict) -> bool:
     try:
         allowed = {
             "name", "brands", "include_keywords", "exclude_keywords", "item_type",
-            "min_price", "max_price", "size", "region", "condition", "only_delivery", "enabled", "sources",
+            "min_price", "max_price", "size", "region", "condition", "only_delivery", "enabled", "sources", "kinds",
         }
         fields = {}
         for k, v in data.items():
@@ -392,6 +424,8 @@ def update_filter(fid: int, data: dict) -> bool:
                     fields[k] = 1 if v else 0
                 elif k == "sources":
                     fields[k] = _norm_sources_str(v)
+                elif k == "kinds":
+                    fields[k] = _norm_kinds_str(v)
                 else:
                     fields[k] = v
         if not fields:
@@ -915,7 +949,7 @@ def upsert_listing(data: dict) -> tuple[int, bool]:
 
 _V4_INT_FIELDS = ("seller_active_ads", "seller_new_ads", "seller_household",
                   "seller_brand_ads", "seller_cat_ads", "seller_branded_ads")
-_V4_TEXT_FIELDS = ("seller_id", "seller_url", "image_sig")
+_V4_TEXT_FIELDS = ("seller_id", "seller_url", "image_sig", "kind", "model_match")  # v5.4: вид вещи и модель
 
 
 def _apply_v4_fields(conn: sqlite3.Connection, lid: int, data: dict) -> None:
@@ -1000,6 +1034,7 @@ def list_listings(
     include_banned: bool = False,
     hunter: str | None = None,
     cred: str | None = None,
+    kind: str | None = None,
 ) -> list[dict]:
     from app import blacklist
 
@@ -1015,6 +1050,11 @@ def list_listings(
         if category:
             sql += " AND category = ?"
             params.append(category)
+        if kind == "model":
+            sql += " AND model_match = 'full'"  # v5.4: только точные совпадения с моделью из запроса
+        elif kind:
+            sql += " AND kind = ?"  # v5.4: вид вещи (куртки / джинсы / очки / аксессуары …)
+            params.append(kind)
         if brand:
             sql += " AND brand = ?"
             params.append(brand)
