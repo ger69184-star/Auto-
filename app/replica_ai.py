@@ -42,6 +42,7 @@ from app.matcher import (
     seller_account_months,
     strip_boilerplate,
     strip_comparison_mentions,
+    word_hits,
 )
 
 AI_VERSION = "4.3"
@@ -533,7 +534,7 @@ def analyze(
         add(1.5, "colors", "предлагает другие цвета — ассортимент магазина")
     if _CHINA_RE.search(text) and stop not in ("под заказ", "выкуп с Poizon/Китая"):
         add(1.6, "china", "доставка/заказ из Китая")
-    soft = [m for m in SOFT_FAKE_MARKERS if re.search(_B + re.escape(m) + _E, text)]
+    soft = word_hits(SOFT_FAKE_MARKERS, text)
     lux = [m for m in soft if m in ("lux", "люкс", "premium", "премиум", "vip", "турция", "турецк", "производство турция", "китай качество")]
     if lux:
         add_t(min(1.6, 0.8 * len(lux)), "lux", f"маркеры «{lux[0]}» в тексте")

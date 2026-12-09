@@ -62,8 +62,34 @@ _B = r"(?<![a-zа-я0-9])"   # левая граница слова (латин�
 _E = r"(?![a-zа-я0-9])"    # правая граница слова
 
 
+_WS_RE = re.compile(r"\s+")
+
+
+@lru_cache(maxsize=4096)
+def _norm_cached(text: str) -> str:
+    return _WS_RE.sub(" ", text.lower().replace("ё", "е")).strip()
+
+
 def _norm(text: str) -> str:
-    return re.sub(r"\s+", " ", (text or "").lower().replace("ё", "е")).strip()
+    # v5.4.1 ⚡: один и тот же заголовок/описание нормализуется десятки раз за оценку лота — кэшируем
+    if not text:
+        return ""
+    if isinstance(text, str):
+        return _norm_cached(text)
+    return _WS_RE.sub(" ", str(text).lower().replace("ё", "е")).strip()
+
+
+@lru_cache(maxsize=4096)
+def _word_rx(word: str, right: bool = True) -> re.Pattern:
+    return re.compile(_B + re.escape(word) + (_E if right else ""))
+
+
+def word_hits(words, text: str, right: bool = True) -> list[str]:
+    """
+    v5.4.1 ⚡: какие слова из списка встречаются в (нормализованном) тексте целым словом / основой.
+    Быстрая проверка подстрокой отсекает 99 % слов до регулярки (раньше — re.search на каждое слово).
+    """
+    return [w for w in words if w and w in text and _word_rx(w, right).search(text)]
 
 
 # v4.1: «похоже на Armani, Versace, Lacoste» / «в стиле Stone Island» / «альтернатива CP Company» в описании —
@@ -148,6 +174,7 @@ _SAFE_PHRASE_RES = (
 )
 
 
+@lru_cache(maxsize=4096)
 def _strip_safe_negations(text: str) -> str:
     cleaned = text
     for phrase in SAFE_NEGATIONS:
@@ -195,6 +222,7 @@ BOILERPLATE_MARKERS = (
 )
 
 
+@lru_cache(maxsize=4096)
 def strip_boilerplate(description: str) -> str:
     """Отрезает типовой «подвал» продавца, чтобы его слова «дефекты/потёртости» не портили оценку вещи."""
     if not description:
@@ -330,6 +358,7 @@ REPLICA_PATTERNS = (
     (r"(?:poizon|пойзон)\s+(?:оригинал|качеств\w*)|с\s+(?:poizon|пойзона)\s+под\s+заказ", "выкуп с Poizon/Китая"),
 )
 _REPLICA_RES = tuple((re.compile(_B + p), label) for p, label in REPLICA_PATTERNS)
+
 # Совместимость со старым API (UI/тесты читали список фраз)
 REPLICA_AND_SPAM_PHRASES = tuple(label for _, label in REPLICA_PATTERNS)
 
@@ -723,14 +752,18 @@ _PRIORITY_BRAND_RULES = (
 _SLANG_RES = tuple((re.compile(rx), brand, label) for rx, brand, label in SLANG_BRAND_HINTS)
 
 
-def detect_slang(text: str) -> list[tuple[str, str]]:
-    """Сленг/ошибки незнающих продавцов → [(бренд, метка)], напр. «кофта с очками» → CP Company."""
-    t = " " + _norm(text) + " "
+@lru_cache(maxsize=4096)
+def _detect_slang_cached(t: str) -> tuple[tuple[str, str], ...]:
     out: list[tuple[str, str]] = []
     for rx, brand, label in _SLANG_RES:
         if rx.search(t) and (brand, label) not in out:
             out.append((brand, label))
-    return out
+    return tuple(out)
+
+
+def detect_slang(text: str) -> list[tuple[str, str]]:
+    """Сленг/ошибки незнающих продавцов → [(бренд, метка)], напр. «кофта с очками» → CP Company."""
+    return list(_detect_slang_cached(" " + _norm(text) + " "))  # v5.4.1 ⚡: кэш — текст лота проверяется 4 раза
 
 
 # v4.1: один общий регэксп по всем алиасам (длинные — первыми) вместо ~1000 отдельных search() на лот
@@ -750,7 +783,12 @@ def brand_alias_matches(text_norm: str) -> list[tuple[int, int, str]]:
 
 
 def detect_brand(text: str) -> str:
-    t = " " + _norm(text) + " "
+    return _detect_brand_cached(_norm(text))  # v5.4.1 ⚡: кэш — бренд одного лота определяется многократно
+
+
+@lru_cache(maxsize=8192)
+def _detect_brand_cached(norm: str) -> str:
+    t = " " + norm + " "
     for pat, canonical in _PRIORITY_BRAND_RULES:
         if canonical in BRAND_EST_RESALE or canonical in _KNOWN_CANON:
             if pat.search(t):
@@ -1773,7 +1811,7 @@ def assess_authenticity(listing: dict, econ: dict | None = None, brand: str = ""
             risk += 8
             flags.append("«новая» вещь за бесценок")
 
-    soft = [m for m in SOFT_FAKE_MARKERS if re.search(_B + re.escape(m), text)]
+    soft = word_hits(SOFT_FAKE_MARKERS, text, right=False)
     if soft:
         risk += min(24, 8 * len(soft))
         flags.append(f"маркеры перекупа ({soft[0]})")
@@ -2205,6 +2243,7 @@ def build_verdict(
 # ---------------------------------------------------------------------------
 # Фильтр мусора
 # ---------------------------------------------------------------------------
+@lru_cache(maxsize=4096)
 def replica_hit(text_norm: str) -> str:
     """Возвращает метку найденного маркера реплики/спама (или '')."""
     cleaned = _strip_safe_negations(text_norm)
@@ -2471,7 +2510,7 @@ def score_against_filter(
         score += 12
         reasons.append("Доказательства оригинала (чек / Certilogo)")
     else:
-        auth_hits = [w for w in AUTH_POSITIVE_WORDS if re.search(_B + re.escape(w) + _E, text)]
+        auth_hits = word_hits(AUTH_POSITIVE_WORDS, text)
         if auth_hits:
             score += 6
             reasons.append(f"Маркер оригинала ({auth_hits[0]})")

@@ -21,7 +21,7 @@ import requests
 import uvicorn
 from PIL import Image, ImageDraw
 
-from app import avito, config, db, fetcher, importer, main, matcher, scheduler, settings, vision
+from app import avito, config, db, fetcher, importer, main, matcher, scheduler, settings, vision  # noqa: F401 — импорт-смоук всех модулей
 
 SAMPLE_AVITO_SEARCH_HTML = """
 <html><body>
@@ -299,7 +299,7 @@ class AutoAvitoFullTest(unittest.TestCase):
 
         try:
             r = requests.get(f"{base_url}/api/health", timeout=5)
-            self.assertEqual(r.json()["version"], "5.4.0")
+            self.assertEqual(r.json()["version"], "5.4.1")
 
             r_brands = requests.get(f"{base_url}/api/brands", timeout=5).json()
             self.assertIn("Raf Simons", r_brands["brands"])

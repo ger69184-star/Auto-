@@ -80,6 +80,27 @@ def _check_stuck_running() -> bool:
     return bool(STATE["running"])
 
 
+_RUN_ID = [0]
+
+
+def _begin_run() -> int:
+    """
+    v5.4.1: занять сканер. Возвращает номер прогона — снять флаг может только ЭТОТ прогон. Раньше скан,
+    сброшенный как «зависший», доработав, снимал флаг running (и дедлайн) у уже идущего нового скана.
+    """
+    _RUN_ID[0] += 1
+    STATE["running"] = True
+    STATE["started_ts"] = time.time()
+    return _RUN_ID[0]
+
+
+def _end_run(token: int) -> bool:
+    if token != _RUN_ID[0]:
+        return False
+    STATE["running"] = False
+    return True
+
+
 def force_reset(clear_cookies: bool = False) -> dict:
     """Ручной сброс состояния сканера и перезапуск сетевых/браузерных сессий."""
     STATE["running"] = False
@@ -531,8 +552,7 @@ async def run_manual_scan(params: dict) -> dict:
     mode = params.get("mode") or "normal"
     cfg = settings.load_settings()
     sources = resolve_scan_sources(params.get("sources"), cfg.get("sources_enabled"))
-    STATE["running"] = True
-    STATE["started_ts"] = time.time()
+    run_token = _begin_run()
     pipeline_reset()
     names = ", ".join(SOURCES[s]["label"] for s in sources)
     title = {"fat": "🔥 Весь жир", "archive": "💎 Архив и Люкс"}.get(mode, "Скан")
@@ -647,8 +667,16 @@ async def run_manual_scan(params: dict) -> dict:
     except asyncio.TimeoutError:
         reset_all_engines(clear_cookies=False)
         return _timeout_result(mode)
+    except Exception as e:  # noqa: BLE001
+        # v5.4.1: любая ошибка оценки/записи — понятный ответ в UI вместо «HTTP 500» и пустого экрана
+        log.exception("Ручной скан прервался")
+        out = _timeout_result(mode)
+        out.update(engine="error", blocked=False,
+                   warnings=[f"Скан прервался из-за ошибки: {str(e)[:160]}. Найденное до ошибки сохранено — повторите скан."])
+        STATE["last_warnings"] = out["warnings"]
+        return out
     finally:
-        STATE["running"] = False
+        _end_run(run_token)
 
 
 async def run_filter_scan(f: dict) -> dict:
@@ -677,14 +705,13 @@ async def run_single_filter_guarded(f: dict) -> dict:
     и делили один браузер/сессию — отсюда капчи и «зависания»)."""
     if _check_stuck_running():
         return {"skipped": True, "message": "Сканирование уже выполняется, подождите пару секунд."}
-    STATE["running"] = True
-    STATE["started_ts"] = time.time()
+    run_token = _begin_run()
     pipeline_reset()
     _set_progress(0, 1, f"Фильтр «{f.get('name') or ''}»…")
     try:
         return await run_filter_scan(f)
     finally:
-        STATE["running"] = False
+        _end_run(run_token)
         STATE["progress_pct"] = 100
         STATE["progress_label"] = "Готово"
 
@@ -710,8 +737,7 @@ async def scan_all_filters() -> dict:
             "warnings": ["Нет включённых фильтров. Создайте фильтр или используйте ручной скан."],
         }
 
-    STATE["running"] = True
-    STATE["started_ts"] = time.time()
+    run_token = _begin_run()
     pipeline_reset()
     _set_progress(0, len(enabled), "Запуск сохранённых фильтров…")
     try:
@@ -812,7 +838,7 @@ async def scan_all_filters() -> dict:
             "scanned_at": STATE["last_scan_at"],
         }
     finally:
-        STATE["running"] = False
+        _end_run(run_token)
 
 
 SNIPER_TIMEOUT_SEC = 75.0
@@ -849,8 +875,7 @@ async def run_sniper_once(cfg: dict | None = None) -> dict:
     if _check_stuck_running():
         return {"skipped": True, "message": "Идёт другой скан"}
     batch = _next_sniper_batch(cfg)
-    STATE["running"] = True
-    STATE["started_ts"] = time.time()
+    run_token = _begin_run()
     pipeline_reset()
     _set_progress(0, 1, f"🎯 Снайпер: {', '.join(batch)}")
     # v4.2: свой дедлайн — площадка сама остановится и отдаст собранное, недогруженное уйдёт в очередь повторов
@@ -887,8 +912,8 @@ async def run_sniper_once(cfg: dict | None = None) -> dict:
         log.info("Снайпер: %s", e)
         return {"skipped": False, "error": str(e)[:200]}
     finally:
-        fetcher.clear_scan_deadline()
-        STATE["running"] = False
+        if _end_run(run_token):
+            fetcher.clear_scan_deadline()
         STATE["progress_pct"] = 100
         STATE["progress_label"] = "Готово"
 
@@ -911,8 +936,7 @@ async def run_blind_hunt(cfg: dict | None = None) -> dict:
         return {"skipped": True, "message": "Идёт другой скан — подождите пару секунд."}
     qs = blind_hunt.queries(cfg)
     cap = blind_hunt.max_price(cfg)
-    STATE["running"] = True
-    STATE["started_ts"] = time.time()
+    run_token = _begin_run()
     pipeline_reset()
     _set_progress(0, 1, f"👁 Слепая охота: {', '.join(qs)} (≤ {cap} ₽, сначала новые)")
     fetcher.set_scan_deadline(time.time() + 150)
@@ -956,8 +980,8 @@ async def run_blind_hunt(cfg: dict | None = None) -> dict:
         STATE["blind_last_error"] = str(e)[:200]
         return {"skipped": False, "error": str(e)[:200], "message": f"Слепая охота: {str(e)[:160]}"}
     finally:
-        fetcher.clear_scan_deadline()
-        STATE["running"] = False
+        if _end_run(run_token):
+            fetcher.clear_scan_deadline()
         STATE["progress_pct"] = 100
         STATE["progress_label"] = "Готово"
 

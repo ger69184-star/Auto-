@@ -4,6 +4,8 @@
 """
 import json
 import os
+import pickle
+import threading
 
 from app.config import BLIND_HUNT_MAX_PRICE, BLIND_HUNT_QUERIES
 from app.config import DEFAULT_PACKAGING_COST, DEFAULT_PVZ_COST, HUNTER_DEFAULTS, HUNTER_LIMITS
@@ -306,7 +308,33 @@ def _normalize_hunter(s: dict) -> None:
         s["hunter_fresh_hi"] = round(min(1.5, s["hunter_fresh_lo"] + 0.3), 3)
 
 
+_LOAD_CACHE: dict = {"key": None, "blob": None}
+
+
 def load_settings() -> dict:
+    """
+    Настройки (по умолчанию + сохранённые). v5.4.1 ⚡: результат кэшируется по (путь, mtime, размер) файла —
+    раньше файл читался и нормализовался заново десятки раз за скан. Каждый вызов получает свою копию.
+    """
+    try:
+        st = os.stat(SETTINGS_PATH)
+        key = (str(SETTINGS_PATH), st.st_mtime_ns, st.st_size)
+    except OSError:
+        key = (str(SETTINGS_PATH), None, None)
+    if _LOAD_CACHE["key"] == key and _LOAD_CACHE["blob"] is not None:
+        try:
+            return pickle.loads(_LOAD_CACHE["blob"])
+        except Exception:  # noqa: BLE001
+            pass
+    s = _load_settings_raw()
+    try:
+        _LOAD_CACHE.update(key=key, blob=pickle.dumps(s, protocol=pickle.HIGHEST_PROTOCOL))
+    except Exception:  # noqa: BLE001
+        _LOAD_CACHE.update(key=None, blob=None)
+    return s
+
+
+def _load_settings_raw() -> dict:
     s = defaults()
     if SETTINGS_PATH.exists():
         try:
@@ -335,6 +363,9 @@ def _migrate(s: dict, rev: int) -> dict:
     if rev < 52 and _to_int(s.get("vision_ai_auto"), 3) == 3:
         s["vision_ai_auto"] = 5
     return s
+
+
+_SAVE_LOCK = threading.Lock()
 
 
 def save_settings(data: dict) -> dict:
@@ -370,7 +401,14 @@ def save_settings(data: dict) -> dict:
         if k in data:
             s[k] = data[k]
     s = _normalize(s)
-    SETTINGS_PATH.write_text(json.dumps(s, ensure_ascii=False, indent=2), encoding="utf-8")
+    # v5.4.1: атомарная запись (временный файл → replace) — сбой посреди записи больше не обнуляет все
+    # настройки (битый JSON раньше молча заменялся значениями по умолчанию, терялись токен Telegram, ключ ИИ…)
+    SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = SETTINGS_PATH.with_name(SETTINGS_PATH.name + ".tmp")
+    with _SAVE_LOCK:
+        tmp.write_text(json.dumps(s, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, SETTINGS_PATH)
+        _LOAD_CACHE.update(key=None, blob=None)
     try:
         from app import hunter
 

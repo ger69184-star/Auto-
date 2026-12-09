@@ -272,8 +272,7 @@ def build_plan(
         out = []
         for q in queries:
             st = streams[q]
-            first = st["S"][:1] or st["M"][:1] or [(build(q, 1, min_price, max_price), f"{q} (стр. 1)")]
-            out += first
+            out += st["S"][:1] or st["M"][:1] or [(build(q, 1, min_price, max_price), f"{q} (стр. 1)")]
         count("plan_fresh", len(out))
         return out
 

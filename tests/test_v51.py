@@ -247,7 +247,7 @@ class RemovedTest(unittest.TestCase):
             self.assertNotIn(p, paths)
         for p in ("/api/health", "/api/sources", "/api/scan/manual", "/api/settings"):
             self.assertIn(p, paths)
-        self.assertRegex(main.app.version, r"^5\.\d+\.0$")
+        self.assertRegex(main.app.version, r"^5\.\d+\.\d+$")
 
 
 if __name__ == "__main__":

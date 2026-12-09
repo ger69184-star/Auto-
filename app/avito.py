@@ -514,6 +514,16 @@ def _has_type_keyword(q: str) -> bool:
     return kw_in(q, CLOTHING_KEYWORDS) or kw_in(q, FOOTWEAR_KEYWORDS)
 
 
+def _has_model_words(part: str) -> bool:
+    """v5.4.1: в запросе есть модель («Yeezy 350», «Reebok instapump») — «кроссовки» не дописываем, модель точнее."""
+    try:
+        from app.query_intent import parse_part
+
+        return bool(parse_part(part).get("model"))
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _plan_queries(
     raw_query: str,
     item_type: str,
@@ -574,7 +584,7 @@ def _plan_queries(
                 queries.append(f"{b} {kw}".strip())
     elif brands_or_parts:
         for b in brands_or_parts[:6]:
-            if item_type == "footwear" and not _has_type_keyword(b):
+            if item_type == "footwear" and not _has_type_keyword(b) and not _has_model_words(b):
                 queries.append(f"{b} кроссовки")
             else:
                 queries.append(b)

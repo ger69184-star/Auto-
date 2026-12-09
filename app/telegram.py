@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import html
 import logging
+import re
 import threading
 import time
 
@@ -81,21 +82,49 @@ def build_message(item: dict) -> tuple[str, dict]:
     return text, markup
 
 
+def _caption(text: str, limit: int = 1024) -> str:
+    """
+    v5.4.1: подпись к фото ≤ 1024 символов — режем по целым строкам, а не посреди тега <b>/сущности &amp;
+    (раньше обрезанный тег ломал parse_mode=HTML, и фото не уходило).
+    """
+    if len(text) <= limit:
+        return text
+    out = ""
+    for line in text.split("\n"):
+        cand = f"{out}\n{line}" if out else line
+        if len(cand) > limit:
+            break
+        out = cand
+    plain = html.unescape(re.sub(r"<[^>]+>", "", text.split("\n")[0]))
+    return out or html.escape(plain[: limit - 20])
+
+
 def _call(token: str, method: str, payload: dict, timeout: int = 12) -> dict:
-    with _LOCK:
-        gap = time.time() - _LAST_SENT[0]
-        if gap < MIN_GAP_SEC:
-            time.sleep(MIN_GAP_SEC - gap)
-        try:
-            r = requests.post(API.format(token=token, method=method), json=payload, timeout=timeout)
-            data = r.json() if r.content else {}
-        except Exception as e:  # noqa: BLE001
-            return {"ok": False, "description": f"сеть: {str(e)[:160]}"}
-        finally:
-            _LAST_SENT[0] = time.time()
-    if not isinstance(data, dict):
-        return {"ok": False, "description": "неожиданный ответ Telegram"}
-    return data
+    data: object = {}
+    for attempt in range(2):
+        with _LOCK:
+            gap = time.time() - _LAST_SENT[0]
+            if gap < MIN_GAP_SEC:
+                time.sleep(MIN_GAP_SEC - gap)
+            try:
+                r = requests.post(API.format(token=token.strip(), method=method), json=payload, timeout=timeout)
+                data = r.json() if r.content else {}
+            except Exception as e:  # noqa: BLE001
+                return {"ok": False, "description": f"сеть: {str(e)[:160]}"}
+            finally:
+                _LAST_SENT[0] = time.time()
+        if not isinstance(data, dict):
+            return {"ok": False, "description": "неожиданный ответ Telegram"}
+        # v5.4.1: 429 Too Many Requests (пачка находок за скан) — ждём, сколько просит Telegram, и повторяем раз
+        retry = (data.get("parameters") or {}).get("retry_after") if data.get("error_code") == 429 else None
+        if attempt == 0 and retry is not None:
+            try:
+                time.sleep(min(15.0, max(1.0, float(retry))))
+            except (TypeError, ValueError):
+                time.sleep(3.0)
+            continue
+        break
+    return data if isinstance(data, dict) else {"ok": False, "description": "неожиданный ответ Telegram"}
 
 
 def send_item(item: dict, cfg: dict) -> dict:
@@ -105,7 +134,7 @@ def send_item(item: dict, cfg: dict) -> dict:
     text, markup = build_message(item)
     photo = item.get("image_url") or ((item.get("images") or [None])[0])
     if photo and str(photo).startswith("http"):
-        res = _call(token, "sendPhoto", {"chat_id": chat, "photo": photo, "caption": text[:1020], "parse_mode": "HTML",
+        res = _call(token, "sendPhoto", {"chat_id": chat, "photo": photo, "caption": _caption(text), "parse_mode": "HTML",
                                          "reply_markup": markup})
         if res.get("ok"):
             return res
@@ -225,7 +254,7 @@ def notify_instant(listing_ids: list[int], cfg: dict | None = None, limit: int =
         photo = it.get("image_url") or ((it.get("images") or [None])[0])
         res = {}
         if photo and str(photo).startswith("http"):
-            res = _call(token, "sendPhoto", {"chat_id": chat, "photo": photo, "caption": text[:1020], "parse_mode": "HTML",
+            res = _call(token, "sendPhoto", {"chat_id": chat, "photo": photo, "caption": _caption(text), "parse_mode": "HTML",
                                              "reply_markup": markup})
         if not res.get("ok"):
             res = _call(token, "sendMessage", {"chat_id": chat, "text": text, "parse_mode": "HTML", "reply_markup": markup})
@@ -312,7 +341,7 @@ def notify_price_drop(listing_ids: list[int], cfg: dict | None = None, limit: in
         photo = it.get("image_url") or ((it.get("images") or [None])[0])
         res: dict = {}
         if photo and str(photo).startswith("http"):
-            res = _call(token, "sendPhoto", {"chat_id": chat, "photo": photo, "caption": text[:1020], "parse_mode": "HTML",
+            res = _call(token, "sendPhoto", {"chat_id": chat, "photo": photo, "caption": _caption(text), "parse_mode": "HTML",
                                              "reply_markup": markup})
         if not res.get("ok"):
             res = _call(token, "sendMessage", {"chat_id": chat, "text": text, "parse_mode": "HTML", "reply_markup": markup})

@@ -4,12 +4,15 @@
 авто-оценку состояния, риск подделки, «жирность» сделки, точный расчёт чистой маржи
 (комиссия + пересылка + уход), прогноз срока продажи и журнал сканов.
 """
+import atexit
 import csv
 import io
 import json
 import logging
 import pickle
 import sqlite3
+import threading
+import weakref
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -135,16 +138,114 @@ def table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
 DEFAULT_DROP_PCT = 10  # v5.3: снижение цены от этого порога (%) — событие 📉: наверх ленты + Telegram
 
 
-def _connect() -> sqlite3.Connection:
-    Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, timeout=15)
+class _PooledConnection(sqlite3.Connection):
+    """
+    v5.4.1 ⚡: соединение, которое переиспользуется в своём потоке. close() не закрывает файл, а откатывает
+    незавершённую транзакцию (как и настоящее закрытие) и возвращает соединение в пул потока. Раньше каждое
+    обращение к базе открывало файл, заново настраивало WAL/функции и закрывало его (≈ 2 мс на запись лота,
+    лента и счётчики — десятки открытий за запрос).
+    """
+
+    _pooled = False
+    _busy = False
+    _dead = False
+
+    def close(self) -> None:  # noqa: D401
+        if not self._pooled:
+            super().close()
+            return
+        try:
+            if self.in_transaction:
+                self.rollback()
+        except sqlite3.Error:
+            pass
+        self._busy = False
+
+    def really_close(self) -> None:
+        super().close()
+
+
+_POOL = threading.local()
+_ALL_POOLED: "weakref.WeakSet[_PooledConnection]" = weakref.WeakSet()
+_ALL_LOCK = threading.Lock()
+
+
+atexit.register(lambda: close_pool())  # при выходе WAL сливается в основной файл базы (удобно копировать папку data)
+
+
+def _ulower(s):
+    return (s or "").lower().replace("ё", "е") if isinstance(s, str) else s
+
+
+def _open(path: str) -> _PooledConnection:
+    # check_same_thread=False — только чтобы close_pool() мог закрыть свободное соединение из другого потока;
+    # пользуется соединением всегда один поток (пул — threading.local)
+    conn = sqlite3.connect(path, timeout=15, factory=_PooledConnection, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA busy_timeout=10000;")
+    conn.execute("PRAGMA synchronous=NORMAL;")  # в режиме WAL безопасно, запись в разы быстрее
     # v3.6: регистронезависимый поиск по кириллице (встроенный LOWER/LIKE в SQLite понимает только ASCII)
-    conn.create_function("ulower", 1, lambda s: (s or "").lower().replace("ё", "е") if isinstance(s, str) else s,
-                         deterministic=True)
+    conn.create_function("ulower", 1, _ulower, deterministic=True)
     return conn
+
+
+def _connect() -> sqlite3.Connection:
+    path = str(DB_PATH)
+    pool = getattr(_POOL, "conns", None)
+    if pool is None:
+        pool = _POOL.conns = {}
+    conn = pool.get(path)
+    if conn is not None:
+        with _ALL_LOCK:
+            if conn._dead:
+                pool.pop(path, None)
+                conn = None
+            elif not conn._busy:
+                conn._busy = True
+                return conn
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    fresh = _open(path)
+    if conn is None:
+        # первое соединение потока к этому файлу — в пул; вложенные вызовы (соединение занято) получают обычное.
+        # Соединения потока к ДРУГИМ файлам базы (тесты меняют DB_PATH) закрываем — не копим открытые файлы.
+        for other, oc in list(pool.items()):
+            if other != path and not oc._busy:
+                pool.pop(other, None)
+                _really_close(oc)
+        fresh._pooled = True
+        fresh._busy = True
+        pool[path] = fresh
+        with _ALL_LOCK:
+            _ALL_POOLED.add(fresh)
+    return fresh
+
+
+def _really_close(c: "_PooledConnection") -> None:
+    with _ALL_LOCK:
+        c._dead = True
+        _ALL_POOLED.discard(c)
+    try:
+        c.really_close()
+    except sqlite3.Error:
+        pass
+
+
+def close_pool() -> None:
+    """
+    Закрыть свободные соединения пула во всех потоках (тесты / замена файла базы / выход). Занятые не трогаем;
+    поток, чьё соединение закрыто, при следующем обращении просто откроет новое.
+    """
+    with _ALL_LOCK:
+        victims = [c for c in list(_ALL_POOLED) if not c._busy]
+        for c in victims:
+            c._dead = True
+            _ALL_POOLED.discard(c)
+    for c in victims:
+        try:
+            c.really_close()
+        except sqlite3.Error:
+            pass
 
 
 def _now() -> str:
@@ -593,7 +694,9 @@ def _hydrate_listing(row: sqlite3.Row | dict, commission_pct: float = 7.0, cfg: 
         d = _hydrate_listing_raw(row, commission_pct, cfg)
         if key is not None:
             if len(_HYDRATE_CACHE) >= _HYDRATE_CACHE_MAX:
-                _HYDRATE_CACHE.clear()
+                # v5.4.1: выкидываем старую половину, а не весь кэш (иначе большая база пересчитывалась целиком)
+                for k in list(_HYDRATE_CACHE)[: _HYDRATE_CACHE_MAX // 2]:
+                    _HYDRATE_CACHE.pop(k, None)
             try:
                 _HYDRATE_CACHE[key] = pickle.dumps(d, protocol=pickle.HIGHEST_PROTOCOL)
             except Exception:  # noqa: BLE001
@@ -1038,6 +1141,10 @@ def list_listings(
 ) -> list[dict]:
     from app import blacklist
 
+    try:
+        limit = max(1, min(int(limit or 300), 5000))  # v5.4.1: ?limit=10^9 больше не гидратирует всю базу
+    except (TypeError, ValueError):
+        limit = 300
     conn = _connect()
     try:
         sql = "SELECT * FROM listings WHERE 1=1"
@@ -1079,9 +1186,12 @@ def list_listings(
             # Предфильтр по сохранённой при скане «жирности»; точная проверка — после гидратации
             sql += " AND fat_score >= 40 AND status NOT IN ('fake', 'skipped', 'sold')"
         if q:
-            sql += (" AND (ulower(title) LIKE ? OR ulower(description) LIKE ? OR ulower(brand) LIKE ?"
-                    " OR ulower(location) LIKE ? OR ulower(size) LIKE ? OR ulower(seller) LIKE ?)")
+            sql += (" AND (ulower(title) LIKE ? ESCAPE '\\' OR ulower(description) LIKE ? ESCAPE '\\'"
+                    " OR ulower(brand) LIKE ? ESCAPE '\\' OR ulower(location) LIKE ? ESCAPE '\\'"
+                    " OR ulower(size) LIKE ? ESCAPE '\\' OR ulower(seller) LIKE ? ESCAPE '\\')")
             q_esc = q.strip().lower().replace("ё", "е")
+            # v5.4.1: «%» и «_» в поиске — обычные символы («100%», «air_max»), а не шаблоны LIKE
+            q_esc = q_esc.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             like = f"%{q_esc}%"
             params.extend([like] * 6)
 
@@ -1206,48 +1316,77 @@ def refresh_photo_dupes(max_distance: int = 4) -> dict:
     v4.0 (ступень 3): одно и то же фото у РАЗНЫХ продавцов/объявлений по всей базе.
     Каждому лоту пишется photo_dupes = число других продавцов с тем же снимком; у копий (не самой ранней)
     — dup_of = id «оригинала» группы. Копии скрываются из ленты, если включено «отсеивать реплики».
+
+    v5.4.1 ⚡: кандидаты в «корни» ищутся по индексу блоков хэша (принцип Дирихле: при расстоянии ≤ d хотя бы
+    один из d+1 блоков совпадает целиком) — вместо сравнения с КАЖДЫМ корнем (O(n²), на 10–20 тыс. лотов —
+    секунды после каждого скана). Результат тот же: самый ранний подходящий корень. В базу пишутся только
+    изменившиеся строки (раньше — вся таблица дважды за скан).
     """
     conn = _connect()
     try:
         from app.vision import DUPE_GROUP_MAX, informative_hash
 
-        rows = conn.execute(
-            "SELECT id, image_hash, seller, source, brand FROM listings WHERE image_hash <> '' AND image_hash IS NOT NULL ORDER BY id"
-        ).fetchall()
-        items = [(int(r["id"]), int(r["image_hash"], 16) if _is_hex(r["image_hash"]) else None,
-                  ((r["source"] or "") + ":" + (r["seller"] or "").strip().lower()), (r["brand"] or "").strip().lower())
-                 for r in rows if informative_hash(r["image_hash"] or "")]
-        items = [x for x in items if x[1] is not None]
+        rows = conn.execute("SELECT id, image_hash, seller, source, brand, photo_dupes, dup_of FROM listings").fetchall()
+        current = {int(r["id"]): (int(r["photo_dupes"] or 0), r["dup_of"]) for r in rows}
+        items = []
+        for r in rows:
+            hx = r["image_hash"] or ""
+            if not hx or not informative_hash(hx) or not _is_hex(hx):
+                continue
+            items.append((int(r["id"]), int(hx, 16), (r["source"] or "") + ":" + (r["seller"] or "").strip().lower(),
+                          (r["brand"] or "").strip().lower()))
+        items.sort(key=lambda x: x[0])
         # v4.5: группировка «звездой» вокруг самого раннего лота (без цепочек A≈B≈C≈…, которые склеивали сотни
         # разных фото в одну группу и прятали их из ленты) + только один и тот же бренд
-        roots: list[tuple[int, int, str]] = []
+        d = max(0, int(max_distance))
+        nblocks = d + 1
+        bits = max([64] + [x[1].bit_length() for x in items])
+        width = -(-bits // nblocks)
+        mask = (1 << width) - 1
+        index: dict[tuple[int, int], list[int]] = {}
+        root_info: dict[int, tuple[int, str, int]] = {}  # id корня → (хэш, бренд, порядковый номер)
         groups: dict[int, list[tuple[int, str]]] = {}
         for lid, h, seller, brand in items:
-            for rid, rh, rbrand in roots:
-                if (h ^ rh).bit_count() <= max_distance and (not brand or not rbrand or brand == rbrand):
-                    groups[rid].append((lid, seller))
-                    break
-            else:
-                roots.append((lid, h, brand))
-                groups[lid] = [(lid, seller)]
-        updates = []
+            keys = [(bi, (h >> (bi * width)) & mask) for bi in range(nblocks)]
+            best = None
+            for k in keys:
+                for rid in index.get(k, ()):
+                    rh, rbrand, order = root_info[rid]
+                    if best is not None and order >= best[1]:
+                        continue
+                    if (h ^ rh).bit_count() <= d and (not brand or not rbrand or brand == rbrand):
+                        best = (rid, order)
+            if best is not None:
+                groups[best[0]].append((lid, seller))
+                continue
+            root_info[lid] = (h, brand, len(root_info))
+            groups[lid] = [(lid, seller)]
+            for k in keys:
+                index.setdefault(k, []).append(lid)
+        desired: dict[int, tuple[int, int | None]] = {}
         hidden = 0
-        conn.execute("UPDATE listings SET photo_dupes = 0, dup_of = NULL")
         for root, members in groups.items():
             sellers = {s for _, s in members}
             n_other = len(sellers) - 1
             if n_other <= 0 or len(members) > DUPE_GROUP_MAX:
                 # одиночки и «заглушки» (одна картинка у 7+ лотов) — ничего не прячем
-                updates.extend((0 if n_other <= 0 else n_other, None, lid) for lid, _ in members)
+                for lid, _ in members:
+                    desired[lid] = (max(0, n_other), None)
                 continue
             for lid, _s in members:
                 is_root = lid == root
-                updates.append((n_other, None if is_root else root, lid))
+                desired[lid] = (n_other, None if is_root else root)
                 hidden += 0 if is_root else 1
-        conn.execute("UPDATE listings SET photo_dupes = 0, dup_of = NULL WHERE image_hash = '' OR image_hash IS NULL")
-        conn.executemany("UPDATE listings SET photo_dupes = ?, dup_of = ? WHERE id = ?", updates)
-        conn.commit()
-        return {"checked": len(items), "groups": sum(1 for m in groups.values() if len({s for _, s in m}) > 1), "copies": hidden}
+        updates = []
+        for lid, cur in current.items():
+            want = desired.get(lid, (0, None))
+            if (cur[0], cur[1]) != want:
+                updates.append((want[0], want[1], lid))
+        if updates:
+            conn.executemany("UPDATE listings SET photo_dupes = ?, dup_of = ? WHERE id = ?", updates)
+            conn.commit()
+        return {"checked": len(items), "groups": sum(1 for m in groups.values() if len({s for _, s in m}) > 1),
+                "copies": hidden, "updated": len(updates)}
     finally:
         conn.close()
 

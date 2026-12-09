@@ -62,7 +62,7 @@ async def lifespan(app: FastAPI):
         pass
 
 
-app = FastAPI(title="Auto-Avito — комбайн ресейлера одежды и обуви", version="5.4.0", lifespan=lifespan)
+app = FastAPI(title="Auto-Avito — комбайн ресейлера одежды и обуви", version="5.4.1", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -83,7 +83,7 @@ def _comm() -> float:
 # ---------------------------------------------------------------------------
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "version": "5.4.0"}
+    return {"status": "ok", "version": "5.4.1"}
 
 
 @app.get("/api/brands")

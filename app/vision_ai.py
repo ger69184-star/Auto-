@@ -555,6 +555,9 @@ def _worker() -> None:
         while True:
             with _QLOCK:
                 if not _QUEUE:
+                    # v5.4.1: освобождаем слот под тем же замком — иначе лот, добавленный в момент выхода,
+                    # «застревал» (enqueue видел ещё живой поток и не запускал новый)
+                    _WORKER[0] = None
                     return
                 lid = _QUEUE.pop(0)
             STATE["current"] = lid
@@ -562,11 +565,18 @@ def _worker() -> None:
             if not configured(cfg):
                 with _QLOCK:
                     _QUEUE.clear()
+                    _WORKER[0] = None
                 return
-            l = db.get_listing(lid)
-            if not l:
+            try:
+                l = db.get_listing(lid)
+                if not l:
+                    continue
+                res = analyze_listing(l, cfg)
+            except Exception as e:  # noqa: BLE001 — один сбойный лот не должен останавливать очередь
+                log.warning("ИИ-зрение: лот %s пропущен: %s", lid, e)
+                STATE["errors"] += 1
+                STATE["last_error"] = str(e)[:200]
                 continue
-            res = analyze_listing(l, cfg)
             if res.get("error"):
                 STATE["errors"] += 1
                 STATE["last_error"] = res["error"]
@@ -576,7 +586,10 @@ def _worker() -> None:
             else:
                 STATE["done"] += 1
             if not (res.get("error") and ((l.get("vision") or {}).get("ai") or {}).get("verdict")):
-                db.save_vision(lid, {"ai": res})
+                try:
+                    db.save_vision(lid, {"ai": res})
+                except Exception as e:  # noqa: BLE001
+                    log.warning("ИИ-зрение: не удалось сохранить результат лота %s: %s", lid, e)
     finally:
         STATE["running"] = False
         STATE["current"] = None

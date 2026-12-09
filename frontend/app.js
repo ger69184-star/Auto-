@@ -1348,7 +1348,10 @@ function startProgressPolling() {
   bar.style.width = "10%";
 
   clearInterval(progressTimer);
+  let inFlight = false; // v5.4.1: медленный ответ не копит параллельные запросы статуса
   progressTimer = setInterval(async () => {
+    if (inFlight) return;
+    inFlight = true;
     try {
       const s = await api("GET", "/api/scan/status");
       if (s.running) {
@@ -1357,7 +1360,10 @@ function startProgressPolling() {
         pctEl.textContent = `${p}%`;
         bar.style.width = `${p}%`;
       }
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+      inFlight = false;
+    }
   }, 850);
 }
 
@@ -2600,7 +2606,6 @@ async function loadSettings() {
     document.getElementById("set-autoscan").checked = !!s.auto_scan;
     document.getElementById("set-proxies").value = (s.proxies || []).join("\n");
     // v4.0
-    document.getElementById("set-folk").checked = s.folk_queries !== false;
     document.getElementById("set-deep").checked = s.deep_fetch !== false;
     document.getElementById("set-deep-limit").value = s.deep_fetch_limit ?? 8;
     document.getElementById("set-fast-browser").checked = s.browser_block_media !== false;
@@ -2799,7 +2804,6 @@ document.getElementById("save-settings").addEventListener("click", async () => {
     replica_ai_drop: document.getElementById("set-ai-drop").checked,
     hide_resellers: document.getElementById("set-hide-resellers").checked,
     smart_price_cap: document.getElementById("set-price-cap").checked,
-    folk_queries: document.getElementById("set-folk").checked,
     replica_ai_strictness: document.getElementById("set-ai-strictness").value || "max",
     // v4.3
     speed_profile: document.getElementById("set-speed-profile").value || "balanced",
@@ -3027,4 +3031,5 @@ loadSettings();
 loadFeed();
 loadFeedBrands();
 refreshCounters();
-setInterval(refreshCounters, 20000);
+setInterval(() => { if (!document.hidden) refreshCounters(); }, 20000); // v5.4.1: свёрнутая вкладка не опрашивает сервер
+document.addEventListener("visibilitychange", () => { if (!document.hidden) refreshCounters(); });

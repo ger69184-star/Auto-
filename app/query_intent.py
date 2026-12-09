@@ -241,6 +241,9 @@ def _apply_model_aliases(text_norm: str) -> tuple[str, list[str]]:
     return text_norm, fixes
 
 
+_COLLAB_RX = re.compile(r"(?:^|\s)(?:x|х|×|collab|коллаб\w*)(?:\s|$)")
+
+
 @lru_cache(maxsize=512)
 def parse_part(part: str) -> dict:
     """
@@ -257,6 +260,10 @@ def parse_part(part: str) -> dict:
     if brand and spans:
         # вырезаем написание бренда из запроса — остальное модель / вид
         s0 = " " + t + " "
+        if _COLLAB_RX.search(t) and any(c == brand for _, _, c in spans):
+            # v5.4.1: коллаб «Jordan 4 x Off-White» — второй бренд остаётся словом модели (раньше вырезались оба,
+            # и под запрос подходил любой Off-White с цифрой 4)
+            spans = [sp for sp in spans if sp[2] == brand]
         for st, en, _canon in sorted(spans, key=lambda x: -x[0]):
             brand_text = s0[st:en].strip() if not brand_text else brand_text
             s0 = s0[:st] + " " + s0[en:]
@@ -303,7 +310,14 @@ def parse_part(part: str) -> dict:
     kind = ""
     model: list[str] = []
     soft: list[str] = []
+    prev_model = False
     for tok in tokens(rest):
+        if len(tok) == 1 and tok.isalpha() and prev_model and tok not in _STOP:
+            # v5.4.1: «Triple S», «Air Max 1 G» — буква модели приклеивается к предыдущему слову («triples»);
+            # в объявлении «Triple S» / «Triple-S» / «TripleS» дают ту же склейку
+            model[-1] += tok
+            continue
+        prev_model = False
         if tok in _STOP or (len(tok) < 2 and not tok.isdigit()):
             continue
         if _is_type_word(tok):
@@ -314,6 +328,7 @@ def parse_part(part: str) -> dict:
             soft.append(tok)
             continue
         model.append(tok)
+        prev_model = True
     # Канонические написания моделей из словаря («air force», «triple s») — одним токеном-фразой
     query_text = raw
     if fixes:
@@ -485,8 +500,8 @@ def match_part(item: dict, p: dict, lot_toks: list[str] | None = None, kind: str
         level = "full" if brand_ok else "none"
     elif not miss:
         level = "full" if (brand_ok or len(model) >= 2) else "partial"
-    elif hits and len(hits) * 2 >= len(model) and brand_ok:
-        level = "partial"
+    elif hits and len(hits) * 2 >= len(model) and brand_ok and any(not any(c.isdigit() for c in h) for h in hits):
+        level = "partial"  # v5.4.1: одной цифры («4», «90») мало — нужна хотя бы одна буквенная часть модели
     else:
         level = "none"
     return {"level": level, "hits": hits, "miss": miss, "brand_ok": bool(brand_ok), "kind_ok": kind_ok,
