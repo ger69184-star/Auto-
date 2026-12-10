@@ -18,7 +18,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from app import blacklist, db, fetcher, guest_engine, hunter, photo_match, scheduler, settings, telegram, vision, vision_ai, vision_local
+from app import blacklist, db, fetcher, guest_engine, hunter, ollama_setup, photo_match, scheduler, settings, telegram, vision, vision_ai, vision_local
 from app.avito import unlock_avito_interactive
 from app.config import AVITO_BASE, BRAND_EST_RESALE, SOURCES, known_brands, normalize_sources, source_from_url
 from app.importer import fetch_item_any, import_text
@@ -62,7 +62,7 @@ async def lifespan(app: FastAPI):
         pass
 
 
-app = FastAPI(title="Auto-Avito — комбайн ресейлера одежды и обуви", version="5.4.1", lifespan=lifespan)
+app = FastAPI(title="Auto-Avito — комбайн ресейлера одежды и обуви", version="5.5.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -83,7 +83,7 @@ def _comm() -> float:
 # ---------------------------------------------------------------------------
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "version": "5.4.1"}
+    return {"status": "ok", "version": "5.5.0"}
 
 
 @app.get("/api/brands")
@@ -506,6 +506,56 @@ async def vision_ai_test(payload: dict | None = None):
         if payload and payload.get(k) is not None:
             cfg[k] = payload[k]
     return await asyncio.to_thread(vision_ai.test_connection, cfg)
+
+
+@app.get("/api/vision-ai/ollama")
+async def vision_ai_ollama_status():
+    """v5.5 📥 Статус Ollama и моделей для ИИ-зрения/«Слепой охоты» + прогресс скачивания."""
+    return await asyncio.to_thread(ollama_setup.status)
+
+
+@app.post("/api/vision-ai/ollama/pull")
+def vision_ai_ollama_pull(payload: dict | None = None):
+    """v5.5 📥 Скачать vision-модель в Ollama (фоном) и включить ИИ-зрение на ней."""
+    payload = payload or {}
+    res = ollama_setup.start_pull(str(payload.get("model") or ""), apply=payload.get("apply", True) is not False)
+    if not res.get("ok"):
+        raise HTTPException(409 if "Уже идёт" in res.get("error", "") else 400, res.get("error"))
+    return res
+
+
+@app.post("/api/vision-ai/ollama/install")
+def vision_ai_ollama_install(payload: dict | None = None):
+    """v5.5 📥 Windows: скачать и тихо установить Ollama, затем скачать модель."""
+    payload = payload or {}
+    res = ollama_setup.start_install(str(payload.get("model") or ""), apply=payload.get("apply", True) is not False)
+    if not res.get("ok"):
+        raise HTTPException(409 if "Уже идёт" in res.get("error", "") else 400, res.get("error"))
+    return res
+
+
+@app.post("/api/vision-ai/ollama/start")
+def vision_ai_ollama_start():
+    """v5.5 ▶ Запустить сервер Ollama, если программа установлена, но не запущена."""
+    res = ollama_setup.start_server_job()
+    if not res.get("ok"):
+        raise HTTPException(409, res.get("error"))
+    return res
+
+
+@app.post("/api/vision-ai/ollama/use")
+def vision_ai_ollama_use(payload: dict | None = None):
+    """v5.5 Включить ИИ-зрение на уже скачанной модели Ollama."""
+    model = str((payload or {}).get("model") or "").strip().lower()
+    if not ollama_setup.valid_model(model):
+        raise HTTPException(400, "Не указана модель")
+    ollama_setup.apply_model(model)
+    return {"ok": True, "model": model}
+
+
+@app.post("/api/vision-ai/ollama/cancel")
+def vision_ai_ollama_cancel():
+    return ollama_setup.cancel()
 
 
 @app.get("/api/settings/presets")

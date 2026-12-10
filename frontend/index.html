@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Auto-Avito 5.4.1 — Avito · Юла · Мешок · комбайн ресейлера</title>
+  <title>Auto-Avito 5.5 — Avito · Юла · Мешок · комбайн ресейлера</title>
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
@@ -14,7 +14,7 @@
         <div class="brand-left">
           <div class="logo-mark">A</div>
           <div class="logo-texts">
-            <div class="logo-title">Auto-Avito <span class="ver-tag">5.4.1</span></div>
+            <div class="logo-title">Auto-Avito <span class="ver-tag">5.5</span></div>
             <div class="logo-sub">Avito · Юла · Мешок</div>
           </div>
         </div>
@@ -633,6 +633,10 @@
                   <input id="set-drop-hours" type="number" min="1" max="168" step="1" />
                 </div>
               </div>
+              <div class="blind-model-line" id="blind-model-line">
+                <span id="blind-model-status">👁 Модель для слепой охоты: проверяю…</span>
+                <button type="button" class="btn sm" id="blind-model-btn">📥 Скачать модель</button>
+              </div>
               <label class="check-card">
                 <input type="checkbox" id="set-blind" />
                 <div>
@@ -819,6 +823,40 @@
               </div>
 
               <h3 class="section-title">👁️ Зрение: проверка оригинальности по фото (v4.3)</h3>
+              <div class="ollama-card" id="ollama-card">
+                <div class="ollama-head">
+                  <div>
+                    <div class="check-title">📥 Модель для 👁 Слепой охоты и ИИ-зрения — скачать в один клик</div>
+                    <div class="muted">Бесплатно и офлайн: модель работает в Ollama прямо на этом ПК, фото никуда не уходят. Скачивается один раз (3–6 ГБ), прерванное скачивание продолжается с того же места. После скачивания ИИ-зрение включится само</div>
+                  </div>
+                  <button type="button" class="btn sm" id="ollama-refresh-btn" title="Обновить статус">🔄</button>
+                </div>
+                <div class="ollama-status" id="ollama-status">Проверяю Ollama…</div>
+                <div class="form-grid-2 ollama-row">
+                  <div class="field">
+                    <label for="ollama-model">Какую модель скачать</label>
+                    <select id="ollama-model"></select>
+                  </div>
+                  <div class="field">
+                    <label for="ollama-model-custom">…или своё название из библиотеки Ollama</label>
+                    <input id="ollama-model-custom" type="text" placeholder="например qwen2.5vl:3b" autocomplete="off" />
+                  </div>
+                </div>
+                <div class="muted ollama-note" id="ollama-model-note"></div>
+                <div class="ollama-actions">
+                  <button type="button" class="btn primary sm" id="ollama-pull-btn">📥 Скачать модель</button>
+                  <button type="button" class="btn sm hidden" id="ollama-install-btn">📥 Установить Ollama и скачать модель</button>
+                  <button type="button" class="btn sm hidden" id="ollama-start-btn">▶ Запустить Ollama</button>
+                  <button type="button" class="btn sm hidden" id="ollama-use-btn">✅ Включить эту модель</button>
+                  <button type="button" class="btn sm danger-outline hidden" id="ollama-cancel-btn">✖ Отменить</button>
+                  <a class="btn sm" id="ollama-site-link" href="https://ollama.com/download" target="_blank" rel="noopener">🌐 ollama.com</a>
+                </div>
+                <div class="progress-wrap hidden" id="ollama-progress">
+                  <div class="progress-top"><span id="ollama-progress-label">Скачиваю…</span><span id="ollama-progress-pct">0%</span></div>
+                  <div class="progress-track"><div class="progress-fill" id="ollama-progress-fill" style="width:0%"></div></div>
+                  <div class="muted ollama-progress-sub" id="ollama-progress-sub"></div>
+                </div>
+              </div>
               <label class="check-card">
                 <input type="checkbox" id="set-vision-local" />
                 <div>
@@ -837,7 +875,7 @@
                 <div class="field">
                   <label for="set-vai-provider">Где работает модель</label>
                   <select id="set-vai-provider">
-                    <option value="ollama">Ollama на этом ПК — бесплатно, офлайн (ollama pull qwen3-vl:8b)</option>
+                    <option value="ollama">Ollama на этом ПК — бесплатно, офлайн (модель: кнопка «📥 Скачать модель» выше)</option>
                     <option value="proxyapi">ProxyAPI.ru — облако, оплата в рублях (~0.1–0.3 ₽ за лот)</option>
                     <option value="openrouter">OpenRouter — облако</option>
                     <option value="custom">Свой OpenAI-совместимый сервер</option>

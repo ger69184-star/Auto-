@@ -187,6 +187,7 @@ function switchTab(tab) {
     loadScanLogs();
   } else if (tab === "settings") {
     loadSettings();
+    refreshOllama();
   } else if (tab === "stats") {
     loadStats();
   }
@@ -1234,7 +1235,13 @@ document.getElementById("blind-scan-btn").addEventListener("click", async (e) =>
   try {
     const r = await api("POST", "/api/scan/blind", {});
     if (r.skipped || r.error) {
-      toast(r.message || r.error || "Слепая охота не запустилась", true);
+      const msg = r.message || r.error || "Слепая охота не запустилась";
+      toast(msg, true);
+      // v5.5: нет модели / Ollama не запущена → сразу открываем карточку «📥 Скачать модель»
+      if (/Скачать модель|Установить Ollama|Запустить Ollama/.test(msg)) {
+        switchTab("settings");
+        setTimeout(() => document.getElementById("blind-model-btn").click(), 350);
+      }
     } else {
       toast(`👁 Слепая охота: выдача ${r.raw_found}, без бренда на проверку ${r.candidates}, ИИ сказал «ДА» ${r.yes}, в ленту ${r.stored}`);
       if (r.warnings && r.warnings.length) setTimeout(() => toast(r.warnings[0], true), 1800);
@@ -2747,6 +2754,207 @@ document.getElementById("vai-test-btn").addEventListener("click", async () => {
   }
 });
 
+// ---------- v5.5 📥 Модель для 👁 Слепой охоты и ИИ-зрения: скачать прямо из программы ----------
+const ollamaUI = { status: null, timer: null, inFlight: false, lastPhase: "" };
+function fmtGB(bytes) {
+  return (bytes / 1e9).toFixed(bytes >= 1e10 ? 0 : 1) + " ГБ";
+}
+function fmtEta(sec) {
+  if (sec == null) return "";
+  if (sec < 60) return `${sec} с`;
+  if (sec < 3600) return `${Math.round(sec / 60)} мин`;
+  return `${Math.floor(sec / 3600)} ч ${Math.round((sec % 3600) / 60)} мин`;
+}
+function ollamaChosenModel() {
+  const custom = document.getElementById("ollama-model-custom").value.trim().toLowerCase();
+  return custom || document.getElementById("ollama-model").value || "qwen3-vl:8b";
+}
+function ollamaInstalled(st, model) {
+  const norm = (x) => (String(x || "").toLowerCase().includes(":") ? String(x).toLowerCase() : String(x || "").toLowerCase() + ":latest");
+  return (st.models || []).some((m) => norm(m.name) === norm(model));
+}
+function fillOllamaModels(st) {
+  const sel = document.getElementById("ollama-model");
+  const prev = sel.value;
+  const opts = (st.catalog || []).map((m) => {
+    const mark = m.installed ? "✅ " : m.fits ? "" : "⚠️ ";
+    const rec = m.id === st.recommended ? " ★ рекомендуем для этого ПК" : "";
+    return `<option value="${esc(m.id)}">${mark}${esc(m.label)} · ~${m.size_gb} ГБ${rec}</option>`;
+  });
+  // уже скачанные модели не из каталога — тоже в список (например, своя vision-модель)
+  const known = new Set((st.catalog || []).map((m) => m.id));
+  for (const m of st.models || []) {
+    if (!known.has(m.name)) opts.push(`<option value="${esc(m.name)}">✅ ${esc(m.name)} · ${m.size_gb} ГБ (уже скачана)</option>`);
+  }
+  const html = opts.join("");
+  if (sel.dataset.html !== html) {
+    sel.innerHTML = html;
+    sel.dataset.html = html;
+  }
+  const want = prev || (st.current_model && ollamaInstalled(st, st.current_model) ? st.current_model : st.recommended);
+  if ([...sel.options].some((o) => o.value === want)) sel.value = want;
+  else if ([...sel.options].some((o) => o.value === st.recommended)) sel.value = st.recommended;
+  updateOllamaNote();
+}
+function updateOllamaNote() {
+  const st = ollamaUI.status;
+  const note = document.getElementById("ollama-model-note");
+  if (!st) return;
+  const model = ollamaChosenModel();
+  const m = (st.catalog || []).find((x) => x.id === model);
+  let txt = m ? `${m.note}. Размер ~${m.size_gb} ГБ, памяти нужно от ${m.ram_gb} ГБ.` : "Своя модель: она должна понимать картинки (vision), иначе ИИ-зрение не заработает.";
+  if (st.ram_gb) txt += ` У этого ПК ${st.ram_gb} ГБ ОЗУ.`;
+  if (m && !m.fits) txt += " ⚠️ Может не хватить памяти — лучше взять модель полегче.";
+  note.textContent = txt;
+  renderOllamaButtons();
+}
+function renderOllamaButtons() {
+  const st = ollamaUI.status;
+  if (!st) return;
+  const job = st.job || {};
+  const busy = ["installer", "installing", "starting", "pulling"].includes(job.phase);
+  const model = ollamaChosenModel();
+  const have = st.running && ollamaInstalled(st, model);
+  const show = (id, on) => document.getElementById(id).classList.toggle("hidden", !on);
+  const pull = document.getElementById("ollama-pull-btn");
+  pull.textContent = have ? "🔁 Докачать / обновить" : "📥 Скачать модель";
+  show("ollama-pull-btn", !busy && (st.installed || !st.can_auto_install));
+  pull.disabled = !st.installed;
+  pull.title = st.installed ? "" : "Сначала установите Ollama";
+  show("ollama-install-btn", !busy && !st.installed && st.can_auto_install);
+  show("ollama-start-btn", !busy && st.installed && !st.running);
+  const isCurrent = st.provider === "ollama" && st.vision_enabled && String(st.current_model).toLowerCase() === model;
+  show("ollama-use-btn", !busy && have && !isCurrent);
+  show("ollama-cancel-btn", busy);
+}
+function renderOllamaStatus(st) {
+  ollamaUI.status = st;
+  const box = document.getElementById("ollama-status");
+  const parts = [];
+  if (st.running) parts.push(`<span class="ok">● Ollama ${esc(st.version)} работает</span>`);
+  else if (st.installed) parts.push(`<span class="warn">● Ollama установлена, но не запущена</span> — нажмите «▶ Запустить Ollama»`);
+  else if (st.can_auto_install) parts.push(`<span class="bad">● Ollama не установлена</span> — кнопка ниже скачает её (~1–2 ГБ) с ollama.com и установит без лишних окон`);
+  else parts.push(`<span class="bad">● Ollama не найдена</span> — установите с ollama.com/download и нажмите 🔄`);
+  if (st.running) {
+    const vis = (st.catalog || []).filter((m) => m.installed).map((m) => m.id);
+    parts.push(vis.length ? `скачаны: ${vis.map(esc).join(", ")}` : "vision-моделей пока нет");
+  }
+  if (st.ready) parts.push(`<span class="ok">✅ ИИ-зрение и 👁 Слепая охота готовы: ${esc(st.current_model)}</span>`);
+  else if (st.provider && st.provider !== "ollama" && st.vision_enabled) parts.push(`сейчас ИИ-зрение работает через облако (${esc(st.provider)})`);
+  box.innerHTML = parts.join(" · ");
+  fillOllamaModels(st);
+
+  // строка в разделе «Слепая охота»
+  const line = document.getElementById("blind-model-line");
+  const lst = document.getElementById("blind-model-status");
+  const cloudReady = st.provider && st.provider !== "ollama" && st.vision_enabled;
+  line.classList.toggle("ready", !!(st.ready || cloudReady));
+  if (st.ready) lst.textContent = `👁 Модель для слепой охоты: ✅ ${st.current_model} готова`;
+  else if (cloudReady) lst.textContent = `👁 Модель для слепой охоты: ✅ облако (${st.provider})`;
+  else if (!st.installed) lst.textContent = "👁 Модель для слепой охоты: ❌ не установлена (нужна Ollama + vision-модель)";
+  else if (!st.running) lst.textContent = "👁 Модель для слепой охоты: ⚠️ Ollama не запущена";
+  else lst.textContent = "👁 Модель для слепой охоты: ❌ ещё не скачана или ИИ-зрение выключено";
+
+  // прогресс
+  const job = st.job || {};
+  const prog = document.getElementById("ollama-progress");
+  const busy = ["installer", "installing", "starting", "pulling"].includes(job.phase);
+  prog.classList.toggle("hidden", !busy);
+  if (busy) {
+    const what = job.phase === "installer" ? "Установщик Ollama" : job.phase === "installing" ? "Установка Ollama" : job.model || "Модель";
+    document.getElementById("ollama-progress-label").textContent = `${what}: ${job.status || "…"}`;
+    document.getElementById("ollama-progress-pct").textContent = job.total ? `${job.pct}%` : "";
+    document.getElementById("ollama-progress-fill").style.width = `${job.total ? job.pct : job.phase === "installing" ? 100 : 3}%`;
+    const sub = [];
+    if (job.total) sub.push(`${fmtGB(job.completed)} из ${fmtGB(job.total)}`);
+    if (job.speed_bps > 0) sub.push(`${(job.speed_bps / 1e6).toFixed(1)} МБ/с`);
+    if (job.eta_sec != null) sub.push(`осталось ~${fmtEta(job.eta_sec)}`);
+    sub.push("можно закрыть настройки — скачивание идёт в фоне");
+    document.getElementById("ollama-progress-sub").textContent = sub.join(" · ");
+  }
+  // завершение задачи → тост и обновление формы ИИ-зрения (иначе «Сохранить» затёр бы включённую модель)
+  if (ollamaUI.lastPhase && ["installer", "installing", "starting", "pulling"].includes(ollamaUI.lastPhase) && !busy) {
+    if (job.phase === "done") {
+      toast(`✅ ${job.message || "Готово"}`);
+      if (job.applied) syncVisionForm(st);
+    } else if (job.phase === "error") toast(`❌ ${job.error}`, true);
+    else if (job.phase === "cancelled") toast("Скачивание остановлено — потом продолжится с того же места");
+  }
+  ollamaUI.lastPhase = job.phase || "";
+  renderOllamaButtons();
+  if (busy) scheduleOllamaPoll(1500);
+}
+function syncVisionForm(st) {
+  document.getElementById("set-vai-enabled").checked = true;
+  document.getElementById("set-vai-provider").value = "ollama";
+  document.getElementById("set-vai-url").value = st.root || "http://localhost:11434";
+  document.getElementById("set-vai-model").value = st.current_model || ollamaChosenModel();
+  document.getElementById("vai-test-result").textContent = "";
+}
+function scheduleOllamaPoll(ms) {
+  clearTimeout(ollamaUI.timer);
+  ollamaUI.timer = setTimeout(() => refreshOllama(), ms);
+}
+async function refreshOllama() {
+  if (ollamaUI.inFlight) return;
+  ollamaUI.inFlight = true;
+  try {
+    renderOllamaStatus(await api("GET", "/api/vision-ai/ollama"));
+  } catch (e) {
+    document.getElementById("ollama-status").textContent = `Не удалось проверить Ollama: ${e.message}`;
+  } finally {
+    ollamaUI.inFlight = false;
+  }
+}
+async function ollamaAction(path, body) {
+  try {
+    await api("POST", path, body);
+    ollamaUI.lastPhase = "starting";
+    scheduleOllamaPoll(400);
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+function ollamaApplyConfirmed() {
+  const st = ollamaUI.status || {};
+  if (st.provider && st.provider !== "ollama" && st.vision_enabled) {
+    return confirm(`Сейчас ИИ-зрение работает через «${st.provider}». После скачивания переключить его на бесплатную локальную модель Ollama?`);
+  }
+  return true;
+}
+document.getElementById("ollama-model").addEventListener("change", () => {
+  document.getElementById("ollama-model-custom").value = "";
+  updateOllamaNote();
+});
+document.getElementById("ollama-model-custom").addEventListener("input", updateOllamaNote);
+document.getElementById("ollama-refresh-btn").addEventListener("click", refreshOllama);
+document.getElementById("ollama-pull-btn").addEventListener("click", () =>
+  ollamaAction("/api/vision-ai/ollama/pull", { model: ollamaChosenModel(), apply: ollamaApplyConfirmed() })
+);
+document.getElementById("ollama-install-btn").addEventListener("click", () =>
+  ollamaAction("/api/vision-ai/ollama/install", { model: ollamaChosenModel(), apply: ollamaApplyConfirmed() })
+);
+document.getElementById("ollama-start-btn").addEventListener("click", () => ollamaAction("/api/vision-ai/ollama/start"));
+document.getElementById("ollama-cancel-btn").addEventListener("click", () => ollamaAction("/api/vision-ai/ollama/cancel"));
+document.getElementById("ollama-use-btn").addEventListener("click", async () => {
+  try {
+    const r = await api("POST", "/api/vision-ai/ollama/use", { model: ollamaChosenModel() });
+    toast(`✅ ИИ-зрение включено: Ollama · ${r.model}`);
+    await refreshOllama();
+    syncVisionForm(ollamaUI.status || {});
+    document.getElementById("set-vai-model").value = r.model;
+  } catch (e) {
+    toast(e.message, true);
+  }
+});
+document.getElementById("blind-model-btn").addEventListener("click", () => {
+  const card = document.getElementById("ollama-card");
+  card.scrollIntoView({ behavior: "smooth", block: "center" });
+  card.classList.remove("flash");
+  void card.offsetWidth;
+  card.classList.add("flash");
+});
+
 // Пустое поле -> значение по умолчанию, но «0» — это осознанный ноль (а не «по умолчанию»)
 function numOr(raw, def) {
   const v = String(raw ?? "").trim();
@@ -2841,6 +3049,7 @@ document.getElementById("save-settings").addEventListener("click", async () => {
     document.getElementById("m-cyrillic").checked = !!saved.expand_cyrillic_brands;
     toast("Настройки сохранены — оценки «жира» и маржи пересчитаны");
     await loadSettings();
+    refreshOllama();
     loadFeed();
     refreshCounters();
   } catch (e) {

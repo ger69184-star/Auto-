@@ -929,9 +929,11 @@ async def run_blind_hunt(cfg: dict | None = None) -> dict:
     from app import blind_hunt
 
     cfg = cfg or settings.load_settings()
-    if not vision_ai.configured(cfg):
-        return {"skipped": True, "message": "Для «Слепой охоты» нужна vision-модель: Настройки → 👁️ ИИ-зрение "
-                                            "(Ollama qwen3-vl:8b или OpenAI-совместимый сервер)"}
+    from app import ollama_setup
+
+    ok, why = await asyncio.to_thread(ollama_setup.blind_ready, cfg)
+    if not ok:
+        return {"skipped": True, "message": f"Для «Слепой охоты» {why}"}
     if _check_stuck_running():
         return {"skipped": True, "message": "Идёт другой скан — подождите пару секунд."}
     qs = blind_hunt.queries(cfg)
