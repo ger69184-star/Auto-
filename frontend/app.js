@@ -65,15 +65,18 @@ let sizeOptions = { clothing: ["XS", "S", "M", "L", "XL", "XXL", "3XL"], footwea
 
 // ---------- Тема оформления ----------
 (function initTheme() {
-  const saved = localStorage.getItem("auto_avito_theme") || "dark";
-  document.documentElement.setAttribute("data-theme", saved);
   const btn = document.getElementById("theme-toggle");
-  btn.textContent = saved === "dark" ? "🌙" : "☀️";
+  const meta = document.querySelector('meta[name="theme-color"]');
+  const apply = (theme) => {
+    document.documentElement.setAttribute("data-theme", theme);
+    btn.textContent = theme === "dark" ? "🌙" : "☀️";
+    if (meta) meta.setAttribute("content", theme === "dark" ? "#0a0d14" : "#f3f5fa");
+  };
+  apply(localStorage.getItem("auto_avito_theme") === "light" ? "light" : "dark");
   btn.addEventListener("click", () => {
     const next = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
-    document.documentElement.setAttribute("data-theme", next);
     localStorage.setItem("auto_avito_theme", next);
-    btn.textContent = next === "dark" ? "🌙" : "☀️";
+    apply(next);
   });
 })();
 
@@ -84,12 +87,19 @@ async function api(method, path, body) {
     opts.headers["Content-Type"] = "application/json";
     opts.body = JSON.stringify(body);
   }
-  const res = await fetch(path, opts);
+  let res;
+  try {
+    res = await fetch(path, opts);
+  } catch (_) {
+    // «Failed to fetch» — сервер не запущен или окно start.bat закрыто
+    throw new Error("Сервер Auto-Avito не отвечает — проверьте, что окно start.bat открыто, и обновите страницу");
+  }
   if (!res.ok) {
     let msg = `Ошибка HTTP ${res.status}`;
     try {
       const d = await res.json();
-      msg = d.detail || msg;
+      if (typeof d.detail === "string") msg = d.detail;
+      else if (Array.isArray(d.detail) && d.detail.length) msg = `Неверные данные: ${d.detail[0].msg || msg}`;
     } catch (_) {}
     throw new Error(msg);
   }
@@ -831,8 +841,8 @@ function renderInspectModal(l) {
     : `<span class="muted">Фото отсутствует</span>`;
 
   const navBtns = imgs.length > 1
-    ? `<button type="button" class="gal-nav prev" id="ins-prev">‹</button>
-       <button type="button" class="gal-nav next" id="ins-next">›</button>`
+    ? `<button type="button" class="gal-nav prev" id="ins-prev" title="Предыдущее фото" aria-label="Предыдущее фото">‹</button>
+       <button type="button" class="gal-nav next" id="ins-next" title="Следующее фото" aria-label="Следующее фото">›</button>`
     : "";
 
   const thumbsHtml = imgs.length > 1

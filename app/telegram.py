@@ -95,8 +95,19 @@ def _caption(text: str, limit: int = 1024) -> str:
         if len(cand) > limit:
             break
         out = cand
-    plain = html.unescape(re.sub(r"<[^>]+>", "", text.split("\n")[0]))
-    return out or html.escape(plain[: limit - 20])
+    if out:
+        return out
+    # Первая строка одна длиннее лимита: снимаем теги и режем уже экранированный текст по границе сущности
+    # (экранирование «&» → «&amp;» удлиняет строку, поэтому резать до экранирования нельзя).
+    plain = html.unescape(re.sub(r"<[^>]+>", "", text.split("\n", maxsplit=1)[0]))
+    esc = html.escape(plain, quote=False)
+    if len(esc) <= limit:
+        return esc
+    cut = esc[: limit - 1]
+    amp = cut.rfind("&")
+    if amp != -1 and ";" not in cut[amp:]:
+        cut = cut[:amp]
+    return cut.rstrip() + "…"
 
 
 def _call(token: str, method: str, payload: dict, timeout: int = 12) -> dict:

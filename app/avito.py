@@ -1692,7 +1692,7 @@ def fetch_avito_item(url: str) -> Optional[dict]:
         "description": description,
         "params": params,
         "price": price,
-        "url": url.split("?")[0],
+        "url": url.split("?", maxsplit=1)[0],
         "image_url": image_url,
         "images": images,
         "photo_count": photo_count or None,

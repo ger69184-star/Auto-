@@ -449,7 +449,6 @@ def non_clothing_title(title: str) -> str:
 
 def part_title(title: str) -> str:
     """v4.6: «деталь отдельно от вещи» (бирка, патч, бегунок, коробка…) — возвращает слово, иначе ''."""
-    global _CLOTHING_WORD_RE
     t = _norm(title)
     m = PARTS_TITLE_RE.search(t)
     if not m:

@@ -1778,3 +1778,20 @@ select#m-type:disabled { opacity: .55; cursor: not-allowed; }
 .blind-model-line.ready #blind-model-btn { display: none; }
 .ollama-card.flash { animation: ollamaFlash 1.4s ease 2; }
 @keyframes ollamaFlash { 50% { box-shadow: 0 0 0 3px rgba(168, 85, 247, .45); } }
+
+/* Полировка: видимый фокус с клавиатуры, уважение к «уменьшить анимацию», аккуратные скроллбары */
+:where(button, a, select, input, textarea, summary, [tabindex]):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+:where(button, a):focus:not(:focus-visible) { outline: none; }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+* { scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
+::selection { background: rgba(59, 130, 246, .35); }

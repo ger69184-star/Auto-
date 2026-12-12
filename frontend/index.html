@@ -3,8 +3,19 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Auto-Avito 5.5 — Avito · Юла · Мешок · комбайн ресейлера</title>
+  <title>Auto-Avito 5.5.1 — Avito · Юла · Мешок · комбайн ресейлера</title>
+  <meta name="description" content="Auto-Avito — локальный комбайн ресейлера: поиск, оценка подлинности и расчёт маржи брендовых вещей на Avito, Юле и Мешке" />
+  <meta name="theme-color" content="#0a0d14" />
+  <meta name="color-scheme" content="dark light" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%233b82f6'/%3E%3Cstop offset='1' stop-color='%23a855f7'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='14' fill='url(%23g)'/%3E%3Ctext x='32' y='45' font-family='Segoe UI,Arial,sans-serif' font-size='38' font-weight='800' text-anchor='middle' fill='white'%3EA%3C/text%3E%3C/svg%3E" />
   <link rel="stylesheet" href="/style.css" />
+  <script>
+    // Тема до первой отрисовки — без вспышки тёмного экрана у тех, кто выбрал светлую
+    try {
+      const t = localStorage.getItem("auto_avito_theme");
+      if (t === "light" || t === "dark") document.documentElement.setAttribute("data-theme", t);
+    } catch (_) {}
+  </script>
 </head>
 <body>
   <div class="app-layout">
@@ -14,11 +25,11 @@
         <div class="brand-left">
           <div class="logo-mark">A</div>
           <div class="logo-texts">
-            <div class="logo-title">Auto-Avito <span class="ver-tag">5.5</span></div>
+            <div class="logo-title">Auto-Avito <span class="ver-tag">5.5.1</span></div>
             <div class="logo-sub">Avito · Юла · Мешок</div>
           </div>
         </div>
-        <button type="button" id="theme-toggle" class="icon-btn" title="Переключить тему (Тёмная / Светлая)">🌙</button>
+        <button type="button" id="theme-toggle" class="icon-btn" title="Переключить тему (Тёмная / Светлая)" aria-label="Переключить тему">🌙</button>
       </div>
 
       <nav class="side-nav">
@@ -109,7 +120,7 @@
               <button type="button" class="chip" data-preset="lux">💎 Люкс (Prada, Balenciaga, Loro Piana)</button>
             </div>
             <div class="preset-bar preset-bar-hunt">
-              <span class="preset-label">Охота v5.3:</span>
+              <span class="preset-label">Охота:</span>
               <button type="button" class="chip chip-run chip-archlux" id="archlux-scan-btn" title="Скан строго по пулу из 21 бренда (Rick Owens, DRKSHDW, Raf Simons, Margiela, MM6, Balenciaga, Vetements, Undercover, Number (N)ine, Yohji Yamamoto, CDG, Stone Island, C.P. Company, Arc'teryx, Acne Studios, Our Legacy, Martine Rose, ERD, Lanvin, Givenchy, Marcelo Burlon) — по 4 бренда за скан по кругу + 2 «народных» запроса («кофта с компасом», «кроссовки таби», «худи с крыльями»…), даже если «народные» запросы выключены в Настройках. Поле запроса не используется">💎 Архив и Люкс — сканировать пул</button>
               <button type="button" class="chip chip-run chip-blind" id="blind-scan-btn" title="Широкие запросы без бренда («худи оверсайз плотное», «джинсы клеш черные», «кроссовки массивные», «куртка мембрана»), Avito «сначала новые», до 6000 ₽. Вещи без бренда с 2+ фото смотрит vision-модель (Настройки → 👁️ ИИ-зрение): «ДА» — в ленту с бейджем «👁 Находка ИИ»">👁 Слепая охота (ИИ-зрение)</button>
               <span class="muted" id="archlux-hint"></span>
@@ -433,7 +444,7 @@
             <div class="header-actions">
               <label class="inline-check" for="cart-budget">💳 Бюджет, ₽</label>
               <input id="cart-budget" class="mini-input" type="number" min="0" step="500" style="width:110px" />
-              <button type="button" id="cart-save-budget" class="btn sm">💾</button>
+              <button type="button" id="cart-save-budget" class="btn sm" title="Сохранить бюджет" aria-label="Сохранить бюджет">💾</button>
             </div>
           </div>
           <div id="cart-summary" class="cart-summary"></div>
@@ -673,7 +684,7 @@
                 <input type="checkbox" id="set-folk" />
                 <div>
                   <div class="check-title">🗣️ «Народные» запросы («кофта с компасом», «поло с лошадкой»)</div>
-                  <div class="muted">Добавляются только в свободные места и не вытесняют ваши бренды. Находят незнающих продавцов, но приносят и вещи без бренда. v5.1: даже выключенные, они идут в «⛏ Дожим», если у скана осталось время</div>
+                  <div class="muted">Добавляются только в свободные места и не вытесняют ваши бренды. Находят незнающих продавцов, но приносят и вещи без бренда. Даже выключенные, они идут в «⛏ Дожим», если у скана осталось время</div>
                 </div>
               </label>
               <div class="field">
@@ -686,7 +697,7 @@
                 </select>
               </div>
 
-              <h3 class="section-title">💸 Полная экономика сделки и сезонность (v3.5)</h3>
+              <h3 class="section-title">💸 Полная экономика сделки и сезонность</h3>
               <div class="form-grid-2">
                 <div class="field">
                   <label for="set-pvz-cost">Доставка купленной вещи до ПВЗ, ₽</label>
@@ -713,7 +724,7 @@
                 </div>
               </label>
 
-              <h3 class="section-title">⚙️ Скорость и безопасность сбора лотов (v4.3)</h3>
+              <h3 class="section-title">⚙️ Скорость и безопасность сбора лотов</h3>
               <div class="field">
                 <label for="set-speed-profile">Профиль скорости</label>
                 <select id="set-speed-profile">
@@ -822,14 +833,14 @@
                 <div id="guest-status" class="report-metrics"></div>
               </div>
 
-              <h3 class="section-title">👁️ Зрение: проверка оригинальности по фото (v4.3)</h3>
+              <h3 class="section-title">👁️ Зрение: проверка оригинальности по фото</h3>
               <div class="ollama-card" id="ollama-card">
                 <div class="ollama-head">
                   <div>
                     <div class="check-title">📥 Модель для 👁 Слепой охоты и ИИ-зрения — скачать в один клик</div>
                     <div class="muted">Бесплатно и офлайн: модель работает в Ollama прямо на этом ПК, фото никуда не уходят. Скачивается один раз (3–6 ГБ), прерванное скачивание продолжается с того же места. После скачивания ИИ-зрение включится само</div>
                   </div>
-                  <button type="button" class="btn sm" id="ollama-refresh-btn" title="Обновить статус">🔄</button>
+                  <button type="button" class="btn sm" id="ollama-refresh-btn" title="Обновить статус" aria-label="Обновить статус Ollama">🔄</button>
                 </div>
                 <div class="ollama-status" id="ollama-status">Проверяю Ollama…</div>
                 <div class="form-grid-2 ollama-row">
@@ -969,7 +980,7 @@
                 <input type="checkbox" id="hk-hunter_enabled" data-hk="hunter_enabled" />
                 <div>
                   <div class="check-title">Включить Smart Hunter</div>
-                  <div class="muted">3 потока запросов (🎯 свежие · 💎 опечатки и сленг · ❄ несезон), фильтр на лету, очередь догрузки по Enrichment_Score, поведенческий антифрод продавца и ⚡ Мгновенный выкуп. Если выключить, подбор работает как в v4.6</div>
+                  <div class="muted">3 потока запросов (🎯 свежие · 💎 опечатки и сленг · ❄ несезон), фильтр на лету, очередь догрузки по Enrichment_Score, поведенческий антифрод продавца и ⚡ Мгновенный выкуп. Если выключить, подбор работает по-старому: без потоков, очереди догрузки и антифрода</div>
                 </div>
               </label>
 
@@ -1181,11 +1192,11 @@
   </div>
 
   <!-- ==================== МОДАЛКА СОЗДАНИЯ/РЕДАКТИРОВАНИЯ ФИЛЬТРА ==================== -->
-  <div id="filter-modal" class="modal hidden">
+  <div id="filter-modal" class="modal hidden" role="dialog" aria-modal="true">
     <div class="modal-box">
       <div class="modal-head">
         <h2 id="filter-modal-title">Новый фильтр</h2>
-        <button type="button" class="icon-btn" data-close-modal="filter-modal">✕</button>
+        <button type="button" class="icon-btn" data-close-modal="filter-modal" title="Закрыть (Esc)" aria-label="Закрыть">✕</button>
       </div>
       <form id="filter-form" class="form-stack">
         <input type="hidden" id="f-id" />
@@ -1277,11 +1288,11 @@
   </div>
 
   <!-- ==================== МОДАЛКА ДЕТАЛЬНОГО ОСМОТРА И ТОЧНОЙ МАРЖИ ==================== -->
-  <div id="inspect-modal" class="modal hidden">
+  <div id="inspect-modal" class="modal hidden" role="dialog" aria-modal="true">
     <div class="modal-box modal-wide">
       <div class="modal-head">
         <h2 id="ins-title">Осмотр объявления</h2>
-        <button type="button" class="icon-btn" data-close-modal="inspect-modal">✕</button>
+        <button type="button" class="icon-btn" data-close-modal="inspect-modal" title="Закрыть (Esc)" aria-label="Закрыть">✕</button>
       </div>
       <div id="inspect-body" class="inspect-grid"></div>
     </div>

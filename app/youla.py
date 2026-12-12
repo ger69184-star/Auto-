@@ -506,7 +506,7 @@ def parse_item_html(html: str, url: str) -> Optional[dict]:
         "description": description,
         "params": params,
         "price": price,
-        "url": url.split("?")[0],
+        "url": url.split("?", maxsplit=1)[0],
         "image_url": images[0] if images else "",
         "images": images,
         "location": CITY_LABELS.get(city_slug, city_slug.replace("-", " ").title() if city_slug and city_slug != "all" else ""),

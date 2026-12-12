@@ -664,7 +664,7 @@ async def run_manual_scan(params: dict) -> dict:
             "fetch_metrics": res.get("fetch_metrics") or {},
             "guest": guest_engine.status(),
         }
-    except asyncio.TimeoutError:
+    except asyncio.TimeoutError:  # noqa: UP041 — на Python 3.10 это другой класс
         reset_all_engines(clear_cookies=False)
         return _timeout_result(mode)
     except Exception as e:  # noqa: BLE001
@@ -752,7 +752,7 @@ async def scan_all_filters() -> dict:
             _set_progress(idx + 1, len(enabled), f"Фильтр {idx + 1}/{len(enabled)}: «{f['name']}»")
             try:
                 res = await run_filter_scan(f)
-            except asyncio.TimeoutError:
+            except asyncio.TimeoutError:  # noqa: UP041 — на Python 3.10 это другой класс
                 reset_all_engines(clear_cookies=False)
                 all_warnings.append(f"Фильтр «{f['name']}»: превышено время ожидания")
                 continue
@@ -903,7 +903,7 @@ async def run_sniper_once(cfg: dict | None = None) -> dict:
         return {"skipped": False, "queries": batch, "raw_found": res["raw_found"], "stored": stored, "newly_added": new_cnt,
                 "fat_count": fat_cnt, "replicas_filtered": replicas, "pipeline": pipeline_report(replicas),
                 "warnings": res.get("warnings") or [], "blocked": res.get("blocked"), "fetch": res.get("fetch") or {}}
-    except asyncio.TimeoutError:
+    except asyncio.TimeoutError:  # noqa: UP041 — на Python 3.10 это другой класс
         reset_all_engines(clear_cookies=False)
         STATE["sniper_last_error"] = "таймаут площадки"
         return {"skipped": False, "error": "timeout"}
@@ -973,7 +973,7 @@ async def run_blind_hunt(cfg: dict | None = None) -> dict:
                 "candidates": len(cands), "asked": vstats["asked"], "yes": vstats["yes"], "stored": stored,
                 "newly_added": new_cnt, "replicas_filtered": replicas, "warnings": warnings,
                 "blocked": bool(res.get("blocked")), "pipeline": pipeline_report(replicas), "by_source": by_src}
-    except asyncio.TimeoutError:
+    except asyncio.TimeoutError:  # noqa: UP041 — на Python 3.10 это другой класс
         reset_all_engines(clear_cookies=False)
         STATE["blind_last_error"] = "таймаут"
         return {"skipped": False, "error": "timeout", "message": "Слепая охота не уложилась во время — попробуйте ещё раз"}

@@ -97,7 +97,7 @@ def normalize_shoe(raw: str) -> dict:
     if eu is None:
         m = _UK_RE.search(low)
         if m:
-            uk = float((m.group(1) or m.group(2)))
+            uk = float(m.group(1) or m.group(2))
             if 2 <= uk <= 15:
                 eu, src = uk_to_eu(uk), f"UK {uk:g}"
     if eu is None and "us" in low:

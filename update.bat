@@ -45,7 +45,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "Expand-Archive -Path $zip -DestinationPath $ext -Force; " ^
   "$src = Get-ChildItem -Path $ext -Directory | Select-Object -First 1; " ^
   "if (-not (Test-Path (Join-Path $src.FullName 'app'))) { throw 'archive has no app folder' }; " ^
-  "foreach ($item in @('app','frontend','tests','run.py','requirements.txt','README.md','start.bat','.gitignore')) { " ^
+  "foreach ($item in @('app','frontend','tests','run.py','requirements.txt','README.md','CHANGELOG.md','start.bat','model.bat','pyproject.toml','.gitignore','.gitattributes','.editorconfig')) { " ^
   "  $p = Join-Path $src.FullName $item; " ^
   "  if (Test-Path $p) { " ^
   "    if (Test-Path $p -PathType Container) { " ^

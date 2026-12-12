@@ -410,7 +410,7 @@ def parse_item_html(html: str, url: str) -> Optional[dict]:
         "description": description,
         "params": params,
         "price": price,
-        "url": canonical_item_url(iid) if iid else url.split("?")[0],
+        "url": canonical_item_url(iid) if iid else url.split("?", maxsplit=1)[0],
         "image_url": images[0] if images else "",
         "images": images[:12],
         "location": city,

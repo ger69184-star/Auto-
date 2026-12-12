@@ -10,7 +10,17 @@ import threading
 import time
 import webbrowser
 
-import uvicorn
+if sys.version_info < (3, 10):  # noqa: UP036 — понятное сообщение вместо SyntaxError на старом Python
+    print("=" * 60)
+    print(f"  Нужен Python 3.10 или новее, а установлен {sys.version.split()[0]}.")
+    print("  Скачайте свежий Python: https://www.python.org/downloads/")
+    print("  (при установке поставьте галочку «Add Python to PATH»), затем удалите папку .venv")
+    print("=" * 60)
+    sys.exit(1)
+
+import uvicorn  # noqa: E402
+
+from app import __version__  # noqa: E402
 
 
 def _setup_windows_console() -> bool:
@@ -65,7 +75,7 @@ if __name__ == "__main__":
         sys.exit(0)
 
     print("=" * 60)
-    print(f"  Auto-Avito 3.6 AI Guard запущен -> {url}")
+    print(f"  Auto-Avito {__version__} запущен -> {url}")
     print("  Не закрывайте это окно во время работы с приложением.")
     print("=" * 60)
 

@@ -18,7 +18,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from app import blacklist, db, fetcher, guest_engine, hunter, ollama_setup, photo_match, scheduler, settings, telegram, vision, vision_ai, vision_local
+from app import __version__, blacklist, db, fetcher, guest_engine, hunter, ollama_setup, photo_match, scheduler, settings, telegram, vision, vision_ai, vision_local
 from app.avito import unlock_avito_interactive
 from app.config import AVITO_BASE, BRAND_EST_RESALE, SOURCES, known_brands, normalize_sources, source_from_url
 from app.importer import fetch_item_any, import_text
@@ -62,7 +62,7 @@ async def lifespan(app: FastAPI):
         pass
 
 
-app = FastAPI(title="Auto-Avito — комбайн ресейлера одежды и обуви", version="5.5.0", lifespan=lifespan)
+app = FastAPI(title="Auto-Avito — комбайн ресейлера одежды и обуви", version=__version__, lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -83,7 +83,7 @@ def _comm() -> float:
 # ---------------------------------------------------------------------------
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "version": "5.5.0"}
+    return {"status": "ok", "version": __version__}
 
 
 @app.get("/api/brands")
@@ -240,7 +240,7 @@ async def run_filter(fid: int):
         res = await scheduler.run_single_filter_guarded(f)
         if res.get("skipped"):
             return {"filter": f["name"], **res}
-    except asyncio.TimeoutError:
+    except asyncio.TimeoutError:  # noqa: UP041 — на Python 3.10 это другой класс
         res = {
             "items": [], "raw_found": 0, "junk_filtered": 0, "stored": 0, "newly_added": 0,
             "clothing_stored": 0, "footwear_stored": 0, "fat_count": 0, "engine": "timeout",
