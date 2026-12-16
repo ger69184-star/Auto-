@@ -807,6 +807,84 @@ def _detect_brand_cached(norm: str) -> str:
     return ""
 
 
+# ---------------------------------------------------------------------------
+# v5.6 🔤 Бренд с опечаткой («Stone Islend», «Moncller», «Balenciagga», «Carhart») — продавец ошибся в написании,
+# поиск по бренду и обычный словарь такую вещь не видят. Только латиница, только длинные названия (≥ 6 букв),
+# расстояние Дамерау–Левенштейна 1 (для ≥ 10 букв — 2) и стоп-лист обычных слов из заголовков.
+# ---------------------------------------------------------------------------
+_FUZZY_STOP = {
+    "original", "vintage", "oversize", "oversized", "premium", "classic", "jacket", "jackets", "hoodie", "hoodies",
+    "sneakers", "leather", "cotton", "winter", "summer", "spring", "autumn", "trench", "sweater", "sweatshirt",
+    "shorts", "trousers", "pants", "shirts", "blazer", "parka", "puffer", "fleece", "denim", "jeans", "cargo",
+    "boots", "loafers", "sandals", "running", "training", "limited", "edition", "collection", "authentic",
+    "replica", "unisex", "women", "womens", "mens", "black", "white", "yellow", "orange", "purple", "silver",
+    "golden", "brown", "green", "beige", "camel", "street", "sport", "sports", "outdoor", "archive", "retro",
+    "custom", "design", "designer", "brands", "branded", "store", "market", "sale", "supreme", "palace",
+    "london", "milano", "paris", "japan", "italy", "france", "germany", "england", "russia", "moscow",
+    "armand", "marina", "mariano", "carmen", "simona", "salmon", "dieselpunk",
+}
+
+
+def _dl_distance(a: str, b: str, limit: int) -> int:
+    """Дамерау–Левенштейн (с перестановкой соседних букв) с ранним выходом, если расстояние > limit."""
+    if abs(len(a) - len(b)) > limit:
+        return limit + 1
+    prev2: list[int] = []
+    prev = list(range(len(b) + 1))
+    for i in range(1, len(a) + 1):
+        cur = [i] + [0] * len(b)
+        best = cur[0]
+        for j in range(1, len(b) + 1):
+            cost = 0 if a[i - 1] == b[j - 1] else 1
+            v = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost)
+            if i > 1 and j > 1 and a[i - 1] == b[j - 2] and a[i - 2] == b[j - 1]:
+                v = min(v, prev2[j - 2] + 1)
+            cur[j] = v
+            best = min(best, v)
+        if best > limit:
+            return limit + 1
+        prev2, prev = prev, cur
+    return prev[len(b)]
+
+
+@lru_cache(maxsize=1)
+def _fuzzy_index() -> dict[int, list[tuple[str, str]]]:
+    """Латинские написания брендов без пробелов/знаков (≥ 6 букв) → [(написание, бренд)] по длине."""
+    idx: dict[int, list[tuple[str, str]]] = {}
+    seen: set[str] = set()
+    pairs = [(b, b) for b in BRAND_EST_RESALE] + [(a, b) for a, b in BRAND_ALIASES.items()]
+    for spelling, brand in pairs:
+        s = re.sub(r"[^a-z]", "", str(spelling).lower())
+        if len(s) < 6 or s in seen or s in _FUZZY_STOP or not re.fullmatch(r"[a-z .&'\-]+", str(spelling).lower()):
+            continue
+        seen.add(s)
+        idx.setdefault(len(s), []).append((s, brand))
+    return idx
+
+
+@lru_cache(maxsize=8192)
+def fuzzy_brand(title: str) -> tuple[str, str] | None:
+    """Бренд, написанный с опечаткой, → (бренд, как написано). None — нет или слово обычное/короткое."""
+    toks = re.findall(r"[a-z]+", (title or "").lower())
+    if not toks:
+        return None
+    idx = _fuzzy_index()
+    cands: list[tuple[str, str]] = [(t, t) for t in toks]
+    cands += [(toks[i] + toks[i + 1], f"{toks[i]} {toks[i + 1]}") for i in range(len(toks) - 1)]
+    for word, shown in cands:
+        n = len(word)
+        if n < 6 or word in _FUZZY_STOP:
+            continue
+        limit = 2 if n >= 10 else 1
+        for ln in range(n - limit, n + limit + 1):
+            for spelling, brand in idx.get(ln, ()):
+                if spelling == word or spelling[0] != word[0]:
+                    continue  # точное совпадение — это обычный словарь; первая буква почти всегда верная
+                if _dl_distance(word, spelling, limit) <= limit:
+                    return brand, shown
+    return None
+
+
 def infer_brand_from_query(text: str, raw_query: str = "") -> str:
     """
     Если бренд редкий и ещё не внесён в словарь, но пользователь явно искал его в поле запроса

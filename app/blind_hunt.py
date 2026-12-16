@@ -4,8 +4,9 @@ v5.3 · 👁 Слепая охота (по желанию).
 Широкие запросы БЕЗ бренда («худи оверсайз плотное», «джинсы клеш черные» …), Avito «сначала новые» (s=104),
 потолок цены 6000 ₽. Продавец не знает, что у него Rick Owens или Margiela, — бренд в объявлении не указан, и поиск
 по бренду такую вещь не находит. Кандидатов (вещи без распознанного бренда, ≥ 2 фото) смотрит vision-модель
-(Ollama qwen3-vl:8b / любой OpenAI-совместимый сервер из Настроек → 👁️ ИИ-зрение). Ответ «ДА» — лот попадает в ленту
-с бейджем «👁 Находка ИИ» и догадкой модели о бренде/стиле.
+(свой «🎯 Авто-Охотник» / qwen3-vl / любой OpenAI-совместимый сервер из Настроек → 👁️ ИИ-зрение). Ответ «ДА» — лот
+попадает в ленту с бейджем «👁 Находка ИИ» и догадкой модели о бренде/стиле.
+v5.6: по каждой находке ИИ-охотник ищет в интернете цену (розница и б/у) и похожие лоты в базе → оценка перепродажи.
 """
 from __future__ import annotations
 
@@ -77,7 +78,8 @@ def candidates(items: list[dict], cfg: dict | None = None, limit: int | None = N
         price = it.get("price") or 0
         if not price or price > cap:
             continue
-        imgs = it.get("images") if isinstance(it.get("images"), list) else []
+        _im = it.get("images")
+        imgs: list = _im if isinstance(_im, list) else []
         if len([u for u in imgs if u]) < 2:
             continue
         if it.get("category") not in ("clothing", "footwear"):
@@ -107,7 +109,9 @@ def parse_answer(text: str) -> dict:
             conf = int(float(data.get("confidence") or (70 if yes else 0)))
         except (TypeError, ValueError):
             conf = 70 if yes else 0
-        brand = str(data.get("brand") or data.get("бренд") or "").strip()[:60]
+        from app.hunt_ai import _brand_or_empty
+
+        brand = _brand_or_empty(data.get("brand") or data.get("бренд"))
         style = str(data.get("style") or data.get("стиль") or "").strip()[:80]
         return {"yes": yes, "brand": brand, "style": style, "confidence": max(0, min(100, conf))}
     if _NO_RE.search(t) or not t:
@@ -124,7 +128,7 @@ def guess_label(res: dict) -> str:
 
 def ask(item: dict, cfg: dict, timeout: int = 90) -> dict:
     """Один лот → vision-модель. Ошибки сети/модели не роняют прогон: {"yes": False, "error": "..."}."""
-    from app import vision_ai
+    from app import hunt_ai, vision_ai
 
     imgs = [u for u in (item.get("images") or []) if u][: max(1, int(cfg.get("blind_photos") or DEFAULT_PHOTOS))]
     try:
@@ -132,7 +136,7 @@ def ask(item: dict, cfg: dict, timeout: int = 90) -> dict:
         if not b64:
             return {"yes": False, "brand": "", "style": "", "confidence": 0, "error": "фото не загрузились"}
         title = (item.get("title") or "").strip()[:120]
-        prompt = BLIND_PROMPT + (f"\nНазвание объявления: «{title}»" if title else "")
+        prompt = BLIND_PROMPT + (f"\nНазвание объявления: «{title}»" if title else "") + hunt_ai.prompt_knowledge(cfg)
         text = vision_ai.call_model(b64, prompt, cfg, timeout=timeout)
     except Exception as e:  # noqa: BLE001
         return {"yes": False, "brand": "", "style": "", "confidence": 0, "error": str(e)[:160]}
@@ -169,9 +173,37 @@ def judge(items: list[dict], cfg: dict, on_progress=None) -> tuple[list[dict], d
             continue
         if res.get("yes") and int(res.get("confidence") or 0) >= MIN_CONFIDENCE:
             it["blind_find"] = {"guess": guess_label(res), **{k: res.get(k) for k in ("brand", "style", "confidence")}}
+            web = web_check(it, res, cfg)
+            if web:
+                it["blind_find"]["web"] = web
+                stats["web"] = stats.get("web", 0) + 1
             stats["yes"] += 1
             found.append(it)
     return found, stats
+
+
+def web_check(item: dict, res: dict, cfg: dict) -> dict | None:
+    """
+    v5.6 🌐 Находку проверяет ИИ-охотник: интернет (розница / б/у по бренду-догадке) + похожие лоты в базе →
+    вердикт и цена перепродажи. Выключено (hunt_ai_web=False) или ничего не нашлось → None.
+    """
+    if not cfg.get("hunt_ai_web", True) or not (res.get("brand") or item.get("brand")):
+        return None
+    from app import hunt_ai
+
+    try:
+        rs = hunt_ai.research(item, {"brand": res.get("brand") or "", "style": res.get("style") or ""})
+        dec = hunt_ai.decide(item, rs, cfg, timeout=45)
+    except Exception as e:  # noqa: BLE001
+        log.info("Слепая охота: проверка в интернете не удалась: %s", e)
+        return None
+    if not (dec.get("resale") or rs["web"].get("sources") or rs["comps"].get("n")):
+        return None
+    return {"verdict": dec.get("verdict") or "", "resale": dec.get("resale") or 0, "retail": dec.get("retail") or 0,
+            "profit": dec.get("profit"), "summary": dec.get("summary") or "", "brand": rs.get("brand") or "",
+            "comps_n": int(rs["comps"].get("n") or 0),
+            "sources": [s["url"] for s in (rs["web"].get("sources") or [])][:3],
+            "label": hunt_ai.short_label({"decision": dec})}
 
 
 def reset_cache() -> None:

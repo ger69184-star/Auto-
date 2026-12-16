@@ -655,6 +655,8 @@ def gem_hit(item: dict) -> str:
             return ""
     except Exception:  # noqa: BLE001
         pass
+    if item.get("brand_typo"):
+        return str(item["brand_typo"])  # v5.6 🔤 опечатка, найденная нечётким поиском бренда
     for typo in HIDDEN_GEM_TYPOS.get(brand, ()):
         w = typo.split()[0] if len(typo.split()) > 1 and _has_type_word(typo.split()[-1]) else typo
         if _n(w) in text:
@@ -665,6 +667,14 @@ def gem_hit(item: dict) -> str:
         sl = detect_slang(text)
         if sl and sl[0][0] == brand:
             return f"сленг «{sl[0][1]}»"
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from app.matcher import fuzzy_brand
+
+        fb = fuzzy_brand(str(item.get("title") or ""))
+        if fb and fb[0] == brand:
+            return fb[1]  # v5.6: бренд узнан по частичному алиасу, а в заголовке он с опечаткой («Stone Islend»)
     except Exception:  # noqa: BLE001
         pass
     return ""

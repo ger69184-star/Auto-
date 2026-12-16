@@ -383,7 +383,14 @@ def store_items_for_filter(
             guess = (bf.get("guess") or "дизайнерская вещь")[:80]
             raw["hunter"] = {**(raw.get("hunter") or {}), "blind": guess}
             score = min(100, score + 10)
-            reasons = [f"👁 Находка ИИ: {guess}"] + [r for r in reasons if not str(r).startswith("👁 Находка ИИ")]
+            reasons = [f"👁 Находка ИИ: {guess}"] + [r for r in reasons if not str(r).startswith(("👁 Находка ИИ", "🌐"))]
+            web = bf.get("web") if isinstance(bf.get("web"), dict) else None
+            if web and web.get("label"):
+                # v5.6 🌐 ИИ-охотник проверил находку в интернете и по базе: вердикт и цена перепродажи
+                raw["hunter"]["blind_web"] = str(web["label"])[:90]
+                reasons.insert(1, f"🌐 ИИ-охотник: {str(web['label'])[:90]}")
+                if web.get("verdict") == "брать":
+                    score = min(100, score + 5)
             pipe["blind_found"] += 1
         raw["score"] = score
         raw["reasons"] = reasons
@@ -951,8 +958,24 @@ async def run_blind_hunt(cfg: dict | None = None) -> dict:
             max_price=cap, only_delivery=False, expand_cyrillic=False, folk=False, on_progress=_set_progress,
             mode="sniper",
         ), timeout=180)
+        items = list(res.get("items") or [])
+        srcs_used = ["avito"]
+        if cfg.get("blind_youla", True) and "youla" in (cfg.get("sources_enabled") or []) and fetcher.time_left() > 25:
+            # v5.6: Юла снова ищет (JSON-API) — слепая охота смотрит и её «сначала новые»
+            try:
+                from app.youla import scan_youla
+
+                yres = await asyncio.wait_for(asyncio.to_thread(
+                    scan_youla, qs, item_type="both", region=cfg.get("region") or "all", pages=1, max_price=cap,
+                    on_progress=_set_progress), timeout=60)
+                items += list(yres.get("items") or [])
+                srcs_used.append("youla")
+                res["raw_found"] = int(res.get("raw_found") or 0) + int(yres.get("raw_found") or 0)
+                res["warnings"] = list(res.get("warnings") or []) + list(yres.get("warnings") or [])[:2]
+            except Exception as e:  # noqa: BLE001 — Юла не должна ронять слепую охоту
+                log.info("Слепая охота: Юла не ответила: %s", e)
         fetcher.clear_scan_deadline()
-        cands = blind_hunt.candidates(res.get("items") or [], cfg, int(cfg.get("blind_vision_limit") or 8))
+        cands = blind_hunt.candidates(items, cfg, int(cfg.get("blind_vision_limit") or 8))
         found, vstats = await asyncio.wait_for(
             asyncio.to_thread(blind_hunt.judge, cands, cfg, _set_progress), timeout=BLIND_TIMEOUT_SEC - 180)
         STATE["progress_label"] = "👁 Слепая охота: сохранение находок…"
@@ -965,9 +988,10 @@ async def run_blind_hunt(cfg: dict | None = None) -> dict:
         await asyncio.to_thread(db.add_scan_log, {
             "mode": "blind", "query_label": "👁 " + ", ".join(qs), "engine": res.get("engine") or "",
             "raw_found": res.get("raw_found") or 0, "junk_filtered": res.get("junk_filtered") or 0, "stored": stored,
-            "clothing_count": c_cnt, "footwear_count": fw_cnt, "fat_count": fat_cnt, "sources": "avito",
+            "clothing_count": c_cnt, "footwear_count": fw_cnt, "fat_count": fat_cnt, "sources": ",".join(srcs_used),
             "blocked": bool(res.get("blocked")), "warning_text": "; ".join(warnings),
-            "hunter_stats": f"👁 спрошено {vstats['asked']}, ДА {vstats['yes']}",
+            "hunter_stats": f"👁 спрошено {vstats['asked']}, ДА {vstats['yes']}"
+                            + (f", 🌐 проверено в интернете {vstats['web']}" if vstats.get("web") else ""),
         })
         return {"skipped": False, "mode": "blind", "queries": qs, "max_price": cap, "raw_found": res.get("raw_found") or 0,
                 "candidates": len(cands), "asked": vstats["asked"], "yes": vstats["yes"], "stored": stored,

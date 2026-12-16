@@ -2,7 +2,8 @@
 👁️ ИИ-зрение v4.3 — vision-модель смотрит на САМУ ВЕЩЬ (логотип, бирки, швы, фурнитуру), а не на описание.
 
 Работает через:
-  * Ollama на этом же ПК (бесплатно, офлайн, без блокировок): `ollama pull qwen3-vl:8b` → провайдер «ollama»;
+  * Ollama на этом же ПК (бесплатно, офлайн, без блокировок): свой «🎯 Авто-Охотник» (кнопка в Настройках) или
+    `ollama pull qwen3-vl:8b` → провайдер «ollama»;
   * любой OpenAI-совместимый сервер /v1/chat/completions (ProxyAPI.ru, OpenRouter, свой прокси) — нужен ключ.
 
 Модели отправляются только фото (до 6 штук, уменьшенные до 896 px) + заголовок, бренд, тип и размер. Цена, описание
@@ -359,10 +360,16 @@ def call_model(images_b64: list[str], prompt: str, cfg: dict, timeout: int = TIM
     if provider == "ollama":
         # нативный /api/chat: можно задать окно контекста (несколько фото не влезают в 4096 токенов по умолчанию)
         root = re.sub(r"/v1$", "", base)
+        from app.hunt_ai import HUNTER_NUM_CTX, is_hunter_model
+
+        # v5.6: «Авто-Охотнику» (2B) хватает 12k — меньше ОЗУ на слабом ПК; знания у него уже в системной подсказке
+        msg: dict = {"role": "user", "content": prompt}
+        if images_b64:
+            msg["images"] = images_b64
         data = _post(f"{root}/api/chat", {
             "model": model, "stream": False, "format": "json",
-            "options": {"temperature": 0.1, "num_ctx": 16384},
-            "messages": [{"role": "user", "content": prompt, "images": images_b64}],
+            "options": {"temperature": 0.1, "num_ctx": HUNTER_NUM_CTX if is_hunter_model(model) else 16384},
+            "messages": [msg],
         }, {}, timeout)
         return str(((data or {}).get("message") or {}).get("content") or "")
     url = base if base.endswith("/chat/completions") else f"{base}/chat/completions"

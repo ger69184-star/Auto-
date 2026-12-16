@@ -1,0 +1,324 @@
+{
+ "data": {
+  "feed": {
+   "items": [
+    {
+     "__typename": "LocationLabelPlacementItem"
+    },
+    {
+     "__typename": "ProductItem",
+     "product": {
+      "id": "6b20aa00000000000000a001",
+      "categoryId": 0,
+      "subcategoryId": 0,
+      "price": {
+       "origPrice": {
+        "price": 1500000
+       },
+       "realPrice": {
+        "price": 1250000
+       },
+       "realPriceText": "12500 ₽",
+       "discount": 20
+      },
+      "url": "/moskva/muzhskaya-odezhda/verhnyaya-odezhda/kurtka-stone-island-6b20aa00000000000000a001",
+      "images": [
+       {
+        "id": "6b20aa000000000000000000-2",
+        "num": 1,
+        "url": "https://cdn1.youla.io/files/images/orig/6b/20/6b20aa000000000000000000-2.jpg"
+       },
+       {
+        "id": "6b20aa000000000000000001-2",
+        "num": 2,
+        "url": "https://cdn1.youla.io/files/images/orig/6b/20/6b20aa000000000000000001-2.jpg"
+       },
+       {
+        "id": "6b20aa000000000000000002-2",
+        "num": 3,
+        "url": "https://cdn1.youla.io/files/images/orig/6b/20/6b20aa000000000000000002-2.jpg"
+       }
+      ],
+      "name": "Куртка Stone Island soft shell р. L",
+      "location": {
+       "cityName": "Москва",
+       "city": "576d0612d53f3d80945f8b5d",
+       "addressText": "",
+       "description": "",
+       "latitude": 0,
+       "longitude": 0
+      },
+      "distanceText": "Москва",
+      "isPromoted": false,
+      "deliveryAvailable": true,
+      "paymentAvailable": false,
+      "branding": null,
+      "salaryText": ""
+     }
+    },
+    {
+     "__typename": "AdvertItem"
+    },
+    {
+     "__typename": "PromotedProductItem",
+     "product": {
+      "id": "6b20aa00000000000000a002",
+      "categoryId": 0,
+      "subcategoryId": 0,
+      "price": {
+       "origPrice": {
+        "price": 990000
+       },
+       "realPrice": {
+        "price": 990000
+       },
+       "realPriceText": "9900 ₽",
+       "discount": 0
+      },
+      "url": "/moskva/muzhskaya-odezhda/obuv/krossovki-nb-6b20aa00000000000000a002",
+      "images": [
+       {
+        "id": "6b20aa000000000000000000-2",
+        "num": 1,
+        "url": "https://cdn1.youla.io/files/images/orig/6b/20/6b20aa000000000000000000-2.jpg"
+       },
+       {
+        "id": "6b20aa000000000000000001-2",
+        "num": 2,
+        "url": "https://cdn1.youla.io/files/images/orig/6b/20/6b20aa000000000000000001-2.jpg"
+       },
+       {
+        "id": "6b20aa000000000000000002-2",
+        "num": 3,
+        "url": "https://cdn1.youla.io/files/images/orig/6b/20/6b20aa000000000000000002-2.jpg"
+       }
+      ],
+      "name": "Кроссовки New Balance 990v5 43",
+      "location": {
+       "cityName": "Москва",
+       "city": "576d0612d53f3d80945f8b5d",
+       "addressText": "",
+       "description": "",
+       "latitude": 0,
+       "longitude": 0
+      },
+      "distanceText": "Москва",
+      "isPromoted": false,
+      "deliveryAvailable": true,
+      "paymentAvailable": false,
+      "branding": null,
+      "salaryText": ""
+     }
+    },
+    {
+     "__typename": "ProductItem",
+     "product": {
+      "id": "6b20aa00000000000000a003",
+      "categoryId": 0,
+      "subcategoryId": 0,
+      "price": {
+       "origPrice": {
+        "price": 500000
+       },
+       "realPrice": {
+        "price": 500000
+       },
+       "realPriceText": "5000 ₽",
+       "discount": 0
+      },
+      "url": "/moskva/zhenskaya-odezhda/sumki/sumka-prada-6b20aa00000000000000a003",
+      "images": [
+       {
+        "id": "6b20aa000000000000000000-2",
+        "num": 1,
+        "url": "https://cdn1.youla.io/files/images/orig/6b/20/6b20aa000000000000000000-2.jpg"
+       },
+       {
+        "id": "6b20aa000000000000000001-2",
+        "num": 2,
+        "url": "https://cdn1.youla.io/files/images/orig/6b/20/6b20aa000000000000000001-2.jpg"
+       },
+       {
+        "id": "6b20aa000000000000000002-2",
+        "num": 3,
+        "url": "https://cdn1.youla.io/files/images/orig/6b/20/6b20aa000000000000000002-2.jpg"
+       }
+      ],
+      "name": "Сумка Prada",
+      "location": {
+       "cityName": "Москва",
+       "city": "576d0612d53f3d80945f8b5d",
+       "addressText": "",
+       "description": "",
+       "latitude": 0,
+       "longitude": 0
+      },
+      "distanceText": "Москва",
+      "isPromoted": false,
+      "deliveryAvailable": true,
+      "paymentAvailable": false,
+      "branding": null,
+      "salaryText": ""
+     }
+    },
+    {
+     "__typename": "ProductItem",
+     "product": {
+      "id": "6b20aa00000000000000a004",
+      "categoryId": 0,
+      "subcategoryId": 0,
+      "price": {
+       "origPrice": {
+        "price": 3000000
+       },
+       "realPrice": {
+        "price": 3000000
+       },
+       "realPriceText": "30000 ₽",
+       "discount": 0
+      },
+      "url": "/moskva/kompyutery/noutbuki/lenovo-6b20aa00000000000000a004",
+      "images": [
+       {
+        "id": "6b20aa000000000000000000-2",
+        "num": 1,
+        "url": "https://cdn1.youla.io/files/images/orig/6b/20/6b20aa000000000000000000-2.jpg"
+       },
+       {
+        "id": "6b20aa000000000000000001-2",
+        "num": 2,
+        "url": "https://cdn1.youla.io/files/images/orig/6b/20/6b20aa000000000000000001-2.jpg"
+       },
+       {
+        "id": "6b20aa000000000000000002-2",
+        "num": 3,
+        "url": "https://cdn1.youla.io/files/images/orig/6b/20/6b20aa000000000000000002-2.jpg"
+       }
+      ],
+      "name": "Ноутбук Lenovo",
+      "location": {
+       "cityName": "Москва",
+       "city": "576d0612d53f3d80945f8b5d",
+       "addressText": "",
+       "description": "",
+       "latitude": 0,
+       "longitude": 0
+      },
+      "distanceText": "Москва",
+      "isPromoted": false,
+      "deliveryAvailable": true,
+      "paymentAvailable": false,
+      "branding": null,
+      "salaryText": ""
+     }
+    },
+    {
+     "__typename": "ProductItem",
+     "product": {
+      "id": "6b20aa00000000000000a005",
+      "categoryId": 0,
+      "subcategoryId": 0,
+      "price": {
+       "origPrice": {
+        "price": 0
+       },
+       "realPrice": {
+        "price": 0
+       },
+       "realPriceText": "Бесплатно",
+       "discount": 0
+      },
+      "url": "/moskva/zhenskaya-odezhda/verhnyaya-odezhda/palto-6b20aa00000000000000a005",
+      "images": [
+       {
+        "id": "6b20aa000000000000000000-2",
+        "num": 1,
+        "url": "https://cdn1.youla.io/files/images/orig/6b/20/6b20aa000000000000000000-2.jpg"
+       },
+       {
+        "id": "6b20aa000000000000000001-2",
+        "num": 2,
+        "url": "https://cdn1.youla.io/files/images/orig/6b/20/6b20aa000000000000000001-2.jpg"
+       },
+       {
+        "id": "6b20aa000000000000000002-2",
+        "num": 3,
+        "url": "https://cdn1.youla.io/files/images/orig/6b/20/6b20aa000000000000000002-2.jpg"
+       }
+      ],
+      "name": "Пальто Max Mara",
+      "location": {
+       "cityName": "Москва",
+       "city": "576d0612d53f3d80945f8b5d",
+       "addressText": "",
+       "description": "",
+       "latitude": 0,
+       "longitude": 0
+      },
+      "distanceText": "Москва",
+      "isPromoted": false,
+      "deliveryAvailable": true,
+      "paymentAvailable": false,
+      "branding": null,
+      "salaryText": ""
+     }
+    },
+    {
+     "__typename": "ProductItem",
+     "product": {
+      "id": "6b20aa00000000000000a001",
+      "categoryId": 0,
+      "subcategoryId": 0,
+      "price": {
+       "origPrice": {
+        "price": 1250000
+       },
+       "realPrice": {
+        "price": 1250000
+       },
+       "realPriceText": "12500 ₽",
+       "discount": 0
+      },
+      "url": "/moskva/muzhskaya-odezhda/verhnyaya-odezhda/kurtka-stone-island-6b20aa00000000000000a001",
+      "images": [
+       {
+        "id": "6b20aa000000000000000000-2",
+        "num": 1,
+        "url": "https://cdn1.youla.io/files/images/orig/6b/20/6b20aa000000000000000000-2.jpg"
+       },
+       {
+        "id": "6b20aa000000000000000001-2",
+        "num": 2,
+        "url": "https://cdn1.youla.io/files/images/orig/6b/20/6b20aa000000000000000001-2.jpg"
+       },
+       {
+        "id": "6b20aa000000000000000002-2",
+        "num": 3,
+        "url": "https://cdn1.youla.io/files/images/orig/6b/20/6b20aa000000000000000002-2.jpg"
+       }
+      ],
+      "name": "дубль",
+      "location": {
+       "cityName": "Москва",
+       "city": "576d0612d53f3d80945f8b5d",
+       "addressText": "",
+       "description": "",
+       "latitude": 0,
+       "longitude": 0
+      },
+      "distanceText": "Москва",
+      "isPromoted": false,
+      "deliveryAvailable": true,
+      "paymentAvailable": false,
+      "branding": null,
+      "salaryText": ""
+     }
+    }
+   ],
+   "pageInfo": {
+    "cursor": "{\"page\":1,\"totalProductsCount\":120,\"dateUpdatedTo\":1796347163}",
+    "hasNextPage": true
+   }
+  }
+ }
+}

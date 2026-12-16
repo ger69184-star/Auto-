@@ -39,7 +39,7 @@ DEFAULT_SPEED_PROFILE = "balanced"
 
 # v4.3: 👁️ ИИ-зрение — пресеты подключения (OpenAI-совместимый API или локальная Ollama)
 VISION_PRESETS = {
-    "ollama": {"label": "Ollama на этом ПК (бесплатно, офлайн)", "base_url": "http://localhost:11434", "model": "qwen3-vl:8b"},
+    "ollama": {"label": "Ollama на этом ПК (бесплатно, офлайн)", "base_url": "http://localhost:11434", "model": "auto-hunter"},
     "proxyapi": {"label": "ProxyAPI.ru (оплата в рублях)", "base_url": "https://api.proxyapi.ru/openai/v1", "model": "gpt-4.1-mini"},
     "openrouter": {"label": "OpenRouter", "base_url": "https://openrouter.ai/api/v1", "model": "google/gemini-2.5-flash"},
     "custom": {"label": "Свой OpenAI-совместимый сервер", "base_url": "", "model": ""},
@@ -150,6 +150,11 @@ def defaults() -> dict:
         "blind_max_price": BLIND_HUNT_MAX_PRICE,
         "blind_vision_limit": 8,
         "blind_interval_min": 30,
+        # v5.6 🎯 Авто-Охотник: свой ИИ ищет цену, бренд и похожие вещи в интернете; слепая охота и по Юле
+        "hunt_ai_web": True,
+        "hunter_model_sig": "",
+        "blind_youla": True,
+        "youla_api": True,  # поиск Юлы через её JSON-API (выкл. — только старый HTML-путь)
     }
 
 
@@ -272,6 +277,10 @@ def _normalize(s: dict) -> dict:
     s["blind_max_price"] = max(500, min(100_000, _to_int(s.get("blind_max_price"), BLIND_HUNT_MAX_PRICE)))
     s["blind_vision_limit"] = max(1, min(20, _to_int(s.get("blind_vision_limit"), 8)))
     s["blind_interval_min"] = max(10, min(720, _to_int(s.get("blind_interval_min"), 30)))
+    s["hunt_ai_web"] = _to_bool(s.get("hunt_ai_web", True))
+    s["blind_youla"] = _to_bool(s.get("blind_youla", True))
+    s["youla_api"] = _to_bool(s.get("youla_api", True))
+    s["hunter_model_sig"] = str(s.get("hunter_model_sig") or "")[:40]
 
     mode = str(s.get("engine_mode") or "auto").lower()
     if mode not in ("auto", "browser", "http"):
@@ -387,6 +396,7 @@ def save_settings(data: dict) -> dict:
         "vision_ai_key", "vision_ai_auto", "vision_ai_photos", "vision_ai_second_pass", "vision_ai_hide",
         "price_drop_pct", "price_drop_tg", "price_drop_top_hours", "sniper_peak_mode",
         "blind_hunt_enabled", "blind_queries", "blind_max_price", "blind_vision_limit", "blind_interval_min",
+        "hunt_ai_web", "hunter_model_sig", "blind_youla", "youla_api",
         "cred_enabled", "min_photos", "cred_min_score",
         *HUNTER_DEFAULTS.keys(),
     )

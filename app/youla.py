@@ -11,9 +11,11 @@
 """
 from __future__ import annotations
 
+import datetime as _dt
 import json
 import logging
 import re
+import time
 from collections.abc import Callable
 from typing import Optional
 from urllib.parse import quote, urljoin, urlparse
@@ -130,6 +132,422 @@ def category_paths_for(item_type: str) -> list[str]:
     return ["muzhskaya-odezhda", "muzhskaya-odezhda/obuv"]
 
 
+# ───────────────────────── v5.6: JSON-API Юлы (GraphQL-поиск + карточка) ─────────────────────────
+# Сайт Юлы стал SPA: в HTML выдачи нет ни ссылок на товары, ни встроенного состояния — поэтому «Юла не находила
+# вообще ничего». Сам сайт берёт выдачу из GraphQL api-gw.youla.ru (анонимно, без входа), карточку — из
+# api.youla.ru/api/v1/product/{id}. Цены в API — целые КОПЕЙКИ. HTML-путь остаётся запасным.
+GRAPHQL_URL = "https://api-gw.youla.ru/graphql"
+CARD_API_URL = "https://api.youla.ru/api/v1/product/{id}"
+API_HEADERS = {"Origin": YOULA_BASE, "x-app-id": "web/3", "appId": "web/3", "Accept-Language": "ru-RU,ru;q=0.9"}
+# id городов Юлы (24 hex). Остальные — через geo-поиск сайта (кэш в памяти), при неудаче — вся Россия
+# + фильтр по городу из ссылки объявления
+CITY_IDS = {"moskva": "576d0612d53f3d80945f8b5d", "sankt-peterburg": "576d0612d53f3d80945f8b5e"}
+GEO_SEARCH_URL = YOULA_BASE + "/web-api/geo/search?query={q}"
+_CITY_CACHE: dict[str, str] = {}
+SKIP_TYPENAMES = {"LocationLabelPlacementItem", "AdvertItem"}
+FREE_PRICE_MARKERS = ("бесплатно", "даром", "договорн", "обмен")
+_HEX24 = re.compile(r"[0-9a-f]{24}")
+API_MAX_PAGES = 4  # страниц ленты (по ~30 объявлений) на запрос
+# какие фильтры понимает GraphQL: 0 — цена+категории, 1 — только цена, 2 — без фильтров (всё отсекаем сами).
+# Запоминаем рабочий уровень на сессию, чтобы не повторять отвергнутый запрос в каждом скане.
+_ATTR_LEVEL = {"level": 0}
+
+SEARCH_GRAPHQL_QUERY = """
+query catalogProductsBoard($sort: Sort, $attributes: [AttributeItem!], $location: LocationInput, $cursor: Cursor!, $search: String, $datePublished: DateInput) {
+  feed(input: {sort: $sort, attributes: $attributes, location: $location, search: $search, datePublished: $datePublished}, after: $cursor) {
+    items {
+      __typename
+      ... on ProductItem { product { ...P } }
+      ... on PromotedProductItem { product: productPromoted { ...P } }
+    }
+    pageInfo { cursor hasNextPage }
+  }
+}
+fragment P on Product {
+  id
+  categoryId: category
+  subcategoryId: subcategory
+  price { origPrice { price } realPrice { price } realPriceText discount }
+  url
+  images { id num url }
+  name
+  location { cityName city addressText description }
+  distanceText
+  isPromoted
+  deliveryAvailable
+  paymentAvailable
+}
+"""
+
+
+def kop_to_rub(v) -> int | None:
+    """Копейки API → рубли; 0/мусор → None («цена не указана»)."""
+    try:
+        k = int(v)
+    except (TypeError, ValueError):
+        return None
+    return int(round(k / 100)) if k > 0 else None
+
+
+def _is_free_text(text: str) -> bool:
+    low = (text or "").lower()
+    return any(m in low for m in FREE_PRICE_MARKERS)
+
+
+def graphql_attributes(min_price: int | None, max_price: int | None, level: int) -> list[dict]:
+    if level >= 2:
+        return []
+    eff_min = max(300, int(min_price)) if min_price else 300
+    attrs: list[dict] = [{"slug": "price", "value": None, "from": eff_min * 100,
+                          "to": int(max_price) * 100 if max_price and int(max_price) > 0 else None}]
+    if level == 0:
+        attrs.append({"slug": "categories", "value": sorted(WARDROBE_CATS), "from": None, "to": None})
+    return attrs
+
+
+def build_graphql_body(query: str, city_id: str = "", cursor: str = "", min_price: int | None = None,
+                       max_price: int | None = None, level: int = 0) -> dict:
+    location = {"city": city_id, "distanceMax": None, "latitude": None, "longitude": None} if city_id else None
+    return {
+        "operationName": "catalogProductsBoard",
+        "variables": {"sort": "DATE_PUBLISHED_DESC", "attributes": graphql_attributes(min_price, max_price, level),
+                      "location": location, "cursor": cursor or "", "search": (query or "").strip(),
+                      "datePublished": None},
+        "query": SEARCH_GRAPHQL_QUERY,
+    }
+
+
+def _wardrobe_path(url: str) -> dict | None:
+    """Ссылка объявления → {city, cat, sub, id}, только для одежды/обуви (без сумок, часов, косметики)."""
+    info = parse_item_path(url or "")
+    if not info or info["cat"] not in WARDROBE_CATS:
+        return None
+    if (info.get("sub") or "") in NON_WARDROBE_SUBCATS:
+        return None
+    return info
+
+
+def product_to_item(p: dict, city_slug: str = "") -> dict | None:
+    """Товар из GraphQL-ленты → карточка сканера (до enrich). None — не одежда/обувь, чужой город или битые данные."""
+    if not isinstance(p, dict):
+        return None
+    pid = str(p.get("id") or "")
+    url = str(p.get("url") or "")
+    if not _HEX24.fullmatch(pid) or not url:
+        return None
+    info = _wardrobe_path(url)
+    if info is None:
+        return None
+    if city_slug and city_slug != "all" and info["city"] != city_slug:
+        return None
+    pr = p.get("price") or {}
+    real = kop_to_rub(((pr.get("realPrice") or {}).get("price")))
+    orig = kop_to_rub(((pr.get("origPrice") or {}).get("price")))
+    price = None if _is_free_text(str(pr.get("realPriceText") or "")) else (real or orig)
+    images = []
+    for im in sorted((x for x in (p.get("images") or []) if isinstance(x, dict)), key=lambda x: x.get("num") or 0):
+        u = upgrade_image(str(im.get("url") or ""))
+        if u and u not in images:
+            images.append(u)
+    loc = p.get("location") or {}
+    city_name = str(loc.get("cityName") or loc.get("description") or "") if isinstance(loc, dict) else ""
+    return {
+        "source": SITE,
+        "external_id": pid,
+        "title": str(p.get("name") or "").strip(),
+        "description": "",
+        "params": "",
+        "price": price,
+        "orig_price": orig if (price and orig and orig > price) else None,
+        "url": urljoin(YOULA_BASE, url).split("?")[0],
+        "image_url": images[0] if images else "",
+        "images": images[:12],
+        "location": city_name or CITY_LABELS.get(info["city"], ""),
+        "seller": "",
+        "seller_rating": "",
+        "has_delivery": bool(p.get("deliveryAvailable")),
+        "posted_at": "",
+        "image_hash": "",
+        "deal_type": "fixed",
+        "bids": 0,
+        "category_hint": _category_hint(info["cat"], info.get("sub")),
+    }
+
+
+def parse_graphql_feed(data, city_slug: str = "") -> dict:
+    """
+    Ответ catalogProductsBoard → {items, raw, cursor, has_next, empty, error}. raw — сколько товаров было в ленте
+    до отсева не-одежды. error — текст GraphQL-ошибки (схема не приняла запрос/фильтры).
+    """
+    out = {"items": [], "raw": 0, "cursor": "", "has_next": False, "empty": False, "error": ""}
+    if not isinstance(data, dict):
+        out["error"] = "пустой ответ"
+        return out
+    feed = ((data.get("data") or {}).get("feed")) if isinstance(data.get("data"), dict) else None
+    if not isinstance(feed, dict):
+        errs = data.get("errors") or []
+        msg = "; ".join(str((e or {}).get("message") or e)[:120] for e in errs[:2]) if isinstance(errs, list) else str(errs)
+        out["error"] = msg or "нет ленты в ответе"
+        return out
+    seen: set[str] = set()
+    for it in feed.get("items") or []:
+        if not isinstance(it, dict):
+            continue
+        tn = it.get("__typename") or ""
+        if tn == "EmptyResultItem":
+            out["empty"] = True
+            continue
+        if tn in SKIP_TYPENAMES or "product" not in it:
+            continue
+        p = it.get("product") or {}
+        pid = str(p.get("id") or "")
+        if not _HEX24.fullmatch(pid) or pid in seen:
+            continue
+        seen.add(pid)
+        out["raw"] += 1
+        item = product_to_item(p, city_slug)
+        if item and item["title"]:
+            out["items"].append(item)
+    pi = feed.get("pageInfo") or {}
+    out["cursor"] = str(pi.get("cursor") or "")
+    out["has_next"] = bool(pi.get("hasNextPage")) and bool(out["cursor"])
+    return out
+
+
+def city_id_for(region: str) -> str:
+    """Slug города Юлы → id (24 hex) или '' (вся Россия / не удалось узнать)."""
+    slug = youla_region(region)
+    if slug == "all":
+        return ""
+    if slug in CITY_IDS:
+        return CITY_IDS[slug]
+    if slug in _CITY_CACHE:
+        return _CITY_CACHE[slug]
+    cid = ""
+    name = CITY_LABELS.get(slug, "")
+    if name:
+        try:
+            res = fetcher.market_request_json(SITE, GEO_SEARCH_URL.format(q=quote(name)), referer=YOULA_BASE + "/",
+                                              timeout=10, extra_headers=API_HEADERS)
+            rows = res if isinstance(res, list) else ((res or {}).get("data") if isinstance(res, dict) else None) or []
+            for row in rows:
+                if isinstance(row, dict) and _HEX24.fullmatch(str(row.get("id") or "")):
+                    if str(row.get("name") or "").lower().startswith(name.lower()[:5]) or not cid:
+                        cid = str(row["id"])
+                        if str(row.get("name") or "").lower() == name.lower():
+                            break
+        except Exception as e:  # noqa: BLE001
+            log.info("Юла: не нашли id города %s: %s", name, e)
+    _CITY_CACHE[slug] = cid
+    return cid
+
+
+def _search_plan(queries: list[str], pages: int) -> list[tuple[str, int]]:
+    """[(запрос, сколько страниц ленты)] — первые запросы на всю глубину, остальные по 2 стр."""
+    qs = [q.strip() for q in queries if q is not None]
+    qs = list(dict.fromkeys(qs)) or [""]
+    plan: list[tuple[str, int]] = []
+    total = 0
+    for i, q in enumerate(qs):
+        per_q = pages if (i == 0 or len(qs) <= 2) else min(pages, 2)
+        plan.append((q, per_q))
+        total += per_q
+        if total >= MAX_URLS:
+            break
+    return plan
+
+
+def api_search(
+    queries: list[str],
+    region: str = "all",
+    pages: int = 1,
+    min_price: int | None = None,
+    max_price: int | None = None,
+    on_progress: Callable[[int, int, str], None] | None = None,
+) -> dict:
+    """
+    Поиск через GraphQL. → {items, raw, pages_ok, pages_total, warnings, failed}. failed=True — API недоступно
+    с самого начала (антибот/сеть/смена схемы): вызывающий уходит на HTML-путь.
+    """
+    t0 = time.time()
+    pages = max(1, min(API_MAX_PAGES, int(pages or 1)))
+    plan = _search_plan(queries, pages)
+    total = sum(n for _, n in plan)
+    slug = youla_region(region)
+    cid = city_id_for(region)
+    filter_city = slug if (slug != "all" and not cid) else ""
+    items: list[dict] = []
+    warnings: list[str] = []
+    raw = ok = done = 0
+    failed = False
+    for q, n in plan:
+        cursor = ""
+        label = q or "новинки одежды"
+        for pg in range(1, n + 1):
+            if fetcher.time_left() < 8:
+                warnings.append("Юла: остановились по общему лимиту времени скана")
+                break
+            res = None
+            while True:
+                level = _ATTR_LEVEL["level"]
+                body = build_graphql_body(q, cid, cursor, min_price, max_price, level)
+                try:
+                    data = fetcher.market_request_json(SITE, GRAPHQL_URL, body, referer=YOULA_BASE + "/",
+                                                       timeout=15, extra_headers=API_HEADERS)
+                except BlockedError as e:
+                    warnings.append(f"Юла API: {e}")
+                    failed = failed or ok == 0
+                    res = None
+                    break
+                except ValueError as e:
+                    warnings.append(f"Юла API: {e}")
+                    failed = failed or ok == 0
+                    res = None
+                    break
+                res = parse_graphql_feed(data, filter_city)
+                if res["error"] and level < 2:
+                    log.info("Юла GraphQL отверг фильтры (уровень %s): %s", level, res["error"])
+                    _ATTR_LEVEL["level"] = level + 1
+                    continue
+                break
+            done += 1
+            if on_progress:
+                try:
+                    on_progress(done, total, f"Юла: {label} (стр. {pg})")
+                except Exception:  # noqa: BLE001
+                    pass
+            if res is None:
+                break
+            if res["error"]:
+                warnings.append(f"Юла API: {res['error']}")
+                failed = failed or ok == 0
+                break
+            ok += 1
+            raw += res["raw"]
+            # цена фильтруется и на клиенте: на уровне 2 (без фильтров) API отдаёт всё подряд
+            items.extend(x for x in res["items"] if _price_ok(x.get("price"), min_price, max_price))
+            if res["empty"] or not res["has_next"]:
+                break
+            cursor = res["cursor"]
+        if failed and ok == 0:
+            break
+    if cid == "" and slug != "all":
+        warnings.append(f"Юла: id города «{CITY_LABELS.get(slug, slug)}» не найден — ищем по России и оставляем только этот город")
+    return {"items": items, "raw": raw, "pages_ok": ok, "pages_total": done, "warnings": warnings,
+            "failed": failed and ok == 0, "elapsed_sec": round(time.time() - t0, 1)}
+
+
+def _price_ok(price, min_price: int | None, max_price: int | None) -> bool:
+    if price is None:
+        return True  # «бесплатно/договорная» отсеет общий фильтр мусора с понятной причиной
+    if min_price and price < int(min_price):
+        return False
+    return not (max_price and int(max_price) > 0 and price > int(max_price))
+
+
+def card_to_item(data: dict, url: str = "") -> dict | None:
+    """Ответ api/v1/product/{id} → полная карточка (фото, описание, состояние, продавец, доставка) до enrich."""
+    d = data.get("data") if isinstance(data, dict) and isinstance(data.get("data"), dict) else data
+    if not isinstance(d, dict) or not d.get("name"):
+        return None
+    pid = str(d.get("id") or "")
+    if d.get("is_deleted") or d.get("is_blocked") or d.get("is_sold") or d.get("is_archived"):
+        return None
+    base = kop_to_rub(d.get("price"))
+    disc = kop_to_rub(d.get("discounted_price"))
+    try:
+        disc_pct = int(d.get("discount") or 0)
+    except (TypeError, ValueError):
+        disc_pct = 0
+    price = disc if (disc and base and 0 < disc_pct < 100 and disc < base) else base
+    if _is_free_text(str(d.get("price_text") or "")):
+        price = None
+    images: list[str] = []
+    for im in d.get("images") or []:
+        u = upgrade_image(str((im or {}).get("url") or "")) if isinstance(im, dict) else ""
+        if u and u not in images:
+            images.append(u)
+    attrs: dict[str, str] = {}
+    for a in d.get("attributes") or []:
+        if not isinstance(a, dict) or a.get("slug") in ("category", "subcategory"):
+            continue
+        vals = [str((v or {}).get("value") or "") for v in (a.get("values") or []) if isinstance(v, dict)]
+        vals = [v for v in vals if v]
+        if vals:
+            attrs[str(a.get("slug"))] = ", ".join(vals)
+    size = next((v for k, v in attrs.items() if "razmer" in k or "size" in k), "")
+    cond = attrs.get("sostojanie_general") or next((v for k, v in attrs.items() if "sostojanie" in k), "")
+    brand = next((v for k, v in attrs.items() if "brend" in k or "brand" in k), "")
+    params = " · ".join(x for x in (size, cond, brand) if x)
+    _o = d.get("owner")
+    owner: dict = _o if isinstance(_o, dict) else {}
+    deliv = [x for x in (d.get("delivery") or []) if isinstance(x, dict)]
+    has_delivery = bool(d.get("delivery_available")) or any(str(x.get("type") or "") != "self_pickup" for x in deliv)
+    _l = d.get("location")
+    loc: dict = _l if isinstance(_l, dict) else {}
+    path = str(d.get("url") or "")
+    info = parse_item_path(path) or parse_item_path(url) or {}
+    item = {
+        "source": SITE,
+        "external_id": pid or (info.get("id") or url),
+        "title": str(d.get("name") or "").strip(),
+        "description": str(d.get("description") or ""),
+        "params": params,
+        "price": price,
+        "orig_price": base if (price and base and base > price) else None,
+        "url": urljoin(YOULA_BASE, path).split("?")[0] if path else url.split("?", maxsplit=1)[0],
+        "image_url": images[0] if images else "",
+        "images": images[:12],
+        "location": str(loc.get("description") or "") or CITY_LABELS.get(info.get("city") or "", ""),
+        "seller": str(owner.get("name") or ""),
+        "seller_rating": str(owner.get("rating_mark") or "") if owner.get("rating_mark_cnt") else "",
+        "seller_is_shop": bool(owner.get("is_shop")) or str(owner.get("type") or "person") not in ("person", ""),
+        "has_delivery": has_delivery,
+        "posted_at": _epoch_text(d.get("date_published")),
+        "image_hash": "",
+        "deal_type": "fixed",
+        "bids": 0,
+        "size": size.upper() if size and len(size) <= 8 else "",
+        "category_hint": _category_hint(info.get("cat") or "", info.get("sub")),
+    }
+    if owner.get("id"):
+        item["seller_id"] = str(owner.get("id"))
+    for src, dst in (("rating_mark_cnt", "seller_reviews"), ("prods_active_cnt", "seller_active_ads")):
+        try:
+            if owner.get(src) is not None:
+                item[dst] = int(owner[src])
+        except (TypeError, ValueError):
+            pass
+    try:
+        reg = int(owner.get("date_registered") or 0)
+        if reg > 0:
+            item["seller_since"] = _dt.datetime.fromtimestamp(reg, _dt.timezone.utc).strftime("%Y-%m")
+    except (OverflowError, OSError, ValueError, TypeError):
+        pass
+    return item
+
+
+def _epoch_text(v) -> str:
+    try:
+        ts = int(v or 0)
+    except (TypeError, ValueError):
+        return ""
+    if ts <= 0:
+        return ""
+    try:
+        return _dt.datetime.fromtimestamp(ts).strftime("%d.%m.%Y %H:%M")
+    except (OverflowError, OSError, ValueError):
+        return ""
+
+
+def item_id_from_url(url: str) -> str:
+    info = parse_item_path(url or "")
+    if info:
+        return info["id"]
+    m = re.search(r"(?:/p|[-/])([0-9a-f]{24})(?:[/?#]|$)", url or "")
+    return m.group(1) if m else ""
+
+
 def parse_item_path(url: str) -> Optional[dict]:
     try:
         path = urlparse(urljoin(YOULA_BASE, url)).path
@@ -144,7 +562,7 @@ def parse_item_path(url: str) -> Optional[dict]:
 def _category_hint(cat: str, sub: str | None) -> Optional[str]:
     if cat not in WARDROBE_CATS:
         return None
-    if sub in FOOTWEAR_SUBCATS:
+    if sub in FOOTWEAR_SUBCATS or "obuv" in (sub or "") or "krossovk" in (sub or ""):
         return "footwear"
     return None
 
@@ -404,7 +822,18 @@ def scan_youla(
             break
     urls_plan = urls_plan[:MAX_URLS]
 
-    cards, warnings, blocked, engine, fetch_metrics = _fetch_pages(urls_plan, engine_mode, on_progress)
+    # v5.6: сначала JSON-API (GraphQL) — HTML выдачи Юлы теперь пустая SPA-оболочка
+    api = api_search(qs, region, pages, min_price, max_price, on_progress) if cfg.get("youla_api", True) else None
+    if api is not None and not api["failed"]:
+        cards, warnings, blocked, engine = api["items"], api["warnings"], False, "api"
+        from app.avito import _classic_metrics  # локальный импорт: avito тяжёлый и сам импортирует площадки
+
+        fetch_metrics = _classic_metrics(api["pages_total"], api["pages_ok"], 0, 0, time.time() - api["elapsed_sec"])
+        urls_plan = [(f"{GRAPHQL_URL}#{q or 'новинки'}", q) for q, _n in _search_plan(qs, pages)]
+    else:
+        cards, warnings, blocked, engine, fetch_metrics = _fetch_pages(urls_plan, engine_mode, on_progress)
+        if api is not None:
+            warnings = api["warnings"][:2] + ["Юла: API недоступно — пробуем HTML-страницы"] + warnings
     deduped = dedup_by_id(cards)
     clean, junk = enrich_and_filter(
         deduped,
@@ -525,7 +954,24 @@ def parse_item_html(html: str, url: str) -> Optional[dict]:
 
 
 def fetch_youla_item(url: str) -> Optional[dict]:
-    """Загружает карточку Юлы целиком: все фото 720px, описание, размер/состояние/бренд, продавца и доставку."""
+    """Загружает карточку Юлы целиком: все фото, описание, размер/состояние/бренд, продавца и доставку."""
+    # v5.6: сначала JSON-API карточки (HTML страницы — SPA без данных), при неудаче — старый HTML-путь
+    pid = item_id_from_url(url)
+    if pid:
+        try:
+            data = fetcher.market_request_json(SITE, CARD_API_URL.format(id=pid), referer=YOULA_BASE + "/",
+                                               timeout=15, extra_headers=API_HEADERS)
+            if data is None:
+                return None  # 404 — объявление удалено
+            item = card_to_item(data, url) if isinstance(data, dict) else None
+            if item is not None:
+                return enrich_item(item)
+            if isinstance(data, dict) and isinstance(data.get("data"), dict):
+                return None  # продано/снято/заблокировано
+        except (BlockedError, ValueError) as e:
+            log.info("Юла API карточки %s: %s — пробуем HTML", pid, e)
+        except Exception as e:  # noqa: BLE001
+            log.info("Юла API карточки %s: %s", pid, e)
     html = ""
     try:
         resp = fetcher.market_get(SITE, url, referer=YOULA_BASE + "/", ok_markers=OK_MARKERS)

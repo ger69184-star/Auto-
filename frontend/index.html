@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Auto-Avito 5.5.1 — Avito · Юла · Мешок · комбайн ресейлера</title>
+  <title>Auto-Avito 5.6.0 — Avito · Юла · Мешок · комбайн ресейлера</title>
   <meta name="description" content="Auto-Avito — локальный комбайн ресейлера: поиск, оценка подлинности и расчёт маржи брендовых вещей на Avito, Юле и Мешке" />
   <meta name="theme-color" content="#0a0d14" />
   <meta name="color-scheme" content="dark light" />
@@ -25,7 +25,7 @@
         <div class="brand-left">
           <div class="logo-mark">A</div>
           <div class="logo-texts">
-            <div class="logo-title">Auto-Avito <span class="ver-tag">5.5.1</span></div>
+            <div class="logo-title">Auto-Avito <span class="ver-tag">5.6.0</span></div>
             <div class="logo-sub">Avito · Юла · Мешок</div>
           </div>
         </div>
@@ -123,7 +123,16 @@
               <span class="preset-label">Охота:</span>
               <button type="button" class="chip chip-run chip-archlux" id="archlux-scan-btn" title="Скан строго по пулу из 21 бренда (Rick Owens, DRKSHDW, Raf Simons, Margiela, MM6, Balenciaga, Vetements, Undercover, Number (N)ine, Yohji Yamamoto, CDG, Stone Island, C.P. Company, Arc'teryx, Acne Studios, Our Legacy, Martine Rose, ERD, Lanvin, Givenchy, Marcelo Burlon) — по 4 бренда за скан по кругу + 2 «народных» запроса («кофта с компасом», «кроссовки таби», «худи с крыльями»…), даже если «народные» запросы выключены в Настройках. Поле запроса не используется">💎 Архив и Люкс — сканировать пул</button>
               <button type="button" class="chip chip-run chip-blind" id="blind-scan-btn" title="Широкие запросы без бренда («худи оверсайз плотное», «джинсы клеш черные», «кроссовки массивные», «куртка мембрана»), Avito «сначала новые», до 6000 ₽. Вещи без бренда с 2+ фото смотрит vision-модель (Настройки → 👁️ ИИ-зрение): «ДА» — в ленту с бейджем «👁 Находка ИИ»">👁 Слепая охота (ИИ-зрение)</button>
+              <button type="button" class="chip chip-run chip-lookup" id="lookup-toggle-btn" aria-expanded="false" aria-controls="lookup-panel" title="🎯 ИИ-охотник пробивает бренд или вещь: розничная цена и цены б/у в интернете, пара строк о бренде, похожие лоты в вашей базе">🔎 Пробить цену (интернет)</button>
               <span class="muted" id="archlux-hint"></span>
+            </div>
+            <div class="lookup-panel hidden" id="lookup-panel">
+              <form class="lookup-row" id="lookup-form" autocomplete="off">
+                <label class="sr-only" for="lookup-q">Бренд и вещь</label>
+                <input id="lookup-q" type="text" list="brands-datalist" maxlength="120" placeholder="Например: Stone Island куртка soft shell" />
+                <button type="submit" class="btn sm primary" id="lookup-btn">🔎 Пробить</button>
+              </form>
+              <div class="lookup-result muted" id="lookup-result" aria-live="polite">Цены ищутся в интернете (DuckDuckGo / Bing) и в вашей базе лотов. Ключи и регистрация не нужны</div>
             </div>
 
             <div class="source-bar" id="source-pills">
@@ -674,6 +683,20 @@
                 </div>
               </div>
               <label class="check-card">
+                <input type="checkbox" id="set-hunt-web" />
+                <div>
+                  <div class="check-title">🌐 ИИ-охотник ищет в интернете: бренд, розничную цену, цены б/у и похожие вещи</div>
+                  <div class="muted">Каждую находку слепой охоты и кнопку «🎯 ИИ-охотник» в карточке лота проверяет поиск DuckDuckGo/Bing (без ключей) + похожие лоты вашей базы → «брать / смотреть / мимо» и цена перепродажи. Уходит только текст запроса (бренд + вещь), фото остаются на ПК</div>
+                </div>
+              </label>
+              <label class="check-card">
+                <input type="checkbox" id="set-blind-youla" />
+                <div>
+                  <div class="check-title">👁 Слепая охота и по Юле</div>
+                  <div class="muted">Кроме Avito те же запросы «сначала новые» ищутся на Юле (если она включена в площадках)</div>
+                </div>
+              </label>
+              <label class="check-card">
                 <input type="checkbox" id="set-price-cap" />
                 <div>
                   <div class="check-title">🎯 Умный потолок цены в запросе</div>
@@ -838,7 +861,7 @@
                 <div class="ollama-head">
                   <div>
                     <div class="check-title">📥 Модель для 👁 Слепой охоты и ИИ-зрения — скачать в один клик</div>
-                    <div class="muted">Бесплатно и офлайн: модель работает в Ollama прямо на этом ПК, фото никуда не уходят. Скачивается один раз (3–6 ГБ), прерванное скачивание продолжается с того же места. После скачивания ИИ-зрение включится само</div>
+                    <div class="muted">Бесплатно и офлайн: модель работает в Ollama прямо на этом ПК, фото никуда не уходят. Скачивается один раз (свой «🎯 Авто-Охотник» — всего ~1,9 ГБ, большие модели — 3–6 ГБ), прерванное скачивание продолжается с того же места. После скачивания ИИ-зрение включится само</div>
                   </div>
                   <button type="button" class="btn sm" id="ollama-refresh-btn" title="Обновить статус" aria-label="Обновить статус Ollama">🔄</button>
                 </div>
@@ -894,7 +917,7 @@
                 </div>
                 <div class="field">
                   <label for="set-vai-model">Модель</label>
-                  <input id="set-vai-model" type="text" placeholder="qwen3-vl:8b / gpt-4.1-mini" />
+                  <input id="set-vai-model" type="text" placeholder="auto-hunter / qwen3-vl:8b / gpt-4.1-mini" />
                 </div>
               </div>
               <div class="form-grid-2">

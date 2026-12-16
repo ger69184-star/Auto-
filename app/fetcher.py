@@ -591,3 +591,72 @@ def market_get(
             headers=dict(resp.headers),
         )
     raise BlockedError(f"Все прокси недоступны ({last_err})", status_code=0)
+
+
+def market_request_json(
+    site: str,
+    url: str,
+    payload: dict | None = None,
+    referer: str | None = None,
+    timeout: int = 15,
+    extra_headers: dict | None = None,
+) -> object:
+    """
+    v5.6: JSON-API площадки (Юла: GraphQL-поиск и карточка) через ту же Chrome-TLS сессию и прокси, что market_get.
+    payload=None → GET, иначе POST JSON. Возвращает разобранный JSON. BlockedError — антибот/лимит/сеть,
+    ValueError — ответ не JSON (HTML-заглушка или смена API).
+    """
+    cfg = settings.load_settings()
+    left = time_left()
+    if left != float("inf"):
+        timeout = int(max(5, min(timeout, left - 3)))
+    pool = ProxyPool(cfg.get("proxies") or [])
+    retries = max(1, len(pool.available())) if pool else 1
+    last_err: Exception | None = None
+    for _ in range(retries):
+        sess = _market_session(site)
+        proxy = pool.next()
+        proxies = {"http": proxy, "https": proxy} if proxy else None
+        headers = chrome_headers(referer=referer, user_agent=USER_AGENT)
+        headers.update({"Accept": "application/json, text/plain, */*", "Sec-Fetch-Mode": "cors",
+                        "Sec-Fetch-Dest": "empty", "Sec-Fetch-Site": "same-site"})
+        headers.pop("Upgrade-Insecure-Requests", None)
+        headers.pop("Sec-Fetch-User", None)
+        if payload is not None:
+            headers["Content-Type"] = "application/json"
+        if extra_headers:
+            headers.update(extra_headers)
+        try:
+            with limiter(site).slot():
+                if payload is None:
+                    resp = sess.get(url, headers=headers, proxies=proxies, timeout=timeout)
+                else:
+                    resp = sess.post(url, headers=headers, proxies=proxies, timeout=timeout,
+                                     data=json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+        except Exception as e:  # noqa: BLE001
+            last_err = e
+            if proxy:
+                pool.mark_dead(proxy)
+                continue
+            with _MARKET_LOCK:
+                _MARKET_SESSIONS.pop(_market_key(site), None)
+            raise BlockedError(f"Ошибка соединения с {urlparse(url).netloc}: {e}", status_code=0) from e
+        code = int(resp.status_code)
+        text = resp.text or ""
+        is_json = text.lstrip()[:1] in ("{", "[")
+        if code in (401, 403, 429, 439, 503) or (code == 200 and not is_json and looks_hard_blocked(text)):
+            if proxy:
+                pool.mark_dead(proxy)
+                continue
+            with _MARKET_LOCK:
+                _MARKET_SESSIONS.pop(_market_key(site), None)
+            raise BlockedError(f"{site}: API отказал (HTTP {code})", status_code=code if code != 200 else 429)
+        if code == 404:
+            return None
+        if code >= 400:
+            raise ValueError(f"{site}: API ответил HTTP {code}: {text[:160]}")
+        try:
+            return json.loads(text)
+        except ValueError as e:
+            raise ValueError(f"{site}: API вернул не JSON ({text[:80]!r})") from e
+    raise BlockedError(f"Все прокси недоступны ({last_err})", status_code=0)

@@ -22,6 +22,7 @@ from app.matcher import (
     detect_nuances,
     detect_seller_type,
     extract_size,
+    fuzzy_brand,
     infer_brand_from_query,
     is_junk_listing,
     kw_in,
@@ -180,6 +181,11 @@ def enrich_item(item: dict, query: str = "") -> dict:
     # v4.1: «похоже на Armani, Versace» / «в стиле Stone Island» в описании — сравнение, а не бренд вещи
     brand_txt = f"{title} {strip_comparison_mentions(desc)} {params}"
     brand = detect_brand(brand_txt) or infer_brand_from_query(brand_txt, query)
+    if not brand:
+        # v5.6 🔤 бренд с опечаткой в заголовке («Stone Islend», «Moncller») — такую вещь видят немногие
+        fb = fuzzy_brand(title)
+        if fb:
+            brand, item["brand_typo"] = fb[0], fb[1]
     # Ищем конкретный бренд, а в заголовке нет слова «куртка» (например «Raf Simons Archive SS04») —
     # не выбрасываем вещь как 'other'!
     if cat == "other" and brand:

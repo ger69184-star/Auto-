@@ -18,7 +18,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from app import __version__, blacklist, db, fetcher, guest_engine, hunter, ollama_setup, photo_match, scheduler, settings, telegram, vision, vision_ai, vision_local
+from app import __version__, blacklist, db, fetcher, guest_engine, hunt_ai, hunter, ollama_setup, photo_match, scheduler, settings, telegram, vision, vision_ai, vision_local
 from app.avito import unlock_avito_interactive
 from app.config import AVITO_BASE, BRAND_EST_RESALE, SOURCES, known_brands, normalize_sources, source_from_url
 from app.importer import fetch_item_any, import_text
@@ -506,6 +506,49 @@ async def vision_ai_test(payload: dict | None = None):
         if payload and payload.get(k) is not None:
             cfg[k] = payload[k]
     return await asyncio.to_thread(vision_ai.test_connection, cfg)
+
+
+@app.post("/api/listings/{lid}/hunt-ai")
+async def hunt_ai_listing(lid: int):
+    """
+    v5.6 🎯 Авто-Охотник: модель смотрит фото → программа ищет цену (розница и б/у) и бренд в интернете + похожие
+    лоты в базе → модель выносит вердикт «брать / смотреть / мимо» с ценой перепродажи. Без модели — только цифры.
+    """
+    l = db.get_listing(lid, commission_pct=_comm())
+    if not l:
+        raise HTTPException(404, "Лот не найден")
+    cfg = settings.load_settings()
+    try:
+        res = await asyncio.wait_for(asyncio.to_thread(hunt_ai.investigate, l, cfg), timeout=240)
+    except asyncio.TimeoutError:  # noqa: UP041 — на Python 3.10 это другой класс
+        raise HTTPException(504, "ИИ-охотник не уложился в 4 минуты — модель перегружена, попробуйте ещё раз") from None
+    db.save_vision(lid, {"hunt": res})
+    return db.get_listing(lid, commission_pct=_comm())
+
+
+@app.get("/api/listings/{lid}/similar")
+def similar_for_listing(lid: int, limit: int = 12):
+    """v5.6 🧩 Похожие лоты из базы (тот же бренд и вид вещи): где этот лот по цене среди них."""
+    l = db.get_listing(lid, commission_pct=_comm())
+    if not l:
+        raise HTTPException(404, "Лот не найден")
+    rows = db.similar_listings(l.get("brand") or "", l.get("category") or "", l.get("kind") or "", exclude_id=lid,
+                               limit=max(1, min(40, int(limit))))
+    prices = sorted(int(r["price"]) for r in rows if r.get("price"))
+    price = int(l.get("price") or 0)
+    cheaper = sum(1 for p in prices if price and p < price)
+    return {"brand": l.get("brand") or "", "kind": l.get("kind") or "", "items": rows, "n": len(rows),
+            "median": prices[len(prices) // 2] if prices else None, "min": prices[0] if prices else None,
+            "cheaper_than_pct": int(round(100 * (len(prices) - cheaper) / len(prices))) if (prices and price) else None}
+
+
+@app.get("/api/hunt-ai/lookup")
+async def hunt_ai_lookup(q: str = ""):
+    """v5.6 🔎 Пробить цену: бренд/вещь → розница и б/у из интернета, пара строк о бренде, похожие лоты в базе."""
+    res = await asyncio.to_thread(hunt_ai.lookup, q)
+    if not res.get("ok"):
+        raise HTTPException(400, res.get("error") or "Пустой запрос")
+    return res
 
 
 @app.get("/api/vision-ai/ollama")

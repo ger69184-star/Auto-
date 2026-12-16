@@ -495,6 +495,8 @@ class BlindHuntTests(Base):
             return {"items": [a], "raw_found": 1, "junk_filtered": 0, "engine": "http", "blocked": False, "warnings": []}
 
         with patch("app.avito.scan_avito_pipeline", side_effect=fake_pipeline), \
+                patch("app.youla.scan_youla", return_value={"items": [], "raw_found": 0, "warnings": []}), \
+                patch("app.hunt_ai._http", return_value=""), \
                 patch("app.ollama_setup.blind_ready", return_value=(True, "")), \
                 patch("app.vision_ai._download", return_value=[(0, "b64")]), \
                 patch("app.vision_ai.call_model", return_value='{"answer":"ДА","brand":"Arc\'teryx Veilance","confidence":77}'):

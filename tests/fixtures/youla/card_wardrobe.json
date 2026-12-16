@@ -1,0 +1,234 @@
+{
+ "data": {
+  "id": "6a295d93d18c7942350059e4",
+  "name": "Куртка Arc'teryx Beta AR Gore-Tex",
+  "price": 1800000,
+  "price_text": "",
+  "discount": 10,
+  "discounted_price": 1620000,
+  "date_published": 1794618615,
+  "is_published": true,
+  "is_sold": false,
+  "is_deleted": false,
+  "is_blocked": false,
+  "is_archived": false,
+  "category": 15,
+  "subcategory": 1504,
+  "url": "/moskva/muzhskaya-odezhda/verhnyaya-odezhda/kurtka-arcteryx-beta-ar-6a295d93d18c7942350059e4",
+  "short_url": "https://youla.ru/p6a295d93d18c7942350059e4",
+  "images": [
+   {
+    "id": "6a295ca9f3d6b02f40004893",
+    "num": 1,
+    "url": "https://cdn1.youla.io/files/images/orig/6a/29/6a295ca9f3d6b02f40004893-2.jpg",
+    "width": 4032,
+    "height": 3024
+   },
+   {
+    "id": "6a295d239680aadabf0a6ba3",
+    "num": 2,
+    "url": "https://cdn1.youla.io/files/images/orig/6a/29/6a295d239680aadabf0a6ba3-2.jpg",
+    "width": 4031,
+    "height": 3023
+   },
+   {
+    "id": "6a295d22a27606c52d0e913c",
+    "num": 3,
+    "url": "https://cdn1.youla.io/files/images/orig/6a/29/6a295d22a27606c52d0e913c-2.jpg",
+    "width": 3024,
+    "height": 4032
+   },
+   {
+    "id": "6a295d21a1cd1436280a7f67",
+    "num": 4,
+    "url": "https://cdn1.youla.io/files/images/orig/6a/29/6a295d21a1cd1436280a7f67-2.jpg",
+    "width": 3024,
+    "height": 4032
+   },
+   {
+    "id": "6a295ca83ea26cf94707dbe4",
+    "num": 5,
+    "url": "https://cdn1.youla.io/files/images/orig/6a/29/6a295ca83ea26cf94707dbe4-2.jpg",
+    "width": 3024,
+    "height": 4032
+   }
+  ],
+  "location": {
+   "latitude": 55.7558,
+   "longitude": 37.6173,
+   "description": "Москва",
+   "city": "576d0612d53f3d80945f8b5d"
+  },
+  "description": "Оригинал, носил один сезон. Размер M, все бирки на месте.",
+  "views": 213,
+  "favorite_counter": 2,
+  "owner": {
+   "id": "000000000000000000000001",
+   "name": "Продавец",
+   "type": "person",
+   "is_shop": false,
+   "date_registered": 1478649981,
+   "rating_mark": 5,
+   "rating_mark_cnt": 1,
+   "prods_active_cnt": 1,
+   "prods_sold_cnt": 0
+  },
+  "attributes": [
+   {
+    "id": null,
+    "slug": "category",
+    "values": [
+     {
+      "value": "Мужская одежда",
+      "order": 1
+     }
+    ]
+   },
+   {
+    "id": 161121,
+    "slug": "sostojanie_general",
+    "values": [
+     {
+      "id": 166110,
+      "value": "Б/у",
+      "seo_slug": "",
+      "order": 1
+     }
+    ]
+   },
+   {
+    "id": 1,
+    "slug": "muzhskaya_odezhda_razmer",
+    "values": [
+     {
+      "id": 2,
+      "value": "M",
+      "seo_slug": "m",
+      "order": 1
+     }
+    ]
+   },
+   {
+    "id": 3,
+    "slug": "odezhda_brend",
+    "values": [
+     {
+      "id": 4,
+      "value": "Arc'teryx",
+      "seo_slug": "arcteryx",
+      "order": 1
+     }
+    ]
+   }
+  ],
+  "delivery": [
+   {
+    "type": "self_pickup",
+    "name": "Заберу сам у продавца",
+    "mode": 1,
+    "is_default": true,
+    "fields": []
+   },
+   {
+    "type": "bb_courier",
+    "name": "Доставка курьером Boxberry",
+    "mode": 2,
+    "is_default": false,
+    "fields": [
+     {
+      "slug": "bb_height",
+      "value": 21
+     },
+     {
+      "slug": "bb_width",
+      "value": 32
+     },
+     {
+      "slug": "bb_length",
+      "value": 37
+     },
+     {
+      "slug": "weight",
+      "value": 3500
+     }
+    ]
+   },
+   {
+    "type": "bb_pickup",
+    "name": "Доставка в пункт Boxberry",
+    "mode": 3,
+    "is_default": false,
+    "fields": [
+     {
+      "slug": "bb_height",
+      "value": 21
+     },
+     {
+      "slug": "bb_width",
+      "value": 32
+     },
+     {
+      "slug": "bb_length",
+      "value": 37
+     },
+     {
+      "slug": "weight",
+      "value": 3500
+     }
+    ]
+   },
+   {
+    "type": "cdek_courier",
+    "name": "Доставка курьером СДЭК",
+    "mode": 2,
+    "is_default": false,
+    "fields": [
+     {
+      "slug": "bb_height",
+      "value": 21
+     },
+     {
+      "slug": "bb_width",
+      "value": 32
+     },
+     {
+      "slug": "bb_length",
+      "value": 37
+     },
+     {
+      "slug": "weight",
+      "value": 3500
+     }
+    ]
+   },
+   {
+    "type": "cdek_pickup",
+    "name": "Доставка в пункт СДЭК",
+    "mode": 3,
+    "is_default": false,
+    "fields": [
+     {
+      "slug": "bb_height",
+      "value": 21
+     },
+     {
+      "slug": "bb_width",
+      "value": 32
+     },
+     {
+      "slug": "bb_length",
+      "value": 37
+     },
+     {
+      "slug": "weight",
+      "value": 3500
+     }
+    ]
+   }
+  ],
+  "delivery_available": true
+ },
+ "status": 200,
+ "detail": "",
+ "uri": ""
+}

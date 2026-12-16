@@ -794,7 +794,7 @@ def _hydrate_listing_raw(row: sqlite3.Row | dict, commission_pct: float = 7.0, c
         from app import hunter
 
         h = hunter.annotate(d, cfg, trust)
-        for k in ("instant", "floor", "floor_n", "floor_kind", "discount", "total", "ship", "blind"):
+        for k in ("instant", "floor", "floor_n", "floor_kind", "discount", "total", "ship", "blind", "blind_web"):
             if k in stored_h:
                 h[k] = stored_h[k]
         d["hunter"] = h
@@ -1496,6 +1496,44 @@ def market_floor_rows(brand: str, category: str, days: int = 30, limit: int = 12
             (brand, category or "", f"-{int(days)} days", int(limit)),
         ).fetchall()
         return [(int(r["price"]), r["title"] or "", r["k"] or "") for r in rows]
+    finally:
+        conn.close()
+
+
+def similar_listings(brand: str, category: str = "", kind: str = "", exclude_id=None, exclude_key: str = "",
+                     days: int = 60, limit: int = 40) -> list[dict]:
+    """
+    v5.6 🎯: похожие лоты для ИИ-охотника и «Похожих» — тот же бренд и вид вещи (если вида мало — та же категория),
+    без реплик, копий фото, скрытых и проданных, за последние `days` дней. Самые дешёвые первыми.
+    """
+    if not brand:
+        return []
+    conn = _connect()
+    try:
+        base = """
+            SELECT id, source, external_id, url, title, price, kind, category
+            FROM listings
+            WHERE brand = ? AND price > 0 AND dup_of IS NULL
+              AND status NOT IN ('fake', 'skipped', 'sold') AND COALESCE(fake_risk, 0) < 70
+              AND updated_at >= datetime('now', ?)
+        """
+        args: list = [brand, f"-{int(days)} days"]
+        rows: list = []
+        if kind:
+            rows = conn.execute(base + " AND kind = ? ORDER BY price ASC LIMIT ?", (*args, kind, int(limit) + 1)).fetchall()
+        if len(rows) < 3:
+            q, a = base, list(args)
+            if category:
+                q += " AND category = ?"
+                a.append(category)
+            rows = conn.execute(q + " ORDER BY price ASC LIMIT ?", (*a, int(limit) + 1)).fetchall()
+        out = []
+        for r in rows:
+            key = f"{r['source'] or 'avito'}:{r['external_id'] or r['url'] or ''}"
+            if (exclude_id is not None and r["id"] == exclude_id) or (exclude_key and key == exclude_key):
+                continue
+            out.append({k: r[k] for k in ("id", "source", "external_id", "url", "title", "price", "kind", "category")})
+        return out[: int(limit)]
     finally:
         conn.close()
 

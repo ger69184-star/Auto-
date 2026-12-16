@@ -123,7 +123,7 @@ class TestStatus(Base):
         self.assertTrue(st["installed"])
         self.assertEqual(st["version"], "0.40.21")
         self.assertFalse(st["ready"])
-        self.assertIn(st["recommended"], {"qwen3-vl:8b", "qwen3-vl:4b"})
+        self.assertEqual(st["recommended"], "auto-hunter")  # v5.6: свой ИИ рекомендуем всегда
         self.assertTrue(any(m["id"] == "qwen3-vl:8b" for m in st["catalog"]))
 
     def test_status_not_running(self):
@@ -145,9 +145,9 @@ class TestStatus(Base):
             self.assertFalse(ollama_setup.valid_model(bad), bad)
 
     def test_recommended_by_ram(self):
-        self.assertEqual(ollama_setup.recommended_model(8.0), "qwen3-vl:4b")
-        self.assertEqual(ollama_setup.recommended_model(32.0), "qwen3-vl:8b")
-        self.assertEqual(ollama_setup.recommended_model(None), "qwen3-vl:8b")
+        # v5.6: свой «Авто-Охотник» (~1,9 ГБ) подходит любому ПК — рекомендуется всегда
+        for ram in (4.0, 8.0, 32.0, None):
+            self.assertEqual(ollama_setup.recommended_model(ram), "auto-hunter")
 
 
 class TestPull(Base):

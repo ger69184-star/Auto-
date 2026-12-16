@@ -341,6 +341,43 @@ function credBoxHtml(l) {
     <ul class="ai-reasons">${issues.map((i) => `<li class="${sev[i.sev] || ""}">${esc(i.text)}</li>`).join("")}</ul></div>`;
 }
 
+// v5.6 🎯 Авто-Охотник: что нашёл ИИ на фото, в интернете и в базе программы
+function huntBoxHtml(l) {
+  const r = (l.vision || {}).hunt;
+  if (!r) return "";
+  const d = r.decision || {};
+  const look = r.look || {};
+  const web = r.web || {};
+  const comps = r.comps || {};
+  const vcls = { брать: "pos", смотреть: "", мимо: "neg" }[d.verdict] || "";
+  const lines = [];
+  if (look.brand || look.item) {
+    lines.push(`👁 На фото: <b>${esc([look.brand, look.model || look.item].filter(Boolean).join(" · ") || "—")}</b>${look.confidence ? ` (${look.confidence}%)` : ""}${look.tells ? ` — ${esc(look.tells)}` : ""}`);
+  }
+  if (r.info) lines.push(`ℹ️ ${esc(r.info)}`);
+  if (web.retail) lines.push(`🏬 Розница в интернете: <b>~${fmtPrice(web.retail)}</b> (${web.retail_n} цен)`);
+  if (web.resale) lines.push(`♻️ Б/у в интернете: <b>~${fmtPrice(web.resale)}</b> (${web.resale_n} цен)`);
+  if (comps.n) lines.push(`🧩 Похожих в базе: ${comps.n}, медиана <b>${fmtPrice(comps.median)}</b>, от ${fmtPrice(comps.min)}`);
+  if (!web.sources?.length && !r.info && r.brand) lines.push(`<span class="muted">🌐 Интернет не ответил — оценка по базе программы</span>`);
+  const src = (web.sources || []).slice(0, 4).map((s) => {
+    let host = s.url;
+    try { host = new URL(s.url).hostname.replace(/^www\./, ""); } catch (e) { /* оставляем как есть */ }
+    return `<a href="${esc(s.url)}" target="_blank" rel="noopener noreferrer" title="${esc(s.title)}">${esc(host)} · ${fmtPrice(s.price)}</a>`;
+  }).join(" · ");
+  const ex = (comps.examples || []).slice(0, 3).map((x) => `<a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(String(x.title || "").slice(0, 40))} — ${fmtPrice(x.price)}</a>`).join(" · ");
+  return `<div class="hunt-box">
+    <b>🎯 ИИ-охотник: <span class="${vcls}">${esc(d.verdict || "—")}</span></b>
+    ${d.resale ? ` · перепродажа ~<b>${fmtPrice(d.resale)}</b>` : ""}${d.profit != null && d.profit !== 0 ? ` · <span class="${d.profit > 0 ? "pos" : "neg"}">${d.profit > 0 ? "+" : ""}${fmtPrice(d.profit)}</span>` : ""}
+    <span class="muted"> · ${esc(d.by || "")}${r.elapsed_sec ? ` · ${r.elapsed_sec} с` : ""}</span>
+    ${d.summary ? `<div>${esc(d.summary)}</div>` : ""}
+    ${d.risks ? `<div class="muted">⚠️ ${esc(d.risks)}</div>` : ""}
+    ${lines.length ? `<ul class="ai-reasons">${lines.map((x) => `<li>${x}</li>`).join("")}</ul>` : ""}
+    ${src ? `<div class="muted">🌐 Источники: ${src}</div>` : ""}
+    ${ex ? `<div class="muted">🧩 Похожие: ${ex}</div>` : ""}
+    ${r.error ? `<div class="muted">${esc(r.error)}</div>` : ""}
+  </div>`;
+}
+
 // v4.3: 👁️ что увидело зрение — локальный осмотр всех фото и вердикт vision-модели
 function visionBoxHtml(l) {
   const vis = l.vision || {};
@@ -501,7 +538,7 @@ function hunterBadgesHtml(l) {
   if (h.instant) b.push(`<span class="nuance-badge hk-instant" title="Цена ${fmtPrice(l.price)} + доставка ${fmtPrice(h.ship || 0)} = ${fmtPrice(h.total || l.price)} · нижняя граница рынка (средняя ${h.floor_n || 5} самых дешёвых${h.floor_kind ? ", " + esc(h.floor_kind) : ""}): ${fmtPrice(h.floor)} — после комиссии дешевле на ${pct(h.discount)}%">⚡ Мгновенный выкуп −${pct(h.discount)}%</span>`);
   if (h.gem) b.push(`<span class="nuance-badge hk-gem" title="Hidden Gem: бренд написан как ${esc(h.gem)} — такие лоты видят немногие">💎 ${esc(h.gem)}</span>`);
   if (h.arbitrage) b.push(`<span class="nuance-badge hk-arb" title="Межсезонный арбитраж: несезонная вещь со скидкой ≥ 55 % к рынку. Не смешивается с «Жиром»: купить сейчас, продать в сезон">❄ Арбитраж</span>`);
-  if (h.blind) b.push(`<span class="nuance-badge hk-blind" title="Слепая охота: бренд в объявлении не указан, vision-модель по крою, фурнитуре и биркам считает вещь архивом/люксом/редким стритвиром. Догадка: ${esc(h.blind)}. Проверьте бирки сами!">👁 Находка ИИ: ${esc(String(h.blind).slice(0, 40))}</span>`);
+  if (h.blind) b.push(`<span class="nuance-badge hk-blind" title="Слепая охота: бренд в объявлении не указан, vision-модель по крою, фурнитуре и биркам считает вещь архивом/люксом/редким стритвиром. Догадка: ${esc(h.blind)}.${h.blind_web ? ` ИИ-охотник в интернете: ${esc(h.blind_web)}.` : ""} Проверьте бирки сами!">👁 Находка ИИ: ${esc(String(h.blind).slice(0, 40))}${h.blind_web ? ` · 🌐 ${esc(String(h.blind_web).slice(0, 40))}` : ""}</span>`);
   if (h.household) b.push(`<span class="nuance-badge hk-good" title="В профиле бытовые вещи и 1–2 брендовые: гарантированный частник">🏠 Бытовой профиль</span>`);
   if (h.uninformed) b.push(`<span class="nuance-badge hk-good" title="Признак незнающего продавца: ${esc(h.uninformed)}">🙈 Частник</span>`);
   if (h.sliv) b.push(`<span class="nuance-badge hk-good" title="Короткое описание, мало фото и низкая цена: похоже на слив">🧾 Слив</span>`);
@@ -884,6 +921,7 @@ function renderInspectModal(l) {
         ${appSettings.tg_enabled ? `<button type="button" class="btn sm" id="ins-tg">📲 В Telegram</button>` : ""}
         <button type="button" class="btn sm" id="ins-photo-check" title="Осмотр всех фото: каталожные/живые, бирки крупно, коллаж, тот же снимок у другого продавца">🧪 Осмотреть фото</button>
         <button type="button" class="btn sm" id="ins-vision-ai" title="Vision-модель смотрит на саму вещь: логотип, бирки, швы, фурнитуру (Настройки → 👁️ Зрение)">👁️ ИИ-зрение: проверить вещь</button>
+        <button type="button" class="btn sm" id="ins-hunt-ai" title="Свой ИИ программы смотрит фото, ищет бренд, розничную цену и цены б/у в интернете и похожие лоты в базе → брать / смотреть / мимо">🎯 ИИ-охотник: пробить цену</button>
         ${lensLinks(curImg) ? `<a class="btn sm" href="${esc(lensLinks(curImg).google)}" target="_blank" rel="noopener">🔍 Пробить: Google Lens ↗</a>
         <a class="btn sm" href="${esc(lensLinks(curImg).yandex)}" target="_blank" rel="noopener">🔍 Пробить: Яндекс ↗</a>` : ""}
         ${l.url ? `<a class="btn sm" href="${esc(l.url)}" target="_blank" rel="noopener">Открыть: ${esc(l.source_label || "площадка")} ↗</a>` : ""}
@@ -912,6 +950,8 @@ function renderInspectModal(l) {
       ${l.is_fat ? `<div class="fat-reasons"><b>🔥 Весь жир · ${l.fat_score}/100</b><br>${(l.fat_reasons || []).map(esc).join(" · ")}</div>` : ""}
       ${credBoxHtml(l)}
       ${aiBoxHtml(l)}
+      ${huntBoxHtml(l)}
+      ${l.brand ? `<div class="muted similar-line" id="ins-similar" aria-live="polite">🧩 Ищу похожие в базе…</div>` : ""}
       ${trustBoxHtml(l)}
       ${stageBadgesHtml(l) ? `<div class="meta-row">${stageBadgesHtml(l)}</div>` : ""}
       ${!aiEnabled(l) && ["high", "medium"].includes(l.fake_level) ? `<div class="fat-reasons" style="border-color:rgba(239,68,68,.4);background:rgba(239,68,68,.06)"><b>${l.fake_level === "high" ? "🚩" : "⚠️"} Риск подделки ${l.fake_risk}%</b><br>${(l.fake_flags || []).map(esc).join(" · ") || "Проверьте бирки, швы и фото"}</div>` : ""}
@@ -1119,6 +1159,37 @@ function renderInspectModal(l) {
       toast(err.message, true);
       btn.disabled = false;
       btn.textContent = "👁️ ИИ-зрение: проверить вещь";
+    }
+  });
+
+  // v5.6 🧩 похожие лоты в базе: сколько стоят такие же вещи и насколько этот дешевле
+  const simEl = document.getElementById("ins-similar");
+  if (simEl) {
+    api("GET", `/api/listings/${l.id}/similar?limit=6`).then((r) => {
+      if (!document.body.contains(simEl)) return;
+      if (!r.n) {
+        simEl.textContent = "🧩 Похожих лотов этого бренда и типа в базе пока нет";
+        return;
+      }
+      const ex = (r.items || []).slice(0, 4).map((x) => `<a href="${esc(x.url)}" target="_blank" rel="noopener" title="${esc(x.title || "")}">${fmtPrice(x.price)}</a>`).join(" · ");
+      simEl.innerHTML = `🧩 В базе ${r.n} похожих: медиана <b>${fmtPrice(r.median)}</b>, от ${fmtPrice(r.min)}${r.cheaper_than_pct != null ? ` · этот дешевле ${r.cheaper_than_pct}% из них` : ""}${ex ? `<br>${ex}` : ""}`;
+    }).catch(() => simEl.remove());
+  }
+
+  document.getElementById("ins-hunt-ai").addEventListener("click", async (ev) => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    btn.textContent = "🎯 Смотрю фото и ищу цену в интернете… (до 1–3 мин)";
+    try {
+      const updated = await api("POST", `/api/listings/${l.id}/hunt-ai`);
+      listingsById.set(String(l.id), updated);
+      renderInspectModal(updated);
+      const d = (((updated.vision || {}).hunt) || {}).decision || {};
+      toast(`🎯 ИИ-охотник: ${d.verdict || "готово"}${d.resale ? ` · перепродажа ~${fmtPrice(d.resale)}` : ""}`);
+    } catch (err) {
+      toast(err.message, true);
+      btn.disabled = false;
+      btn.textContent = "🎯 ИИ-охотник: пробить цену";
     }
   });
 
@@ -1390,10 +1461,22 @@ function stopProgressPolling() {
   document.getElementById("scan-progress-wrap").classList.add("hidden");
 }
 
+const ENGINE_SRC_LABEL = { avito: "Avito", youla: "Юла", meshok: "Мешок" };
+function engineOne(e) {
+  if (!e || e === "—") return "—";
+  if (e === "timeout") return "таймаут";
+  if (e === "api") return "API площадки";
+  if (e === "skipped") return "пропущено";
+  return e.includes("browser") ? `Браузер (${e.replace("chrome_tls+", "").replace("browser:", "")})` : "Chrome TLS";
+}
+// v5.6: общий скан пишет движки по площадкам — «avito:chrome_tls · youla:api»
 function engineLabel(engRaw) {
   const e = engRaw || "chrome_tls";
-  if (e === "—" || e === "timeout") return e === "timeout" ? "таймаут" : "—";
-  return e.includes("browser") ? `Браузер (${e.replace("chrome_tls+", "").replace("browser:", "")})` : "Chrome TLS";
+  const parts = e.split(" · ").filter(Boolean);
+  return parts.map((p) => {
+    const m = p.match(/^(avito|youla|meshok):(.*)$/);
+    return m ? `${ENGINE_SRC_LABEL[m[1]]}: ${engineOne(m[2])}` : engineOne(p);
+  }).join(" · ") || "—";
 }
 
 // v4.0: отчёт антифейк-конвейера (3 ступени + двухступенчатый парсинг)
@@ -2697,6 +2780,8 @@ async function loadSettings() {
     document.getElementById("set-blind-max").value = s.blind_max_price ?? 6000;
     document.getElementById("set-blind-limit").value = s.blind_vision_limit ?? 8;
     document.getElementById("set-blind-interval").value = s.blind_interval_min ?? 30;
+    document.getElementById("set-hunt-web").checked = s.hunt_ai_web !== false;
+    document.getElementById("set-blind-youla").checked = s.blind_youla !== false;
     document.getElementById("set-min-photos").value = s.min_photos ?? 2;
     document.getElementById("set-cred-min").value = s.cred_min_score ?? 45;
     fillHunterForm(s);
@@ -2777,7 +2862,7 @@ function fmtEta(sec) {
 }
 function ollamaChosenModel() {
   const custom = document.getElementById("ollama-model-custom").value.trim().toLowerCase();
-  return custom || document.getElementById("ollama-model").value || "qwen3-vl:8b";
+  return custom || document.getElementById("ollama-model").value || "auto-hunter";
 }
 function ollamaInstalled(st, model) {
   const norm = (x) => (String(x || "").toLowerCase().includes(":") ? String(x).toLowerCase() : String(x || "").toLowerCase() + ":latest");
@@ -2850,6 +2935,9 @@ function renderOllamaStatus(st) {
     parts.push(vis.length ? `скачаны: ${vis.map(esc).join(", ")}` : "vision-моделей пока нет");
   }
   if (st.ready) parts.push(`<span class="ok">✅ ИИ-зрение и 👁 Слепая охота готовы: ${esc(st.current_model)}</span>`);
+  const hu = st.hunter || {};
+  if (st.running && hu.installed && !hu.up_to_date) parts.push(`<span class="warn">🎯 У «Авто-Охотника» новые знания — нажмите «🔁 Докачать / обновить» (без скачивания, пара секунд)</span>`);
+  else if (st.running && !hu.installed) parts.push(`🎯 Свой ИИ «Авто-Охотник» ещё не собран — выберите его в списке и нажмите «📥 Скачать модель» (~1,9 ГБ)`);
   else if (st.provider && st.provider !== "ollama" && st.vision_enabled) parts.push(`сейчас ИИ-зрение работает через облако (${esc(st.provider)})`);
   box.innerHTML = parts.join(" · ");
   fillOllamaModels(st);
@@ -3048,6 +3136,8 @@ document.getElementById("save-settings").addEventListener("click", async () => {
     blind_max_price: numOr(document.getElementById("set-blind-max").value, 6000),
     blind_vision_limit: numOr(document.getElementById("set-blind-limit").value, 8),
     blind_interval_min: numOr(document.getElementById("set-blind-interval").value, 30),
+    hunt_ai_web: document.getElementById("set-hunt-web").checked,
+    blind_youla: document.getElementById("set-blind-youla").checked,
   };
   if (!payload.sources_enabled.length) {
     toast("Оставьте включённой хотя бы одну площадку", true);
@@ -3252,3 +3342,49 @@ loadFeedBrands();
 refreshCounters();
 setInterval(() => { if (!document.hidden) refreshCounters(); }, 20000); // v5.4.1: свёрнутая вкладка не опрашивает сервер
 document.addEventListener("visibilitychange", () => { if (!document.hidden) refreshCounters(); });
+
+// v5.6 🔎 Пробить цену: бренд/вещь → розница и б/у из интернета + похожие лоты в базе
+document.getElementById("lookup-toggle-btn").addEventListener("click", (e) => {
+  const panel = document.getElementById("lookup-panel");
+  const open = panel.classList.toggle("hidden") === false;
+  e.currentTarget.setAttribute("aria-expanded", String(open));
+  if (open) document.getElementById("lookup-q").focus();
+});
+function lookupHtml(r) {
+  const web = r.web || {};
+  const comps = r.comps || {};
+  const rows = [];
+  rows.push(`<b>${esc(r.brand || r.query)}</b>${r.what ? ` · ${esc(r.what)}` : ""}${r.brand ? "" : ` <span class="muted">(бренд не узнан — ищу по тексту запроса)</span>`}`);
+  if (r.info) rows.push(`ℹ️ ${esc(r.info)}`);
+  rows.push(web.retail ? `🏬 Розница: <b>~${fmtPrice(web.retail)}</b> (по ${web.retail_n} ценам)` : "🏬 Розница: в выдаче цен не нашлось");
+  rows.push(web.resale ? `♻️ Б/у: <b>~${fmtPrice(web.resale)}</b> (по ${web.resale_n} ценам)` : "♻️ Б/у: в выдаче цен не нашлось");
+  if (comps.n) rows.push(`🧩 В вашей базе: ${comps.n} похожих, медиана <b>${fmtPrice(comps.median)}</b>, самый дешёвый ${fmtPrice(comps.min)}`);
+  if (r.resale) rows.push(`🎯 Ориентир перепродажи: <b>~${fmtPrice(r.resale)}</b> <span class="muted">(${esc(r.resale_source || "")})</span>`);
+  if (!r.internet) rows.push(`<span class="muted">🌐 Интернет не ответил (нет сети или поисковик временно ограничил запросы) — показаны данные базы</span>`);
+  const src = (web.sources || []).slice(0, 6).map((s) => {
+    let host = s.url;
+    try { host = new URL(s.url).hostname.replace(/^www\./, ""); } catch (e) { /* как есть */ }
+    return `<li>${s.kind === "б/у" ? "♻️" : "🏬"} <a href="${esc(s.url)}" target="_blank" rel="noopener noreferrer">${esc(host)}</a> — ${fmtPrice(s.price)} · ${esc(s.title)}</li>`;
+  }).join("");
+  const ex = (comps.examples || []).slice(0, 4).map((x) => `<li>🧩 <a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(String(x.title || "").slice(0, 60))}</a> — ${fmtPrice(x.price)}</li>`).join("");
+  return rows.join("<br>") + (src || ex ? `<ul>${src}${ex}</ul>` : "");
+}
+document.getElementById("lookup-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const q = document.getElementById("lookup-q").value.trim();
+  const out = document.getElementById("lookup-result");
+  if (!q) {
+    out.textContent = "Введите бренд и вещь, например «Stone Island куртка»";
+    return;
+  }
+  const btn = document.getElementById("lookup-btn");
+  btn.disabled = true;
+  out.textContent = "🔎 Ищу цены в интернете и в базе…";
+  try {
+    out.innerHTML = lookupHtml(await api("GET", `/api/hunt-ai/lookup?q=${encodeURIComponent(q)}`));
+  } catch (err) {
+    out.textContent = `Не получилось: ${err.message}`;
+  } finally {
+    btn.disabled = false;
+  }
+});

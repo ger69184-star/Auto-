@@ -26,12 +26,12 @@ from pathlib import Path
 
 import requests
 
-from app import settings
+from app import hunt_ai, settings
 
 log = logging.getLogger("ollama_setup")
 
 DEFAULT_ROOT = "http://localhost:11434"
-DEFAULT_MODEL = "qwen3-vl:8b"
+DEFAULT_MODEL = "auto-hunter"  # v5.6: свой ИИ программы (qwen3-vl:2b-instruct + знания), ~1,9 ГБ
 INSTALLER_URLS = (
     "https://ollama.com/download/OllamaSetup.exe",
     "https://github.com/ollama/ollama/releases/latest/download/OllamaSetup.exe",
@@ -40,6 +40,10 @@ DOWNLOAD_PAGE = "https://ollama.com/download"
 
 # Vision-модели, которые умеют смотреть на фото (размеры — примерные, по библиотеке Ollama)
 MODELS: tuple[dict, ...] = (
+    {"id": "auto-hunter", "label": "🎯 Авто-Охотник — свой ИИ программы", "size_gb": 1.9, "ram_gb": 4,
+     "note": "маленький (в 3 раза легче 8B), знает архивные бренды, цены и народные названия, сам ищет цену и похожие "
+             "вещи в интернете; идёт даже на слабом ПК без видеокарты", "custom": True,
+     "base": "qwen3-vl:2b-instruct"},
     {"id": "qwen3-vl:8b", "label": "Qwen3-VL 8B — лучший выбор", "size_gb": 6.1, "ram_gb": 12,
      "note": "точнее всех читает бирки и логотипы; нужна видеокарта 8 ГБ или 16 ГБ ОЗУ"},
     {"id": "qwen3-vl:4b", "label": "Qwen3-VL 4B — для слабых ПК", "size_gb": 3.3, "ram_gb": 8,
@@ -136,8 +140,7 @@ def total_ram_gb() -> float | None:
 
 
 def recommended_model(ram_gb: float | None) -> str:
-    if ram_gb is not None and ram_gb < 12:
-        return "qwen3-vl:4b"
+    """v5.6: свой «Авто-Охотник» подходит любому ПК (от 4 ГБ ОЗУ) — рекомендуем его всегда."""
     return DEFAULT_MODEL
 
 
@@ -190,6 +193,14 @@ def status(cfg: dict | None = None) -> dict:
     current = str(cfg.get("vision_ai_model") or "") if (cfg.get("vision_ai_provider") or "") == "ollama" else ""
     catalog = [{**m, "installed": has_model(names, m["id"]), "fits": ram is None or ram >= m["ram_gb"] - 0.5}
                for m in MODELS]
+    hunter_ok = has_model(names, hunt_ai.HUNTER_MODEL)
+    hunter = {"model": hunt_ai.HUNTER_MODEL, "base": hunt_ai.HUNTER_BASE, "installed": hunter_ok,
+              "base_installed": has_model(names, hunt_ai.HUNTER_BASE),
+              "up_to_date": hunter_ok and str(cfg.get("hunter_model_sig") or "") == hunt_ai.model_signature(),
+              "web": bool(cfg.get("hunt_ai_web", True))}
+    for m in catalog:
+        if m.get("custom"):
+            m["needs_update"] = hunter_ok and not hunter["up_to_date"]
     with _LOCK:
         job = dict(STATE)
     ready = bool(ver) and bool(current) and has_model(names, current) and bool(cfg.get("vision_ai_enabled"))
@@ -210,6 +221,7 @@ def status(cfg: dict | None = None) -> dict:
         "provider": cfg.get("vision_ai_provider") or "",
         "vision_enabled": bool(cfg.get("vision_ai_enabled")),
         "ready": ready,
+        "hunter": hunter,
         "job": job,
     }
 
@@ -334,7 +346,73 @@ def apply_model(model: str, root: str | None = None) -> dict:
                                    "vision_ai_base_url": root or ollama_root(), "vision_ai_model": model})
 
 
+def _create_hunter(root: str) -> None:
+    """
+    v5.6 🎯 «Авто-Охотник»: своя модель поверх скачанной qwen3-vl:2b-instruct — знания программы зашиваются в
+    системную подсказку (POST /api/create). Секунды, без скачивания. Старые Ollama (< 0.5) — через Modelfile.
+    """
+    _set(phase="pulling", model=hunt_ai.HUNTER_MODEL, status="собираю «Авто-Охотника»: зашиваю знания…",
+         eta_sec=None, speed_bps=0)
+    payload = hunt_ai.create_payload()
+    err = ""
+    with requests.post(f"{root}/api/create", json=payload, stream=True, timeout=(10, 600)) as r:
+        if r.status_code >= 400:
+            err = f"HTTP {r.status_code}: {r.text[:200]}"
+        else:
+            for raw in r.iter_lines(decode_unicode=False):
+                _check_cancel()
+                if not raw:
+                    continue
+                try:
+                    ev = json.loads(raw)
+                except ValueError:
+                    continue
+                if ev.get("error"):
+                    err = str(ev["error"])[:300]
+                    break
+                st = str(ev.get("status") or "")
+                if st:
+                    _set(status=f"«Авто-Охотник»: {st[:80]}")
+    if err:
+        # Ollama < 0.5 не знает полей from/system — собираем по-старому, из текста Modelfile
+        r2 = requests.post(f"{root}/api/create", json={"name": hunt_ai.HUNTER_MODEL, "modelfile": hunt_ai.modelfile(),
+                                                        "stream": False}, timeout=(10, 600))
+        if r2.status_code >= 400 or '"error"' in (r2.text or "")[:300]:
+            raise RuntimeError(f"не удалось собрать «Авто-Охотника»: {err} / {r2.text[:160]}")
+    if not has_model([m["name"] for m in local_models(root)], hunt_ai.HUNTER_MODEL):
+        raise RuntimeError("Ollama не создала модель «auto-hunter» — обновите Ollama (ollama.com/download) и повторите")
+    settings.save_settings({"hunter_model_sig": hunt_ai.model_signature()})
+
+
 def _pull(model: str, root: str, apply: bool) -> None:
+    if hunt_ai.is_hunter_model(model):
+        # свой ИИ: скачать основу (если ещё нет) → собрать «Авто-Охотника» со знаниями программы
+        ensure_server(root)
+        if not has_model([m["name"] for m in local_models(root)], hunt_ai.HUNTER_BASE):
+            _pull_raw(hunt_ai.HUNTER_BASE, root)
+        _create_hunter(root)
+        model = hunt_ai.HUNTER_MODEL
+        applied = False
+        if apply:
+            apply_model(model, root)
+            applied = True
+        _set(phase="done", model=model, pct=100, status="готово", eta_sec=None, speed_bps=0, finished_at=time.time(),
+             applied=applied, message=("«Авто-Охотник» готов" + (": ИИ-зрение и 👁 Слепая охота работают на нём, "
+                                                                 "цены и похожие вещи он ищет в интернете"
+                                                                 if applied else "")))
+        return
+    _pull_raw(model, root)
+    applied = False
+    if apply:
+        apply_model(model, root)
+        applied = True
+    _set(phase="done", pct=100, status="готово", eta_sec=None, speed_bps=0, finished_at=time.time(), applied=applied,
+         message=(f"Модель {model} скачана" + (" и включена: ИИ-зрение → Ollama. Можно запускать 👁 Слепую охоту"
+                                               if applied else "")))
+
+
+def _pull_raw(model: str, root: str) -> None:
+    """Скачивание модели из библиотеки Ollama с прогрессом (POST /api/pull, поток NDJSON)."""
     ver = ensure_server(root)
     _set(phase="pulling", model=model, status=f"Ollama {ver}: запрашиваю модель…")
     layers: dict[str, tuple[int, int]] = {}
@@ -380,13 +458,6 @@ def _pull(model: str, root: str, apply: bool) -> None:
     _check_cancel()
     if not success and not has_model([m["name"] for m in local_models(root)], model):
         raise RuntimeError("скачивание оборвалось — нажмите «Скачать» ещё раз, Ollama продолжит с того же места")
-    applied = False
-    if apply:
-        apply_model(model, root)
-        applied = True
-    _set(phase="done", pct=100, status="готово", eta_sec=None, speed_bps=0, finished_at=time.time(), applied=applied,
-         message=(f"Модель {model} скачана" + (" и включена: ИИ-зрение → Ollama. Можно запускать 👁 Слепую охоту"
-                                               if applied else "")))
 
 
 def start_pull(model: str, apply: bool = True) -> dict:

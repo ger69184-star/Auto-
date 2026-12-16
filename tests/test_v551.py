@@ -23,7 +23,7 @@ class TestVersion(unittest.TestCase):
         self.assertIn(f'<span class="ver-tag">{v}</span>', page)
         self.assertIn(f"<title>Auto-Avito {v} —", page)
         self.assertIn(f"Текущая версия — {v}.", (ROOT / "README.md").read_text(encoding="utf-8"))
-        self.assertIn(f"## 💅 Версия {v}", (ROOT / "CHANGELOG.md").read_text(encoding="utf-8"))
+        self.assertRegex((ROOT / "CHANGELOG.md").read_text(encoding="utf-8"), rf"(?m)^## \S+ Версия {re.escape(v)} ")
         from app import main
 
         self.assertEqual(main.app.version, v)
