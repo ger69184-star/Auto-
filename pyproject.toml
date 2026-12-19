@@ -1,5 +1,6 @@
 # Конфигурация инструментов разработки. Программа ставится через requirements.txt (start.bat),
 # пакетом этот проект не собирается. Нужен Python 3.10+ (рекомендуется 3.11+), версия — app/__init__.py.
+# Лицензия: MIT (файл LICENSE). Официальный репозиторий: https://github.com/ger69184-star/Auto- (ветка main).
 [tool.ruff]
 line-length = 120
 target-version = "py310"

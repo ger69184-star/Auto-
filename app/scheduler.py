@@ -552,6 +552,12 @@ def _timeout_result(mode: str) -> dict:
     }
 
 
+def _mode_tag(res: dict) -> str:
+    """v5.7: метка режима поиска в журнале сканов — «[v2] », «[v3] »; у режима по умолчанию (v5) метки нет."""
+    sm = str(res.get("search_mode") or "v5")
+    return "" if sm == "v5" else f"[{sm}] "
+
+
 async def run_manual_scan(params: dict) -> dict:
     if _check_stuck_running():
         return {"skipped": True, "message": "Сканирование уже выполняется, подождите пару секунд."}
@@ -628,7 +634,7 @@ async def run_manual_scan(params: dict) -> dict:
             db.add_scan_log,
             {
                 "mode": "fat" if mode == "fat" else "manual",
-                "query_label": res.get("query_used") or params.get("query") or "Авто-подборка топ-брендов",
+                "query_label": _mode_tag(res) + (res.get("query_used") or params.get("query") or "Авто-подборка топ-брендов"),
                 "engine": res["engine"],
                 "raw_found": res["raw_found"],
                 "junk_filtered": total_junk,
@@ -646,6 +652,7 @@ async def run_manual_scan(params: dict) -> dict:
         return {
             "skipped": False,
             "mode": mode,
+            "search_mode": res.get("search_mode") or "v5",
             "query_used": res.get("query_used") or "",
             "kinds": res.get("kinds") or [],
             "intent_dropped": int(res.get("intent_dropped") or 0),

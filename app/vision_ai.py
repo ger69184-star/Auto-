@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import base64
 import io
-import json
 import logging
 import re
 import threading
@@ -141,16 +140,23 @@ def photo_plan(listing: dict, max_photos: int) -> list[tuple[str, str]]:
     первое фото (общий вид), детали, живые снимки, в конце студийные. Одинаковые снимки (pHash) и мелкие/размытые
     (если есть из чего выбрать) пропускаем. Возвращает [(url, «бирка крупно» / «общий вид» / …)].
     """
-    imgs = listing.get("images") if isinstance(listing.get("images"), list) else []
+    _imgs = listing.get("images")
+    imgs: list = _imgs if isinstance(_imgs, list) else []
     if not imgs and listing.get("image_url"):
         imgs = [listing["image_url"]]
     imgs = [u for u in imgs if str(u or "").startswith("http")]
-    loc = ((listing.get("vision") or {}).get("local") or listing.get("vision_local") or {})
-    per = loc.get("per_photo") or []
-    hashes = loc.get("hashes") or []
+    _vis = listing.get("vision")
+    vis: dict = _vis if isinstance(_vis, dict) else {}
+    _loc = vis.get("local")
+    if not isinstance(_loc, dict):
+        _loc = listing.get("vision_local")
+    loc: dict = _loc if isinstance(_loc, dict) else {}
+    _per, _hashes = loc.get("per_photo"), loc.get("hashes")
+    per: list = _per if isinstance(_per, list) else []
+    hashes: list = _hashes if isinstance(_hashes, list) else []
     if not (per and len(per) <= len(imgs)):
         per = []
-    meta = [per[i] if i < len(per) else {} for i in range(len(imgs))]
+    meta = [per[i] if i < len(per) and isinstance(per[i], dict) else {} for i in range(len(imgs))]
 
     def poor(i: int) -> bool:
         return bool(meta[i].get("blurry") or meta[i].get("lowres"))
@@ -200,56 +206,16 @@ def pick_photos(listing: dict, max_photos: int) -> list[str]:
 
 
 def _loads_loose(text: str) -> dict | None:
-    """JSON с типичными огрехами моделей: висячие запятые, True/False/None, «умные» кавычки, комментарии."""
-    for cand in (text, None):
-        t = cand if cand is not None else (
-            re.sub(r",\s*([}\]])", r"\1", re.sub(r"//[^\n]*", "", text))
-            .replace("\u201c", '"').replace("\u201d", '"').replace("\u00ab", '"').replace("\u00bb", '"'))
-        if cand is None:
-            t = re.sub(r"(?<=[:\[,\s])True(?=[\s,}\]])", "true", t)
-            t = re.sub(r"(?<=[:\[,\s])False(?=[\s,}\]])", "false", t)
-            t = re.sub(r"(?<=[:\[,\s])None(?=[\s,}\]])", "null", t)
-        try:
-            v = json.loads(t)
-            return v if isinstance(v, dict) else None
-        except Exception:  # noqa: BLE001
-            continue
-    return None
+    """JSON с типичными огрехами моделей (v5.7: общий разборщик app.ai_json)."""
+    from app import ai_json
+
+    return ai_json.loads_loose(text)
 
 
 def _extract_json(text: str) -> dict | None:
-    if not text:
-        return None
-    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)  # рассуждения qwen3 / deepseek
-    text = re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.MULTILINE).strip()
-    v = _loads_loose(text)
-    if v is not None:
-        return v
-    start = text.find("{")
-    if start < 0:
-        return None
-    # первый сбалансированный объект {...}
-    depth, in_str, esc = 0, False, False
-    for i in range(start, len(text)):
-        ch = text[i]
-        if in_str:
-            if esc:
-                esc = False
-            elif ch == "\\":
-                esc = True
-            elif ch == '"':
-                in_str = False
-            continue
-        if ch == '"':
-            in_str = True
-        elif ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                return _loads_loose(text[start:i + 1])
-    m = re.search(r"\{.*\}", text, flags=re.DOTALL)
-    return _loads_loose(m.group(0)) if m else None
+    from app import ai_json
+
+    return ai_json.extract_json(text, want=("verdict", "confidence", "item", "checks"))
 
 
 def normalize_result(raw: dict | None, model: str = "") -> dict:
@@ -258,13 +224,10 @@ def normalize_result(raw: dict | None, model: str = "") -> dict:
     if verdict not in VERDICTS:
         verdict = {"fake": "replica", "реплика": "replica", "оригинал": "original", "authentic": "original",
                    "legit": "original"}.get(verdict, "unclear")
-    try:
-        cf = float(str(raw.get("confidence") or 0).strip().rstrip("%"))
-    except (TypeError, ValueError):
-        cf = 0.0
-    if 0 < cf < 1:  # модель ответила долей (0.82), а не процентами
-        cf *= 100
-    conf = max(0, min(100, int(round(cf))))
+    from app import ai_json
+
+    # v5.7: «82%», 0.82, «8/10», «высокая» — раньше слова и дроби «из 10» превращались в 0
+    conf = ai_json.confidence(raw.get("confidence"))
 
     def _list(key: str, n: int = 6) -> list[str]:
         v = raw.get(key)
@@ -313,7 +276,7 @@ def normalize_result(raw: dict | None, model: str = "") -> dict:
         "verdict": verdict,
         "confidence": conf,
         "item": str(raw.get("item") or "")[:160],
-        "brand_visible": bool(raw.get("brand_visible")),
+        "brand_visible": bool(_bool("brand_visible")),  # v5.7: строка "false" / «нет» — это НЕ True
         "brand_match": bm if bm in ("yes", "no", "unknown") else "unknown",
         # v5.2: достоверность по фото — та ли вещь, одна ли вещь на всех фото, чужие/каталожные фото, бирки
         "brand_seen": brand_seen,

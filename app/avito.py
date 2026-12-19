@@ -1229,11 +1229,21 @@ def scan_avito_pipeline(
     folk: bool | None = None,
     mode: str = "normal",
     forced_extra: list[str] | None = None,
+    search_mode: str = "v5",
 ) -> dict:
+    from app import search_modes
+
     cfg = settings.load_settings()
     engine_mode = cfg.get("engine_mode", "auto")
     strict_junk = cfg.get("strict_junk_filter", True)
     blocked_sellers = cfg.get("blocked_sellers") or []
+    # v5.7 🔀 режим поиска: v2 «Классика» / v3 «Мульти-площадки» — план страниц без матрицы Smart Hunter и дожима;
+    # снайпер всегда ищет по-своему (свои короткие «свежие» страницы)
+    sm = search_modes.get("v5" if mode == "sniper" else search_mode)
+    if expand_cyrillic is None and sm.get("cyrillic") is not None:
+        expand_cyrillic = bool(sm["cyrillic"])
+    if folk is None and sm.get("folk") is not None:
+        folk = bool(sm["folk"])
     use_cyr = cfg.get("expand_cyrillic_brands", False) if expand_cyrillic is None else bool(expand_cyrillic)
     pages = max(1, min(5, int(pages or cfg.get("max_pages", 2))))
     reg = normalize_region(region or cfg.get("region") or "all")
@@ -1253,14 +1263,19 @@ def scan_avito_pipeline(
         return _build_avito_search_url(reg, q, sort_avito="date" if fresh else sort_avito, page=pg, min_price=pmin,
                                        max_price=pmax, only_delivery=only_delivery)
 
+    def _no_cap(_q: str, mp: int | None) -> int | None:
+        return mp
+
     bonus_plan: list[tuple[str, str]] = []
+    plan_cfg = cfg if sm["matrix"] else {**cfg, "hunter_enabled": False}
     urls_plan: list[tuple[str, str]] = hunter.build_plan(
-        queries, pages=pages, build=_build, cap=smart_price_cap, min_price=min_price, max_price=max_price,
-        item_type=item_type, mode=mode, cfg=cfg, step=rotation_step(), bonus_out=bonus_plan,
+        queries, pages=pages, build=_build, cap=smart_price_cap if sm["smart_cap"] else _no_cap,
+        min_price=min_price, max_price=max_price, item_type=item_type, mode=mode, cfg=plan_cfg,
+        step=rotation_step(), bonus_out=bonus_plan,
     )
     # v5.1 ⛏ Дожим: пока у скана есть время, грузим глубокие страницы / другие опечатки / «народные» описания
-    # (не для снайпера — у него свой короткий цикл)
-    bonus_max = 0 if mode == "sniper" else extra_pages_limit(cfg)
+    # (не для снайпера — у него свой короткий цикл; и не в режимах v2 / v3)
+    bonus_max = 0 if (mode == "sniper" or not sm["bonus"]) else extra_pages_limit(cfg)
 
     raw_cards, warnings, blocked, engine_used, fetch_metrics = classic_avito_pages(
         urls_plan, engine_mode, on_progress, bonus=bonus_plan, bonus_max=bonus_max)
@@ -1334,6 +1349,7 @@ def scan_avito_pipeline(
         "warnings": warnings,
         "urls_scanned": [u for u, _ in urls_plan],
         "fetch": fetch_metrics,
+        "search_mode": sm["id"],
     }
 
 

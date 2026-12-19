@@ -155,6 +155,10 @@ def defaults() -> dict:
         "hunter_model_sig": "",
         "blind_youla": True,
         "youla_api": True,  # поиск Юлы через её JSON-API (выкл. — только старый HTML-путь)
+        # v5.7 🔀 режим поиска объявлений: v2 «Классика» / v3 «Мульти-площадки» / v5 «Smart Hunter»
+        "search_mode": "v5",
+        # v5.7 🧠 ИИ: вторая проверка спорных «ДА» слепой охоты (другой порядок фото) — меньше ложных находок
+        "blind_double_check": True,
     }
 
 
@@ -280,6 +284,10 @@ def _normalize(s: dict) -> dict:
     s["hunt_ai_web"] = _to_bool(s.get("hunt_ai_web", True))
     s["blind_youla"] = _to_bool(s.get("blind_youla", True))
     s["youla_api"] = _to_bool(s.get("youla_api", True))
+    from app import search_modes
+
+    s["search_mode"] = search_modes.normalize(s.get("search_mode"))
+    s["blind_double_check"] = _to_bool(s.get("blind_double_check", True))
     s["hunter_model_sig"] = str(s.get("hunter_model_sig") or "")[:40]
 
     mode = str(s.get("engine_mode") or "auto").lower()
@@ -396,7 +404,7 @@ def save_settings(data: dict) -> dict:
         "vision_ai_key", "vision_ai_auto", "vision_ai_photos", "vision_ai_second_pass", "vision_ai_hide",
         "price_drop_pct", "price_drop_tg", "price_drop_top_hours", "sniper_peak_mode",
         "blind_hunt_enabled", "blind_queries", "blind_max_price", "blind_vision_limit", "blind_interval_min",
-        "hunt_ai_web", "hunter_model_sig", "blind_youla", "youla_api",
+        "hunt_ai_web", "hunter_model_sig", "blind_youla", "youla_api", "search_mode", "blind_double_check",
         "cred_enabled", "min_photos", "cred_min_score",
         *HUNTER_DEFAULTS.keys(),
     )

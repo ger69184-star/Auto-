@@ -14,7 +14,7 @@ import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, wait
 
-from app import fetcher, guest_engine, query_intent, settings
+from app import fetcher, guest_engine, query_intent, search_modes, settings
 from app.config import (
     ARCHIVE_BRANDS_PER_SCAN,
     ARCHIVE_FOLK_PER_SCAN,
@@ -137,6 +137,7 @@ def _run_source(src: str, params: dict, mode: str, on_progress: Callable[[int, i
     min_p = params.get("min_price")
     max_p = params.get("max_price")
     extra = archive_extra(mode)
+    sm_key = search_modes.normalize(params.get("search_mode"))
     # 💎: кириллические дубли брендов съели бы места пула и «народных» запросов
     cyr_avito = False if mode == "archive" else params.get("expand_cyrillic")
 
@@ -157,6 +158,7 @@ def _run_source(src: str, params: dict, mode: str, on_progress: Callable[[int, i
             expand_cyrillic=cyr_avito,
             on_progress=on_progress,
             forced_extra=extra,
+            search_mode=sm_key,
         )
 
     from app.avito import _plan_queries
@@ -231,6 +233,10 @@ def scan_marketplaces(
     cfg = settings.load_settings()
     srcs = resolve_scan_sources(sources, cfg.get("sources_enabled"))
     mode = mode if mode in SCAN_MODES else "normal"
+    # v5.7 🔀 режим поиска v2 / v3 / v5: v2 — только Avito; дальше режим передаётся площадкам в params
+    sm_key = search_modes.resolve(params.get("search_mode"), cfg)
+    srcs, sm_note = search_modes.restrict_sources(sm_key, srcs)
+    params = {**params, "search_mode": sm_key}
     if mode == "archive" or (not (params.get("query") or "").strip()
                              and not (params.get("include_keywords") or "").strip()):
         try:
@@ -357,6 +363,8 @@ def scan_marketplaces(
         "sources": srcs,
         "relaxed": relaxed,
         "mode": mode,
+        "search_mode": sm_key,
+        "search_mode_note": sm_note,
         "query_used": query_used,
         "kinds": kinds,
         "intent_dropped": intent_dropped,

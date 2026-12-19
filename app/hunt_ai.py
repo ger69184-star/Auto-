@@ -375,22 +375,18 @@ DECIDE_PROMPT = (
 VERDICTS = ("брать", "смотреть", "мимо")
 
 
-def _json_obj(text: str) -> dict | None:
-    m = re.search(r"\{.*\}", text or "", re.S)
-    if not m:
-        return None
-    try:
-        d = json.loads(m.group(0))
-    except (TypeError, ValueError):
-        return None
-    return d if isinstance(d, dict) else None
+def _json_obj(text: str, want: tuple[str, ...] = ()) -> dict | None:
+    """v5.7: общий разборщик (think-теги, ```json, висячие запятые, несколько объектов, оборванный ответ)."""
+    from app import ai_json
+
+    return ai_json.extract_json(text or "", want=want)
 
 
 def _int(v) -> int:
-    try:
-        return max(0, int(float(str(v).replace(" ", "").replace("\u00a0", "") or 0)))
-    except (TypeError, ValueError):
-        return 0
+    """Цена от модели → рубли: «15 000 ₽», «~15k», «12–18 тыс» (v5.7: раньше всё это давало 0)."""
+    from app import ai_json
+
+    return ai_json.rub(v)
 
 
 # «бренды», которые маленькая модель пишет вместо пустой строки — по ним нельзя искать в интернете
@@ -404,11 +400,15 @@ def _brand_or_empty(v) -> str:
 
 
 def parse_look(text: str) -> dict:
-    d = _json_obj(text) or {}
-    ans = str(d.get("answer") or "").strip().lower()
-    conf = max(0, min(100, _int(d.get("confidence"))))
+    from app import ai_json
+
+    d = _json_obj(text, want=("answer", "brand", "search_query")) or {}
+    raw_ans = d.get("answer")
+    ans = str(raw_ans or "").strip().lower()
+    yes = raw_ans if isinstance(raw_ans, bool) else (bool(re.match(r"^\W*(?:да|yes)(?![а-яa-z])", ans)) or ans == "true")
+    conf = ai_json.confidence(d.get("confidence"), default=60 if yes else 0)
     return {
-        "yes": ans.startswith(("да", "yes")) or ans == "true",
+        "yes": yes,
         "brand": _brand_or_empty(d.get("brand")),
         "item": str(d.get("item") or "").strip()[:60],
         "model": str(d.get("model") or "").strip()[:60],
@@ -420,7 +420,7 @@ def parse_look(text: str) -> dict:
 
 
 def parse_decision(text: str) -> dict:
-    d = _json_obj(text) or {}
+    d = _json_obj(text, want=("verdict", "retail_rub", "resale_rub")) or {}
     v = str(d.get("verdict") or "").strip().lower()
     verdict = next((x for x in VERDICTS if v.startswith(x[:4])), "")
     return {"verdict": verdict, "retail": _int(d.get("retail_rub")), "resale": _int(d.get("resale_rub")),
@@ -512,6 +512,12 @@ def decide(item: dict, rs: dict, cfg: dict, timeout: int = 60) -> dict:
         dec["resale"], dec["by"] = resale, dec["by"] + " (цена поправлена по данным)"
     if not dec["resale"] and resale:
         dec["resale"] = resale
+    if retail and dec["retail"] and not (0.33 * retail <= dec["retail"] <= 3 * retail):
+        dec["retail"] = retail  # v5.7: розница модели тоже сверяется с найденной
+    if not resale and dec["resale"]:
+        # v5.7: цену б/у назвала только модель, данных нет — не верим числам выше розницы ×1.5
+        if dec["retail"] and dec["resale"] > dec["retail"] * 1.5:
+            dec["resale"], dec["by"] = int(dec["retail"] * 0.6), dec["by"] + " (б/у дороже розницы — поправлено)"
     try:
         keep = 1 - max(0.0, min(50.0, float(cfg.get("commission_pct", 10)))) / 100
     except (TypeError, ValueError):
@@ -520,6 +526,10 @@ def decide(item: dict, rs: dict, cfg: dict, timeout: int = 60) -> dict:
     if dec["verdict"] == "брать" and profit is not None and profit <= 0:
         # маленькая модель «загорелась», а цифры против — не «брать» в минус
         dec["verdict"], dec["by"] = "смотреть", dec["by"] + " (по цифрам выгоды нет)"
+    if dec["verdict"] == "брать" and not resale and dec["by"].startswith("ИИ"):
+        # v5.7: «брать» без единой цены из интернета/базы — догадка маленькой модели, а не сделка
+        dec["verdict"], dec["by"] = "смотреть", dec["by"] + " (цена не подтверждена данными)"
+        dec["unverified"] = True
     if not dec["verdict"]:
         dec["verdict"] = ("брать" if profit and profit >= max(2000, price * 0.5) else
                           "смотреть" if profit and profit > 0 else "мимо" if profit is not None else "смотреть")
@@ -542,7 +552,12 @@ def investigate(item: dict, cfg: dict, photos: int = 3, use_web: bool | None = N
     use_web = bool(cfg.get("hunt_ai_web", True)) if use_web is None else use_web
     look: dict = {}
     err = ""
-    imgs = [u for u in (item.get("images") or []) if u][: max(1, photos)]
+    try:  # v5.7: те же правила выбора фото, что у vision-проверки (бирки крупно, общий вид, без дублей)
+        imgs = [u for u, _h in vision_ai.photo_plan(item, max(1, photos))]
+    except Exception:  # noqa: BLE001
+        imgs = []
+    if not imgs:
+        imgs = [u for u in (item.get("images") or []) if u][: max(1, photos)]
     if vision_ai.configured(cfg) and imgs:
         try:
             b64 = [b for _i, b in vision_ai._download(imgs)]

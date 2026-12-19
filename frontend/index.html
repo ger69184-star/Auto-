@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Auto-Avito 5.6.0 — Avito · Юла · Мешок · комбайн ресейлера</title>
+  <title>Auto-Avito 5.7.0 — Avito · Юла · Мешок · комбайн ресейлера</title>
   <meta name="description" content="Auto-Avito — локальный комбайн ресейлера: поиск, оценка подлинности и расчёт маржи брендовых вещей на Avito, Юле и Мешке" />
   <meta name="theme-color" content="#0a0d14" />
   <meta name="color-scheme" content="dark light" />
@@ -25,7 +25,7 @@
         <div class="brand-left">
           <div class="logo-mark">A</div>
           <div class="logo-texts">
-            <div class="logo-title">Auto-Avito <span class="ver-tag">5.6.0</span></div>
+            <div class="logo-title">Auto-Avito <span class="ver-tag">5.7.0</span></div>
             <div class="logo-sub">Avito · Юла · Мешок</div>
           </div>
         </div>
@@ -70,6 +70,9 @@
         </button>
         <button class="nav-btn" data-tab="stats">
           <span>📊 Статистика и маржа</span>
+        </button>
+        <button class="nav-btn" data-tab="about">
+          <span>ℹ️ О программе</span>
         </button>
       </nav>
 
@@ -141,6 +144,13 @@
               <label class="src-pill src-youla"><input type="checkbox" data-src="youla" checked /><span>🟣 Юла</span></label>
               <label class="src-pill src-meshok"><input type="checkbox" data-src="meshok" checked /><span>🟠 Мешок</span></label>
               <span class="muted" id="source-hint">Каждая площадка сканируется в своём потоке — падение одной не тормозит остальные</span>
+            </div>
+            <div class="source-bar search-mode-bar" id="search-mode-pills" role="radiogroup" aria-label="Режим поиска объявлений">
+              <span class="preset-label">Режим поиска:</span>
+              <label class="mode-pill" title="Как в версии 2.0: только Avito, запрос как есть — быстрее всех и почти без капч"><input type="radio" name="search-mode" value="v2" /><span>🧭 v2 · Классика</span></label>
+              <label class="mode-pill" title="Как в версии 3.0: Avito + Юла + Мешок параллельно, бренды латиницей и кириллицей"><input type="radio" name="search-mode" value="v3" /><span>🛒 v3 · Мульти-площадки</span></label>
+              <label class="mode-pill" title="Как сейчас (5.x): матрица запросов Smart Hunter, умный потолок цены и ⛏ дожим — максимум находок"><input type="radio" name="search-mode" value="v5" checked /><span>🎯 v5 · Smart Hunter</span></label>
+              <span class="muted" id="search-mode-hint">все площадки, матрица запросов и дожим — максимум находок</span>
             </div>
 
             <form id="manual-scan-form" class="scan-form">
@@ -697,6 +707,22 @@
                 </div>
               </label>
               <label class="check-card">
+                <input type="checkbox" id="set-blind-double" />
+                <div>
+                  <div class="check-title">🧠 Вторая проверка спорных «ДА»</div>
+                  <div class="muted">Если ИИ ответил «ДА» неуверенно (меньше 80%), он смотрит те же фото ещё раз в другом порядке — находка засчитывается, только если оба раза «ДА». Меньше ложных находок, но такой лот проверяется вдвое дольше</div>
+                </div>
+              </label>
+              <div class="field">
+                <label for="set-search-mode">🔀 Режим поиска объявлений (по умолчанию для ручного скана, фильтров и автоскана)</label>
+                <select id="set-search-mode">
+                  <option value="v2">🧭 v2 · Классика — только Avito, запрос как есть (как в 2.0)</option>
+                  <option value="v3">🛒 v3 · Мульти-площадки — Avito + Юла + Мешок (как в 3.0)</option>
+                  <option value="v5">🎯 v5 · Smart Hunter — матрица запросов и дожим (как в 5.x)</option>
+                </select>
+                <div class="muted" id="set-search-mode-desc">Фильтры качества (реплики, перекупы, мусор, достоверность) работают во всех режимах. Снайпер и «👁 Слепая охота» ищут по-своему.</div>
+              </div>
+              <label class="check-card">
                 <input type="checkbox" id="set-price-cap" />
                 <div>
                   <div class="check-title">🎯 Умный потолок цены в запросе</div>
@@ -1208,6 +1234,50 @@
             </div>
           </div>
           <div id="stats" class="stats-grid"></div>
+        </section>
+
+        <!-- ВКЛАДКА 10: О ПРОГРАММЕ (v5.7) -->
+        <section id="tab-about" class="tab">
+          <div class="page-head">
+            <div>
+              <h1>ℹ️ О программе</h1>
+              <p class="muted">Auto-Avito <span id="about-version">5.7.0</span> — локальный комбайн ресейлера брендовой одежды и обуви</p>
+            </div>
+          </div>
+          <div class="about-grid">
+            <div class="panel about-card">
+              <h3 class="section-title">🧥 Что делает программа</h3>
+              <p>Ищет недооценённые брендовые вещи (одежду, обувь, аксессуары) на <b>Avito</b>, <b>Юле</b> и <b>Мешке</b> и показывает только те, на которых можно заработать при перепродаже.</p>
+              <ul class="about-list">
+                <li>🔎 Сканирует площадки по брендам, моделям и вашим фильтрам — вручную, по расписанию и «снайпером» по самым свежим объявлениям.</li>
+                <li>🧹 Отсеивает мусор, детали, реплики, перекупов и магазины, проверяет достоверность фото и схлопывает дубли.</li>
+                <li>💰 Считает рыночную цену, чистую прибыль с комиссией и доставкой, ROI и прогноз продажи — лучшие сделки попадают в «🔥 Весь жир».</li>
+                <li>👁 ИИ-зрение и свой ИИ «🎯 Авто-Охотник» смотрят фото, находят вещи без бренда в названии («👁 Слепая охота») и пробивают цену в интернете.</li>
+                <li>📲 Присылает лучшие находки в Telegram, ведёт корзину «⭐ На выкуп» и статистику маржи.</li>
+                <li>🔒 Всё работает на вашем компьютере: база, настройки и ИИ — локально, без облака и регистрации.</li>
+              </ul>
+            </div>
+            <div class="panel about-card">
+              <h3 class="section-title">🔗 Ссылки</h3>
+              <div class="about-links">
+                <a class="about-link" id="about-tg" href="https://t.me/Negroid333larp" target="_blank" rel="noopener noreferrer">
+                  <span class="about-ico">✈️</span><span><b>Telegram автора</b><br /><span class="muted">@Negroid333larp</span></span></a>
+                <a class="about-link" id="about-repo" href="https://github.com/ger69184-star/Auto-/tree/main" target="_blank" rel="noopener noreferrer">
+                  <span class="about-ico">🐙</span><span><b>Официальный репозиторий</b><br /><span class="muted">github.com/ger69184-star/Auto- · ветка <code>main</code></span></span></a>
+                <a class="about-link" id="about-zip" href="https://github.com/ger69184-star/Auto-/archive/refs/heads/main.zip" target="_blank" rel="noopener noreferrer">
+                  <span class="about-ico">📦</span><span><b>Скачать последнюю версию (ZIP)</b><br /><span class="muted">ветка main — или запустите <code>update.bat</code></span></span></a>
+              </div>
+              <p class="muted about-note">Скачивайте программу только из официального репозитория (ветка <code>main</code>) — копии с других сайтов могут быть изменены.</p>
+              <h3 class="section-title">🔀 Режимы поиска</h3>
+              <ul class="about-list" id="about-modes">
+                <li>🧭 <b>v2 · Классика</b> — только Avito, запрос как есть (как в 2.0)</li>
+                <li>🛒 <b>v3 · Мульти-площадки</b> — Avito + Юла + Мешок параллельно (как в 3.0)</li>
+                <li>🎯 <b>v5 · Smart Hunter</b> — матрица запросов и дожим (как в 5.x)</li>
+              </ul>
+              <h3 class="section-title">📄 Лицензия</h3>
+              <p class="muted">MIT License © 2026 ger69184-star — свободно используйте, изменяйте и распространяйте с сохранением уведомления об авторских правах. Полный текст — файл <code>LICENSE</code> в папке программы. Программа предоставляется «как есть», без гарантий.</p>
+            </div>
+          </div>
         </section>
 
       </div>

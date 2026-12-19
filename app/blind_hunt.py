@@ -10,7 +10,6 @@ v5.6: по каждой находке ИИ-охотник ищет в инте�
 """
 from __future__ import annotations
 
-import json
 import logging
 import re
 import threading
@@ -91,34 +90,56 @@ def candidates(items: list[dict], cfg: dict | None = None, limit: int | None = N
     return out
 
 
+# v5.7: масс-маркет, который маленькая модель иногда называет «брендом» при ответе ДА — это не находка
+MASS_MARKET = (
+    "zara", "h&m", "hm", "bershka", "pull&bear", "pull and bear", "stradivarius", "gloria jeans", "uniqlo",
+    "mango", "reserved", "cropp", "sinsay", "o'stin", "ostin", "befree", "love republic", "lc waikiki",
+    "koton", "colin's", "defacto", "shein", "terranova", "incity", "sela", "твое", "tvoe", "kari", "demix",
+    "noname", "no name", "без бренда", "масс-маркет", "mass market", "китай", "aliexpress",
+)
+_MASS_RX = re.compile(r"(?<![a-zа-я0-9])(?:" + "|".join(re.escape(m) for m in MASS_MARKET) + r")(?![a-zа-я0-9])", re.I)
+
+
+def is_mass_market(brand: str) -> bool:
+    return bool(_MASS_RX.search(str(brand or "")))
+
+
 def parse_answer(text: str) -> dict:
-    """Ответ модели (JSON или свободный текст «ДА, Rick Owens — авангард») → {yes, brand, style, confidence}."""
+    """
+    Ответ модели (JSON или свободный текст «ДА, Rick Owens — авангард») → {yes, brand, style, confidence, parsed}.
+    parsed=False — ответ не разобрать (ни JSON, ни явного ДА/НЕТ): ask() переспросит модель один раз.
+    """
+    from app import ai_json
+
     t = (text or "").strip()
-    data: dict | None = None
-    if t:
-        m = re.search(r"\{.*\}", t, re.S)
-        if m:
-            try:
-                data = json.loads(m.group(0))
-            except (TypeError, ValueError):
-                data = None
-    if isinstance(data, dict):
-        ans = str(data.get("answer") or data.get("ответ") or data.get("verdict") or "").strip()
-        yes = bool(_YES_RE.search(ans)) or ans.lower() in ("true", "1")
-        try:
-            conf = int(float(data.get("confidence") or (70 if yes else 0)))
-        except (TypeError, ValueError):
-            conf = 70 if yes else 0
+    data = ai_json.extract_json(t, want=("answer", "ответ", "verdict")) if t else None
+    if isinstance(data, dict) and any(k in data for k in ("answer", "ответ", "verdict", "brand", "бренд")):
+        raw_ans = data.get("answer", data.get("ответ", data.get("verdict")))
+        if isinstance(raw_ans, bool):
+            yes = raw_ans
+        else:
+            ans = str(raw_ans or "").strip()
+            yes = bool(_YES_RE.search(ans)) or ans.lower() in ("true", "1", "archive", "архив", "люкс", "luxury")
+        conf = ai_json.confidence(data.get("confidence", data.get("уверенность")), default=70 if yes else 0)
         from app.hunt_ai import _brand_or_empty
 
         brand = _brand_or_empty(data.get("brand") or data.get("бренд"))
         style = str(data.get("style") or data.get("стиль") or "").strip()[:80]
-        return {"yes": yes, "brand": brand, "style": style, "confidence": max(0, min(100, conf))}
-    if _NO_RE.search(t) or not t:
-        return {"yes": False, "brand": "", "style": "", "confidence": 0}
+        res = {"yes": yes, "brand": brand, "style": style, "confidence": conf, "parsed": True}
+        if yes and brand and is_mass_market(brand):
+            # «ДА, Zara» — модель сама себе противоречит: масс-маркет по условию задачи — НЕТ
+            res.update(yes=False, confidence=min(conf, 30), mass_market=True)
+        return res
+    if not t:
+        return {"yes": False, "brand": "", "style": "", "confidence": 0, "parsed": False}
+    if _NO_RE.search(t):
+        return {"yes": False, "brand": "", "style": "", "confidence": 0, "parsed": True}
     yes = bool(_YES_RE.search(t))
     rest = re.sub(r"^\W*(?:да|yes)\W*", "", t, flags=re.I).strip()
-    return {"yes": yes, "brand": "", "style": rest[:80], "confidence": 70 if yes else 0}
+    if yes and is_mass_market(rest[:80]):
+        return {"yes": False, "brand": "", "style": rest[:80], "confidence": 30, "parsed": True, "mass_market": True}
+    return {"yes": yes, "brand": "", "style": rest[:80] if yes else "", "confidence": 70 if yes else 0,
+            "parsed": yes}
 
 
 def guess_label(res: dict) -> str:
@@ -126,26 +147,79 @@ def guess_label(res: dict) -> str:
     return " — ".join(parts) if parts else "дизайнерская вещь"
 
 
+REPAIR_PROMPT = (
+    "Твой прошлый ответ не удалось разобрать. Посмотри на фото ещё раз и верни ТОЛЬКО одну строку JSON без "
+    'пояснений: {"answer": "ДА" или "НЕТ", "brand": "бренд или пусто", "style": "2–5 слов", "confidence": 0-100}'
+)
+DOUBLE_CHECK_BELOW = 80   # «ДА» увереннее этого не перепроверяем
+
+
+def _photos(item: dict, cfg: dict) -> list[str]:
+    """v5.7: те же правила выбора фото, что у vision-проверки — бирки крупно, общий вид, детали, без дублей."""
+    from app import vision_ai
+
+    n = max(1, min(6, int(cfg.get("blind_photos") or DEFAULT_PHOTOS)))
+    try:
+        urls = [u for u, _hint in vision_ai.photo_plan(item, n)]
+    except Exception:  # noqa: BLE001
+        urls = []
+    if not urls:
+        urls = [u for u in (item.get("images") or []) if isinstance(u, str) and u.startswith("http")][:n]
+    return urls
+
+
+def _remember(item: dict, res: dict) -> None:
+    with _LOCK:
+        _CACHE[_key(item)] = res
+        while len(_CACHE) > _CACHE_MAX:
+            _CACHE.popitem(last=False)
+
+
 def ask(item: dict, cfg: dict, timeout: int = 90) -> dict:
-    """Один лот → vision-модель. Ошибки сети/модели не роняют прогон: {"yes": False, "error": "..."}."""
+    """
+    Один лот → vision-модель. Ошибки сети/модели не роняют прогон: {"yes": False, "error": "..."}.
+    v5.7: фото по vision_ai.photo_plan; неразборчивый ответ — один переспрос строгим JSON; спорное «ДА»
+    (уверенность < 80) — вторая проверка с фото в другом порядке (Настройки: blind_double_check), находка
+    засчитывается, только если модель оба раза сказала «ДА».
+    """
     from app import hunt_ai, vision_ai
 
-    imgs = [u for u in (item.get("images") or []) if u][: max(1, int(cfg.get("blind_photos") or DEFAULT_PHOTOS))]
+    imgs = _photos(item, cfg)
     try:
-        b64 = [b for _i, b in vision_ai._download(imgs)]
+        pairs = vision_ai._download(imgs)
+        b64 = [b for _i, b in pairs]
         if not b64:
             return {"yes": False, "brand": "", "style": "", "confidence": 0, "error": "фото не загрузились"}
         title = (item.get("title") or "").strip()[:120]
         prompt = BLIND_PROMPT + (f"\nНазвание объявления: «{title}»" if title else "") + hunt_ai.prompt_knowledge(cfg)
         text = vision_ai.call_model(b64, prompt, cfg, timeout=timeout)
+        res = parse_answer(text)
+        repaired = False
+        if not res.get("parsed") and (text or "").strip():
+            text2 = vision_ai.call_model(b64, REPAIR_PROMPT, cfg, timeout=timeout)
+            res2 = parse_answer(text2)
+            if res2.get("parsed"):
+                res, text, repaired = res2, text2, True
+        checked = False
+        if (res.get("yes") and len(b64) >= 2 and int(res.get("confidence") or 0) < DOUBLE_CHECK_BELOW
+                and cfg.get("blind_double_check", True)):
+            text3 = vision_ai.call_model(list(reversed(b64)), prompt, cfg, timeout=timeout)
+            res3 = parse_answer(text3)
+            checked = True
+            if res3.get("parsed") and not res3.get("yes"):
+                res = {**res, "yes": False, "confidence": min(int(res.get("confidence") or 0), 40),
+                       "second_opinion": "НЕТ"}
+            elif res3.get("yes"):
+                res = {**res, "confidence": min(int(res.get("confidence") or 0), int(res3.get("confidence") or 0)) or 60,
+                       "brand": res.get("brand") or res3.get("brand") or "", "second_opinion": "ДА"}
     except Exception as e:  # noqa: BLE001
         return {"yes": False, "brand": "", "style": "", "confidence": 0, "error": str(e)[:160]}
-    res = parse_answer(text)
     res["raw"] = (text or "")[:300]
-    with _LOCK:
-        _CACHE[_key(item)] = res
-        while len(_CACHE) > _CACHE_MAX:
-            _CACHE.popitem(last=False)
+    if repaired:
+        res["repaired"] = True
+    if checked:
+        res["double_checked"] = True
+    _remember(item, res)
     return res
 
 
@@ -157,6 +231,7 @@ def judge(items: list[dict], cfg: dict, on_progress=None) -> tuple[list[dict], d
     found: list[dict] = []
     stats = {"asked": 0, "yes": 0, "errors": 0, "last_error": ""}
     total = len(items)
+    in_row = 0  # ошибок подряд
     for i, it in enumerate(items, 1):
         if on_progress:
             try:
@@ -168,9 +243,16 @@ def judge(items: list[dict], cfg: dict, on_progress=None) -> tuple[list[dict], d
         if res.get("error"):
             stats["errors"] += 1
             stats["last_error"] = res["error"]
-            if stats["errors"] >= 3 and not stats["yes"]:
-                break  # сервер модели не отвечает — не тратим время на остальных
+            in_row += 1
+            # v5.7: сервер модели упал посреди прогона — тоже останавливаемся (раньше только если «ДА» ещё не было)
+            if in_row >= 3:
+                stats["stopped"] = True
+                break
             continue
+        in_row = 0
+        for k in ("double_checked", "repaired", "mass_market"):
+            if res.get(k):
+                stats[k] = stats.get(k, 0) + 1
         if res.get("yes") and int(res.get("confidence") or 0) >= MIN_CONFIDENCE:
             it["blind_find"] = {"guess": guess_label(res), **{k: res.get(k) for k in ("brand", "style", "confidence")}}
             web = web_check(it, res, cfg)

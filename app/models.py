@@ -75,6 +75,7 @@ class ScanManual(BaseModel):
     kinds: list[str] = Field(default_factory=list, description="v5.4: виды вещей — jackets, sweaters, tshirts, pants, "
                              "jeans, glasses, accessories, footwear; пусто = по полю «Категория»")
     mode: str = "normal"  # normal | fat («🔥 Весь жир») | archive (v5.3 «💎 Архив и Люкс» — строго по пулу)
+    search_mode: str = ""  # v5.7: v2 «Классика» | v3 «Мульти-площадки» | v5 «Smart Hunter»; пусто — из настроек
 
 
 class BlacklistSellerRequest(BaseModel):

@@ -79,12 +79,18 @@ if __name__ == "__main__":
     print("  Не закрывайте это окно во время работы с приложением.")
     print("=" * 60)
 
+    # v5.7: по умолчанию сервер слушает только этот компьютер — у API нет пароля, а в настройках лежит токен
+    # Telegram-бота. Открыть программу с телефона по Wi-Fi: set HOST=0.0.0.0 перед start.bat
+    host = (os.getenv("HOST") or "127.0.0.1").strip() or "127.0.0.1"
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        print(f"  ВНИМАНИЕ: HOST={host} — программа доступна другим устройствам в вашей сети.")
+
     if os.getenv("AUTO_OPEN_BROWSER", "0") == "1":
         threading.Thread(target=_open_browser_later, args=(url, port), daemon=True).start()
 
     uvicorn.run(
         "app.main:app",
-        host="0.0.0.0",
+        host=host,
         port=port,
         reload=False,
         use_colors=use_colors,

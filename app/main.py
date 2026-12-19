@@ -18,7 +18,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from app import __version__, blacklist, db, fetcher, guest_engine, hunt_ai, hunter, ollama_setup, photo_match, scheduler, settings, telegram, vision, vision_ai, vision_local
+import app as app_meta
+from app import __version__, blacklist, db, fetcher, guest_engine, hunt_ai, hunter, ollama_setup, photo_match, scheduler, search_modes, settings, telegram, vision, vision_ai, vision_local
 from app.avito import unlock_avito_interactive
 from app.config import AVITO_BASE, BRAND_EST_RESALE, SOURCES, known_brands, normalize_sources, source_from_url
 from app.importer import fetch_item_any, import_text
@@ -66,7 +67,10 @@ app = FastAPI(title="Auto-Avito — комбайн ресейлера одежд
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    # v5.7: интерфейс открывается с того же адреса, что и API, — CORS нужен только для локальных инструментов.
+    # Раньше стояло «*»: любой открытый сайт мог дёргать API программы (читать настройки с токеном Telegram,
+    # удалять лоты). Теперь чужие сайты получают отказ браузера.
+    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$",
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -84,6 +88,32 @@ def _comm() -> float:
 @app.get("/api/health")
 def health():
     return {"status": "ok", "version": __version__}
+
+
+@app.get("/api/about")
+def about():
+    """v5.7 «ℹ️ О программе»: версия, автор, официальный репозиторий (ветка main), лицензия, режимы поиска."""
+    return {
+        "name": app_meta.APP_NAME,
+        "version": __version__,
+        "telegram": app_meta.TELEGRAM,
+        "telegram_url": app_meta.TELEGRAM_URL,
+        "repo_url": app_meta.REPO_URL,
+        "repo_branch": app_meta.REPO_BRANCH,
+        "repo_branch_url": app_meta.REPO_BRANCH_URL,
+        "repo_zip_url": app_meta.REPO_ZIP_URL,
+        "license": app_meta.LICENSE_NAME,
+        "search_mode": settings.load_settings().get("search_mode", search_modes.DEFAULT_MODE),
+        "search_modes": search_modes.public_list(),
+    }
+
+
+@app.get("/api/search_modes")
+def search_modes_list():
+    return {
+        "current": settings.load_settings().get("search_mode", search_modes.DEFAULT_MODE),
+        "modes": search_modes.public_list(),
+    }
 
 
 @app.get("/api/brands")
@@ -116,8 +146,8 @@ def sources():
 @app.post("/api/scan/manual")
 async def scan_manual(payload: ScanManual):
     log.info(
-        "Ручной скан [%s]: запрос=%r, тип=%s, виды=%s, регион=%s, стр=%s, площадки=%s",
-        payload.mode, payload.query or "(топ-бренды)", payload.item_type, ",".join(payload.kinds) or "-",
+        "Ручной скан [%s, поиск %s]: запрос=%r, тип=%s, виды=%s, регион=%s, стр=%s, площадки=%s",
+        payload.mode, payload.search_mode or "из настроек", payload.query or "(топ-бренды)", payload.item_type, ",".join(payload.kinds) or "-",
         payload.region, payload.pages,
         ",".join(payload.sources) or "(из настроек)",
     )
@@ -825,6 +855,27 @@ async def test_proxies():
 # ---------------------------------------------------------------------------
 # Подбор по фото (v4.0: app/photo_match — форма + цвет + тот же снимок)
 # ---------------------------------------------------------------------------
+def _public_http_url(u: str) -> bool:
+    """v5.7: ссылка на фото — только http(s) на публичный хост (без localhost / 192.168… / 10… / file://)."""
+    import ipaddress
+    from urllib.parse import urlsplit
+
+    try:
+        parts = urlsplit(u)
+    except ValueError:
+        return False
+    host = (parts.hostname or "").strip().lower().rstrip(".")
+    if parts.scheme not in ("http", "https") or not host:
+        return False
+    if host == "localhost" or host.endswith((".localhost", ".local", ".lan", ".internal", ".home")):
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return "." in host  # обычное доменное имя
+    return ip.is_global
+
+
 async def _ref_from_request(file: UploadFile | None, image_url: str) -> tuple[dict | None, str]:
     if file and file.filename:
         data = await file.read()
@@ -836,8 +887,8 @@ async def _ref_from_request(file: UploadFile | None, image_url: str) -> tuple[di
         return ref, "" if ref else "Не удалось прочитать изображение (поддерживаются JPG, PNG, WEBP)"
     u = (image_url or "").strip()
     if u:
-        if not u.startswith("http"):
-            return None, "Ссылка на фото должна начинаться с http(s)://"
+        if not _public_http_url(u):
+            return None, "Нужна публичная ссылка на фото: http(s)://… (не localhost и не адрес домашней сети)"
         ref = await asyncio.to_thread(vision.photo_check_url, u, 10)
         return ref, "" if ref else ("Не удалось скачать фото по ссылке (площадка не отдала картинку). "
                                     "Сохраните фото и загрузите файлом или вставьте скриншот Ctrl+V.")

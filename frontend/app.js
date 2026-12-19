@@ -128,6 +128,12 @@ function scoreColor(s) {
   return "#60a5fa";
 }
 
+// v5.7: в href — только http(s)-ссылки (javascript:/data: из импорта или чужой страницы не пройдут)
+function safeUrl(u) {
+  const s = String(u || "").trim();
+  return /^https?:\/\//i.test(s) ? s : "#";
+}
+
 function fmtPrice(p) {
   if (p == null) return "—";
   return new Intl.NumberFormat("ru-RU").format(p) + " ₽";
@@ -200,6 +206,8 @@ function switchTab(tab) {
     refreshOllama();
   } else if (tab === "stats") {
     loadStats();
+  } else if (tab === "about") {
+    loadAbout();
   }
 }
 
@@ -362,9 +370,9 @@ function huntBoxHtml(l) {
   const src = (web.sources || []).slice(0, 4).map((s) => {
     let host = s.url;
     try { host = new URL(s.url).hostname.replace(/^www\./, ""); } catch (e) { /* оставляем как есть */ }
-    return `<a href="${esc(s.url)}" target="_blank" rel="noopener noreferrer" title="${esc(s.title)}">${esc(host)} · ${fmtPrice(s.price)}</a>`;
+    return `<a href="${esc(safeUrl(s.url))}" target="_blank" rel="noopener noreferrer" title="${esc(s.title)}">${esc(host)} · ${fmtPrice(s.price)}</a>`;
   }).join(" · ");
-  const ex = (comps.examples || []).slice(0, 3).map((x) => `<a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(String(x.title || "").slice(0, 40))} — ${fmtPrice(x.price)}</a>`).join(" · ");
+  const ex = (comps.examples || []).slice(0, 3).map((x) => `<a href="${esc(safeUrl(x.url))}" target="_blank" rel="noopener">${esc(String(x.title || "").slice(0, 40))} — ${fmtPrice(x.price)}</a>`).join(" · ");
   return `<div class="hunt-box">
     <b>🎯 ИИ-охотник: <span class="${vcls}">${esc(d.verdict || "—")}</span></b>
     ${d.resale ? ` · перепродажа ~<b>${fmtPrice(d.resale)}</b>` : ""}${d.profit != null && d.profit !== 0 ? ` · <span class="${d.profit > 0 ? "pos" : "neg"}">${d.profit > 0 ? "+" : ""}${fmtPrice(d.profit)}</span>` : ""}
@@ -631,7 +639,7 @@ function cardHtml(l) {
   const reasons = (l.reasons || []).slice(0, 3).map((r) => `<li>${esc(r)}</li>`).join("");
 
   const titleEl = l.url
-    ? `<a class="title-link" href="${esc(l.url)}" target="_blank" rel="noopener">${esc(l.title || "Объявление")} ↗</a>`
+    ? `<a class="title-link" href="${esc(safeUrl(l.url))}" target="_blank" rel="noopener">${esc(l.title || "Объявление")} ↗</a>`
     : `<div class="title-link">${esc(l.title || "(без названия)")}</div>`;
 
   return `
@@ -924,7 +932,7 @@ function renderInspectModal(l) {
         <button type="button" class="btn sm" id="ins-hunt-ai" title="Свой ИИ программы смотрит фото, ищет бренд, розничную цену и цены б/у в интернете и похожие лоты в базе → брать / смотреть / мимо">🎯 ИИ-охотник: пробить цену</button>
         ${lensLinks(curImg) ? `<a class="btn sm" href="${esc(lensLinks(curImg).google)}" target="_blank" rel="noopener">🔍 Пробить: Google Lens ↗</a>
         <a class="btn sm" href="${esc(lensLinks(curImg).yandex)}" target="_blank" rel="noopener">🔍 Пробить: Яндекс ↗</a>` : ""}
-        ${l.url ? `<a class="btn sm" href="${esc(l.url)}" target="_blank" rel="noopener">Открыть: ${esc(l.source_label || "площадка")} ↗</a>` : ""}
+        ${l.url ? `<a class="btn sm" href="${esc(safeUrl(l.url))}" target="_blank" rel="noopener">Открыть: ${esc(l.source_label || "площадка")} ↗</a>` : ""}
       </div>
     </div>
 
@@ -962,7 +970,7 @@ function renderInspectModal(l) {
       ${l.location ? `<div class="muted">📍 ${esc(l.location)} ${l.posted_at ? "· " + esc(l.posted_at) : ""}</div>` : ""}
 
       <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
-        <span class="muted">👤 Продавец: <b>${esc(sellerLine || "не указан — нажмите «Догрузить»")}</b>${l.seller_url ? ` · <a href="${esc(l.seller_url)}" target="_blank" rel="noopener">профиль ↗</a>` : ""}</span>
+        <span class="muted">👤 Продавец: <b>${esc(sellerLine || "не указан — нажмите «Догрузить»")}</b>${l.seller_url ? ` · <a href="${esc(safeUrl(l.seller_url))}" target="_blank" rel="noopener">профиль ↗</a>` : ""}</span>
         ${l.seller || l.seller_id ? `<button type="button" class="btn sm danger-outline" id="ins-block-seller">🚫 В бан</button>` : ""}
       </div>
 
@@ -1171,7 +1179,7 @@ function renderInspectModal(l) {
         simEl.textContent = "🧩 Похожих лотов этого бренда и типа в базе пока нет";
         return;
       }
-      const ex = (r.items || []).slice(0, 4).map((x) => `<a href="${esc(x.url)}" target="_blank" rel="noopener" title="${esc(x.title || "")}">${fmtPrice(x.price)}</a>`).join(" · ");
+      const ex = (r.items || []).slice(0, 4).map((x) => `<a href="${esc(safeUrl(x.url))}" target="_blank" rel="noopener" title="${esc(x.title || "")}">${fmtPrice(x.price)}</a>`).join(" · ");
       simEl.innerHTML = `🧩 В базе ${r.n} похожих: медиана <b>${fmtPrice(r.median)}</b>, от ${fmtPrice(r.min)}${r.cheaper_than_pct != null ? ` · этот дешевле ${r.cheaper_than_pct}% из них` : ""}${ex ? `<br>${ex}` : ""}`;
     }).catch(() => simEl.remove());
   }
@@ -1562,6 +1570,7 @@ function renderScanReport(r) {
   const metrics = `
     <div class="report-metrics">
       ${r.mode === "fat" ? `<span class="metric-pill" style="border-color:var(--fat);color:var(--fat)">🔥 Режим «Весь жир»</span>` : ""}
+      ${SEARCH_MODES[r.search_mode] ? `<span class="metric-pill" title="${esc(SEARCH_MODES[r.search_mode].short)}">${esc(SEARCH_MODES[r.search_mode].label)}</span>` : ""}
       ${r.filters_run != null ? `<span class="metric-pill">Фильтров: <b>${r.filters_run}</b></span>` : ""}
       <span class="metric-pill">Найдено: <b>${r.raw_found ?? 0}</b></span>
       <span class="metric-pill">Отсеяно мусора: <b>${r.junk_filtered ?? 0}</b></span>
@@ -1698,6 +1707,7 @@ function buildScanPayload(mode) {
     sources: selectedSources(),
     kinds: mode === "normal" ? selectedKinds.slice() : [],
     mode,
+    search_mode: currentSearchMode(),
   };
 }
 
@@ -2782,6 +2792,9 @@ async function loadSettings() {
     document.getElementById("set-blind-interval").value = s.blind_interval_min ?? 30;
     document.getElementById("set-hunt-web").checked = s.hunt_ai_web !== false;
     document.getElementById("set-blind-youla").checked = s.blind_youla !== false;
+    document.getElementById("set-blind-double").checked = s.blind_double_check !== false;
+    document.getElementById("set-search-mode").value = SEARCH_MODES[s.search_mode] ? s.search_mode : "v5";
+    setSearchMode(s.search_mode, false);
     document.getElementById("set-min-photos").value = s.min_photos ?? 2;
     document.getElementById("set-cred-min").value = s.cred_min_score ?? 45;
     fillHunterForm(s);
@@ -3138,6 +3151,8 @@ document.getElementById("save-settings").addEventListener("click", async () => {
     blind_interval_min: numOr(document.getElementById("set-blind-interval").value, 30),
     hunt_ai_web: document.getElementById("set-hunt-web").checked,
     blind_youla: document.getElementById("set-blind-youla").checked,
+    blind_double_check: document.getElementById("set-blind-double").checked,
+    search_mode: document.getElementById("set-search-mode").value,
   };
   if (!payload.sources_enabled.length) {
     toast("Оставьте включённой хотя бы одну площадку", true);
@@ -3334,6 +3349,57 @@ async function loadStats() {
   }
   ensureSourcesSelected();
 })();
+// v5.7 🔀 Режим поиска объявлений: v2 «Классика» / v3 «Мульти-площадки» / v5 «Smart Hunter»
+const SEARCH_MODES = {
+  v2: { label: "🧭 v2 · Классика", short: "только Avito, запрос как есть — быстро и почти без капч" },
+  v3: { label: "🛒 v3 · Мульти-площадки", short: "Avito + Юла + Мешок параллельно, латиница + кириллица" },
+  v5: { label: "🎯 v5 · Smart Hunter", short: "все площадки, матрица запросов и дожим — максимум находок" },
+};
+function currentSearchMode() {
+  const r = document.querySelector('input[name="search-mode"]:checked');
+  return r && SEARCH_MODES[r.value] ? r.value : "v5";
+}
+function setSearchMode(mode, save) {
+  const m = SEARCH_MODES[mode] ? mode : "v5";
+  document.querySelectorAll('input[name="search-mode"]').forEach((r) => { r.checked = r.value === m; });
+  const hint = document.getElementById("search-mode-hint");
+  if (hint) hint.textContent = SEARCH_MODES[m].short;
+  // v2 ищет только на Avito — Юла и Мешок в этом режиме приглушены
+  document.querySelectorAll("#source-pills .src-pill").forEach((p) => {
+    const inp = p.querySelector("input[data-src]");
+    p.classList.toggle("mode-off", m === "v2" && inp && inp.dataset.src !== "avito");
+  });
+  const sel = document.getElementById("set-search-mode");
+  if (sel) sel.value = m;
+  if (save) {
+    api("POST", "/api/settings", { search_mode: m })
+      .then(() => toast(`Режим поиска: ${SEARCH_MODES[m].label}`))
+      .catch((e) => toast(e.message, true));
+  }
+}
+document.getElementById("set-search-mode").addEventListener("change", (e) => setSearchMode(e.target.value, false));
+document.querySelectorAll('input[name="search-mode"]').forEach((r) => {
+  r.addEventListener("change", () => { if (r.checked) setSearchMode(r.value, true); });
+});
+
+// v5.7 ℹ️ О программе: версия и ссылки берутся с сервера (официальный репозиторий — только ветка main)
+async function loadAbout() {
+  try {
+    const a = await api("GET", "/api/about");
+    document.getElementById("about-version").textContent = a.version || "";
+    const set = (id, url) => { const el = document.getElementById(id); if (el && /^https:\/\//.test(url || "")) el.href = url; };
+    set("about-tg", a.telegram_url);
+    set("about-repo", a.repo_branch_url);
+    set("about-zip", a.repo_zip_url);
+    const ul = document.getElementById("about-modes");
+    if (ul && (a.search_modes || []).length) {
+      ul.innerHTML = a.search_modes.map((m) => `<li${m.id === a.search_mode ? ' class="pos"' : ""}>${esc(m.icon)} <b>${esc(m.label)}</b>${m.id === a.search_mode ? " · выбран" : ""} — ${esc(m.desc)}</li>`).join("");
+    }
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
 initBrandsAutocomplete();
 loadSizeOptions();
 loadSettings();
@@ -3364,9 +3430,9 @@ function lookupHtml(r) {
   const src = (web.sources || []).slice(0, 6).map((s) => {
     let host = s.url;
     try { host = new URL(s.url).hostname.replace(/^www\./, ""); } catch (e) { /* как есть */ }
-    return `<li>${s.kind === "б/у" ? "♻️" : "🏬"} <a href="${esc(s.url)}" target="_blank" rel="noopener noreferrer">${esc(host)}</a> — ${fmtPrice(s.price)} · ${esc(s.title)}</li>`;
+    return `<li>${s.kind === "б/у" ? "♻️" : "🏬"} <a href="${esc(safeUrl(s.url))}" target="_blank" rel="noopener noreferrer">${esc(host)}</a> — ${fmtPrice(s.price)} · ${esc(s.title)}</li>`;
   }).join("");
-  const ex = (comps.examples || []).slice(0, 4).map((x) => `<li>🧩 <a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(String(x.title || "").slice(0, 60))}</a> — ${fmtPrice(x.price)}</li>`).join("");
+  const ex = (comps.examples || []).slice(0, 4).map((x) => `<li>🧩 <a href="${esc(safeUrl(x.url))}" target="_blank" rel="noopener">${esc(String(x.title || "").slice(0, 60))}</a> — ${fmtPrice(x.price)}</li>`).join("");
   return rows.join("<br>") + (src || ex ? `<ul>${src}${ex}</ul>` : "");
 }
 document.getElementById("lookup-form").addEventListener("submit", async (e) => {
