@@ -212,6 +212,10 @@ def ask(item: dict, cfg: dict, timeout: int = 90) -> dict:
             elif res3.get("yes"):
                 res = {**res, "confidence": min(int(res.get("confidence") or 0), int(res3.get("confidence") or 0)) or 60,
                        "brand": res.get("brand") or res3.get("brand") or "", "second_opinion": "ДА"}
+            else:
+                # v5.8: второй ответ не разобрать — подтверждения нет; находка считается только при двух «ДА»
+                res = {**res, "yes": False, "confidence": min(int(res.get("confidence") or 0), 40),
+                       "second_opinion": "неразборчиво"}
     except Exception as e:  # noqa: BLE001
         return {"yes": False, "brand": "", "style": "", "confidence": 0, "error": str(e)[:160]}
     res["raw"] = (text or "")[:300]

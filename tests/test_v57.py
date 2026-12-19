@@ -382,15 +382,16 @@ class TestAboutAndLicense(unittest.TestCase):
         self.assertIn('name="search-mode"', page)
         self.assertIn('id="set-search-mode"', page)
 
-    def test_main_branch_everywhere(self):
-        for name in ("README.md", "update.bat"):
-            txt = (ROOT / name).read_text(encoding="utf-8")
-            self.assertNotIn("arena/", txt, name)
-        self.assertIn(b'set "BRANCH=main"\r\n', (ROOT / "update.bat").read_bytes())
+    def test_download_branch_everywhere(self):
+        # v5.8: скачивание и обновления — рабочая ветка; ссылка «Официальный репозиторий» осталась на main
+        self.assertIn(b'set "BRANCH=arena/937230a2-auto"\r\n', (ROOT / "update.bat").read_bytes())
         self.assertIn(b"'LICENSE'", (ROOT / "update.bat").read_bytes())
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
-        self.assertIn("archive/refs/heads/main.zip", readme)
-        self.assertIn("git clone -b main ", readme)
+        self.assertIn("archive/refs/heads/arena/937230a2-auto.zip", readme)
+        self.assertIn("git clone -b arena/937230a2-auto ", readme)
+        self.assertNotIn("archive/refs/heads/main.zip", readme)
+        self.assertNotIn("git clone -b main ", readme)
+        self.assertIn("https://github.com/ger69184-star/Auto-/tree/main", readme)
         self.assertIn("[MIT](LICENSE)", readme)
 
     def test_scan_log_tag(self):

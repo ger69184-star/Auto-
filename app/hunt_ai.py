@@ -135,8 +135,14 @@ def is_hunter_model(name: str) -> bool:
 
 
 def prompt_knowledge(cfg: dict) -> str:
-    """Для чужих моделей (облако, qwen3-vl:8b) знания программы добавляем в сам запрос; у auto-hunter они внутри."""
-    if (cfg.get("vision_ai_provider") or "") == "ollama" and is_hunter_model(str(cfg.get("vision_ai_model") or "")):
+    """
+    Для чужих моделей (облако, qwen3-vl:8b) знания программы добавляем в сам запрос. У «Авто-Охотника» они уже есть:
+    в Ollama — внутри модели, у встроенного ИИ (v5.8) — в системной подсказке каждого запроса.
+    """
+    provider = cfg.get("vision_ai_provider") or ""
+    if provider == "builtin":
+        return ""
+    if provider == "ollama" and is_hunter_model(str(cfg.get("vision_ai_model") or "")):
         return ""
     return "\nСПРАВКА ПРОГРАММЫ:\n" + knowledge_text(45) + "\n"
 

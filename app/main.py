@@ -19,7 +19,7 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 import app as app_meta
-from app import __version__, blacklist, db, fetcher, guest_engine, hunt_ai, hunter, ollama_setup, photo_match, scheduler, search_modes, settings, telegram, vision, vision_ai, vision_local
+from app import __version__, blacklist, db, fetcher, guest_engine, hunt_ai, hunter, local_ai, ollama_setup, photo_match, scheduler, search_modes, settings, telegram, vision, vision_ai, vision_local
 from app.avito import unlock_avito_interactive
 from app.config import AVITO_BASE, BRAND_EST_RESALE, SOURCES, known_brands, normalize_sources, source_from_url
 from app.importer import fetch_item_any, import_text
@@ -56,6 +56,8 @@ async def lifespan(app: FastAPI):
     except Exception as e:  # noqa: BLE001
         log.info("Пересчёт дублей фото при запуске пропущен: %s", e)
     yield
+    # v5.8 🧠 встроенный ИИ живёт вместе с программой: закрыли программу — освобождаем память
+    await asyncio.to_thread(local_ai.stop_server)
     task.cancel()
     try:
         await task
@@ -92,7 +94,10 @@ def health():
 
 @app.get("/api/about")
 def about():
-    """v5.7 «ℹ️ О программе»: версия, автор, официальный репозиторий (ветка main), лицензия, режимы поиска."""
+    """
+    v5.7 «ℹ️ О программе»: версия, автор, официальный репозиторий (ветка main), лицензия, режимы поиска.
+    v5.8: скачивание ZIP и update.bat — из рабочей ветки (download_branch).
+    """
     return {
         "name": app_meta.APP_NAME,
         "version": __version__,
@@ -102,6 +107,8 @@ def about():
         "repo_branch": app_meta.REPO_BRANCH,
         "repo_branch_url": app_meta.REPO_BRANCH_URL,
         "repo_zip_url": app_meta.REPO_ZIP_URL,
+        "download_branch": app_meta.DOWNLOAD_BRANCH,
+        "download_branch_url": app_meta.DOWNLOAD_BRANCH_URL,
         "license": app_meta.LICENSE_NAME,
         "search_mode": settings.load_settings().get("search_mode", search_modes.DEFAULT_MODE),
         "search_modes": search_modes.public_list(),
@@ -518,8 +525,8 @@ async def vision_ai_listing(lid: int):
     if not l:
         raise HTTPException(404, "Лот не найден")
     cfg = settings.load_settings()
-    if not cfg.get("vision_ai_base_url") or not cfg.get("vision_ai_model"):
-        raise HTTPException(400, "ИИ-зрение не настроено: Настройки → 👁️ ИИ-зрение (Ollama на ПК или ключ ProxyAPI)")
+    if cfg.get("vision_ai_provider") != "builtin" and (not cfg.get("vision_ai_base_url") or not cfg.get("vision_ai_model")):
+        raise HTTPException(400, "ИИ-зрение не настроено: Настройки → 👁️ ИИ-зрение (встроенный ИИ, Ollama или облако)")
     res = await asyncio.to_thread(vision_ai.analyze_listing, l, cfg)
     if not (res.get("error") and ((l.get("vision") or {}).get("ai") or {}).get("verdict")):
         db.save_vision(lid, {"ai": res})  # ошибка не затирает прошлый успешный вердикт
@@ -548,10 +555,13 @@ async def hunt_ai_listing(lid: int):
     if not l:
         raise HTTPException(404, "Лот не найден")
     cfg = settings.load_settings()
+    # v5.8: встроенный ИИ на процессоре думает дольше (запуск + 2 запроса к модели) — даём ему 8 минут
+    limit = 480 if cfg.get("vision_ai_provider") == "builtin" else 240
     try:
-        res = await asyncio.wait_for(asyncio.to_thread(hunt_ai.investigate, l, cfg), timeout=240)
+        res = await asyncio.wait_for(asyncio.to_thread(hunt_ai.investigate, l, cfg), timeout=limit)
     except asyncio.TimeoutError:  # noqa: UP041 — на Python 3.10 это другой класс
-        raise HTTPException(504, "ИИ-охотник не уложился в 4 минуты — модель перегружена, попробуйте ещё раз") from None
+        raise HTTPException(504, f"ИИ-охотник не уложился в {limit // 60} минут — модель перегружена, "
+                                 "попробуйте ещё раз") from None
     db.save_vision(lid, {"hunt": res})
     return db.get_listing(lid, commission_pct=_comm())
 
@@ -629,6 +639,60 @@ def vision_ai_ollama_use(payload: dict | None = None):
 @app.post("/api/vision-ai/ollama/cancel")
 def vision_ai_ollama_cancel():
     return ollama_setup.cancel()
+
+
+@app.get("/api/vision-ai/local")
+async def vision_ai_local_status():
+    """v5.8 🧠 Встроенный ИИ (без Ollama): скачан ли движок и модель, работает ли сервер, прогресс скачивания."""
+    return await asyncio.to_thread(local_ai.status)
+
+
+@app.post("/api/vision-ai/local/install")
+def vision_ai_local_install(payload: dict | None = None):
+    """v5.8 📥 Скачать встроенный ИИ (движок llama.cpp + Qwen3-VL-2B, ~1,6 ГБ) фоном и включить на нём ИИ-зрение."""
+    payload = payload or {}
+    backend = payload.get("backend")
+    res = local_ai.start_install(apply=payload.get("apply", True) is not False,
+                                 backend=str(backend) if backend is not None else None)
+    if not res.get("ok"):
+        raise HTTPException(409 if "Уже идёт" in res.get("error", "") else 400, res.get("error"))
+    return res
+
+
+@app.post("/api/vision-ai/local/start")
+def vision_ai_local_start():
+    res = local_ai.start_server_job()
+    if not res.get("ok"):
+        raise HTTPException(409, res.get("error"))
+    return res
+
+
+@app.post("/api/vision-ai/local/stop")
+def vision_ai_local_stop():
+    return local_ai.stop_server()
+
+
+@app.post("/api/vision-ai/local/use")
+def vision_ai_local_use():
+    """✅ Включить ИИ-зрение на встроенном ИИ (если он уже скачан)."""
+    if not local_ai.installed(settings.load_settings()):
+        raise HTTPException(400, "Встроенный ИИ ещё не скачан — нажмите «📥 Скачать встроенный ИИ»")
+    local_ai.apply_settings()
+    return {"ok": True, "model": local_ai.MODEL_ALIAS}
+
+
+@app.post("/api/vision-ai/local/cancel")
+def vision_ai_local_cancel():
+    return local_ai.cancel()
+
+
+@app.post("/api/vision-ai/local/remove")
+def vision_ai_local_remove():
+    """🗑 Удалить файлы встроенного ИИ (освободить ~1,6 ГБ)."""
+    res = local_ai.remove()
+    if not res.get("ok"):
+        raise HTTPException(409, res.get("error"))
+    return res
 
 
 @app.get("/api/settings/presets")
@@ -872,8 +936,28 @@ def _public_http_url(u: str) -> bool:
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
-        return "." in host  # обычное доменное имя
+        # обычное доменное имя; v5.8: и проверяем, куда оно указывает — «localtest.me» / «x.nip.io» ведут на
+        # 127.0.0.1 и в домашнюю сеть (там сам API программы и встроенный ИИ на 127.0.0.1)
+        return "." in host and _resolves_public(host)
     return ip.is_global
+
+
+def _resolves_public(host: str) -> bool:
+    """Все адреса домена — публичные. Домен не резолвится — пропускаем (скачивание всё равно не удастся)."""
+    import ipaddress
+    import socket
+
+    try:
+        infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+    except (OSError, UnicodeError):
+        return True
+    for info in infos:
+        try:
+            if not ipaddress.ip_address(str(info[4][0]).split("%", 1)[0]).is_global:
+                return False
+        except ValueError:
+            return False
+    return True
 
 
 async def _ref_from_request(file: UploadFile | None, image_url: str) -> tuple[dict | None, str]:
@@ -887,7 +971,7 @@ async def _ref_from_request(file: UploadFile | None, image_url: str) -> tuple[di
         return ref, "" if ref else "Не удалось прочитать изображение (поддерживаются JPG, PNG, WEBP)"
     u = (image_url or "").strip()
     if u:
-        if not _public_http_url(u):
+        if not await asyncio.to_thread(_public_http_url, u):
             return None, "Нужна публичная ссылка на фото: http(s)://… (не localhost и не адрес домашней сети)"
         ref = await asyncio.to_thread(vision.photo_check_url, u, 10)
         return ref, "" if ref else ("Не удалось скачать фото по ссылке (площадка не отдала картинку). "

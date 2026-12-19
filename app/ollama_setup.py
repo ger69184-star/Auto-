@@ -234,8 +234,14 @@ def blind_ready(cfg: dict) -> tuple[bool, str]:
     from app import vision_ai
 
     if not vision_ai.configured(cfg):
-        return False, "нужна vision-модель — Настройки → 👁️ ИИ-зрение → 📥 Скачать модель"
-    if (cfg.get("vision_ai_provider") or "") != "ollama":
+        return False, ("нужен ИИ — Настройки → 👁️ ИИ-зрение → 📥 Скачать встроенный ИИ (без Ollama, ~1,6 ГБ) "
+                       "или подключите облако")
+    provider = cfg.get("vision_ai_provider") or ""
+    if provider == "builtin":
+        from app import local_ai
+
+        return local_ai.ready_check(cfg)
+    if provider != "ollama":
         return True, ""
     root = ollama_root(cfg)
     if not server_version(root):

@@ -234,7 +234,7 @@ class TestBlindReady(Base):
         cfg = settings.load_settings()
         ok, why = ollama_setup.blind_ready(cfg)
         self.assertFalse(ok)
-        self.assertIn("Скачать модель", why)  # ИИ-зрение выключено
+        self.assertIn("Скачать встроенный ИИ", why)  # ИИ-зрение выключено (v5.8: первым предлагаем ИИ без Ollama)
         settings.save_settings({"vision_ai_enabled": True})
         ok, why = ollama_setup.blind_ready(settings.load_settings())
         self.assertFalse(ok)

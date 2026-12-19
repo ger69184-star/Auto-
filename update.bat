@@ -5,8 +5,8 @@ cd /d "%~dp0"
 
 title Auto-Avito — Автообновление с GitHub
 
-rem v5.7: обновления — только из официального репозитория github.com/ger69184-star/Auto-, ветка main
-set "BRANCH=main"
+rem v5.8: обновления — из официального репозитория github.com/ger69184-star/Auto-, рабочая ветка arena/937230a2-auto
+set "BRANCH=arena/937230a2-auto"
 set "ZIP_URL=https://codeload.github.com/ger69184-star/Auto-/zip/refs/heads/%BRANCH%"
 
 echo ============================================================
@@ -20,9 +20,10 @@ where git >nul 2>nul
 if errorlevel 1 goto :zip_update
 
 echo Обновляем через Git...
+rem v5.8: FETCH_HEAD — работает и в старых копиях, склонированных только с веткой main
 git fetch origin %BRANCH%
 if errorlevel 1 goto :git_fail
-git reset --hard origin/%BRANCH%
+git reset --hard FETCH_HEAD
 if errorlevel 1 goto :git_fail
 if exist ".venv\deps.stamp" del /q ".venv\deps.stamp"
 echo.

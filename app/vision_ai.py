@@ -115,14 +115,28 @@ condition_score (1-10), defects, ask_seller. Заявленный бренд: {b
 
 def configured(cfg: dict | None = None) -> bool:
     cfg = cfg or settings.load_settings()
-    return bool(cfg.get("vision_ai_enabled")) and bool(cfg.get("vision_ai_base_url")) and bool(cfg.get("vision_ai_model"))
+    if not cfg.get("vision_ai_enabled"):
+        return False
+    if (cfg.get("vision_ai_provider") or "") == "builtin":
+        from app import local_ai  # v5.8 🧠 встроенный ИИ: адрес и модель программа знает сама — лишь бы был скачан
+
+        return local_ai.installed(cfg)
+    return bool(cfg.get("vision_ai_base_url")) and bool(cfg.get("vision_ai_model"))
 
 
 def _img_b64(data: bytes) -> str | None:
     try:
         im = Image.open(io.BytesIO(data))
         im.draft("RGB", (MAX_SIDE * 2, MAX_SIDE * 2))
-        im = im.convert("RGB")
+        if im.mode in ("RGBA", "LA", "PA") or (im.mode == "P" and "transparency" in im.info):
+            # v5.8: прозрачный фон (PNG/WEBP каталога) → белый; простой convert("RGB") делал его чёрным,
+            # и модель видела «вещь на чёрном фоне» вместо студийного кадра
+            rgba = im.convert("RGBA")
+            bg = Image.new("RGB", rgba.size, (255, 255, 255))
+            bg.paste(rgba, mask=rgba.getchannel("A"))
+            im = bg
+        else:
+            im = im.convert("RGB")
         k = MAX_SIDE / max(im.size)
         if k < 1:
             im = im.resize((int(im.width * k), int(im.height * k)), Image.Resampling.LANCZOS)
@@ -220,10 +234,14 @@ def _extract_json(text: str) -> dict | None:
 
 def normalize_result(raw: dict | None, model: str = "") -> dict:
     raw = raw if isinstance(raw, dict) else {}
-    verdict = str(raw.get("verdict") or "unclear").strip().lower()
+    verdict = str(raw.get("verdict") or "unclear").strip().lower().replace("_", " ")
     if verdict not in VERDICTS:
-        verdict = {"fake": "replica", "реплика": "replica", "оригинал": "original", "authentic": "original",
-                   "legit": "original"}.get(verdict, "unclear")
+        # v5.8: маленькие модели отвечают и по-русски, и «likely replica» / «не оригинал»
+        verdict = {"fake": "replica", "реплика": "replica", "копия": "replica", "подделка": "replica",
+                   "фейк": "replica", "не оригинал": "replica", "likely replica": "replica", "counterfeit": "replica",
+                   "оригинал": "original", "authentic": "original", "legit": "original", "genuine": "original",
+                   "likely original": "original", "скорее оригинал": "original", "неясно": "unclear",
+                   "непонятно": "unclear", "не ясно": "unclear"}.get(verdict, "unclear")
     from app import ai_json
 
     # v5.7: «82%», 0.82, «8/10», «высокая» — раньше слова и дроби «из 10» превращались в 0
@@ -241,8 +259,6 @@ def normalize_result(raw: dict | None, model: str = "") -> dict:
             st = str(c.get("status") or "unknown").lower()
             checks.append({"point": str(c["point"])[:120], "status": st if st in ("ok", "bad", "unknown") else "unknown",
                            "note": str(c.get("note") or "")[:200]})
-    bm = str(raw.get("brand_match") or "unknown").lower()
-
     def _yn(key: str) -> str:
         v = raw.get(key)
         if isinstance(v, bool):
@@ -277,7 +293,8 @@ def normalize_result(raw: dict | None, model: str = "") -> dict:
         "confidence": conf,
         "item": str(raw.get("item") or "")[:160],
         "brand_visible": bool(_bool("brand_visible")),  # v5.7: строка "false" / «нет» — это НЕ True
-        "brand_match": bm if bm in ("yes", "no", "unknown") else "unknown",
+        # v5.8: «нет» / false от модели — это «не тот бренд»; раньше всё, кроме yes/no, превращалось в unknown
+        "brand_match": _yn("brand_match"),
         # v5.2: достоверность по фото — та ли вещь, одна ли вещь на всех фото, чужие/каталожные фото, бирки
         "brand_seen": brand_seen,
         "item_match": _yn("item_match"),
@@ -318,6 +335,16 @@ def call_model(images_b64: list[str], prompt: str, cfg: dict, timeout: int = TIM
     base = str(cfg.get("vision_ai_base_url") or "").rstrip("/")
     model = cfg.get("vision_ai_model") or ""
     key = cfg.get("vision_ai_key") or ""
+    system = ""
+    if provider == "builtin":
+        # v5.8 🧠 встроенный ИИ (llama.cpp из data\ai): сервер поднимается сам, знания «Авто-Охотника» — системной
+        # подсказкой (сервер кэширует её между запросами); на процессоре модели нужно больше времени
+        from app import hunt_ai, local_ai
+
+        base = local_ai.ensure_running(cfg)
+        model, key = local_ai.MODEL_ALIAS, ""
+        system = hunt_ai.system_prompt()
+        timeout = max(int(timeout), local_ai.min_timeout(cfg))
     if not base or not model:
         raise RuntimeError("не задан адрес сервера или модель ИИ-зрения (Настройки → 👁️ ИИ-зрение)")
     if provider == "ollama":
@@ -342,8 +369,10 @@ def call_model(images_b64: list[str], prompt: str, cfg: dict, timeout: int = TIM
     content += [{"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b}",
                                                     "detail": "high" if i in closeups else "auto"}}
                 for i, b in enumerate(images_b64)]
-    payload = {"model": model, "temperature": 0.1, "max_tokens": 1400, "messages": [{"role": "user", "content": content}]}
-    if provider in ("proxyapi", "openrouter"):
+    messages: list[dict] = [{"role": "system", "content": system}] if system else []
+    messages.append({"role": "user", "content": content if images_b64 else prompt})
+    payload = {"model": model, "temperature": 0.1, "max_tokens": 1400, "messages": messages}
+    if provider in ("proxyapi", "openrouter", "builtin"):
         payload["response_format"] = {"type": "json_object"}
     try:
         data = _post(url, payload, headers, timeout)

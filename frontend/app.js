@@ -203,6 +203,7 @@ function switchTab(tab) {
     loadScanLogs();
   } else if (tab === "settings") {
     loadSettings();
+    refreshLocalAI();
     refreshOllama();
   } else if (tab === "stats") {
     loadStats();
@@ -1327,7 +1328,8 @@ document.getElementById("blind-scan-btn").addEventListener("click", async (e) =>
       const msg = r.message || r.error || "Слепая охота не запустилась";
       toast(msg, true);
       // v5.5: нет модели / Ollama не запущена → сразу открываем карточку «📥 Скачать модель»
-      if (/Скачать модель|Установить Ollama|Запустить Ollama/.test(msg)) {
+      // v5.8: нет встроенного ИИ → карточка «🧠 Встроенный ИИ»
+      if (/Скачать модель|Установить Ollama|Запустить Ollama|встроенный ИИ|нужен ИИ/.test(msg)) {
         switchTab("settings");
         setTimeout(() => document.getElementById("blind-model-btn").click(), 350);
       }
@@ -2771,10 +2773,11 @@ async function loadSettings() {
     document.getElementById("set-extra-pages").value = s.extra_pages ?? 14;
     document.getElementById("set-vision-local").checked = s.vision_local !== false;
     document.getElementById("set-vai-enabled").checked = !!s.vision_ai_enabled;
-    document.getElementById("set-vai-provider").value = s.vision_ai_provider || "ollama";
+    document.getElementById("set-vai-provider").value = s.vision_ai_provider || "builtin";
     document.getElementById("set-vai-url").value = s.vision_ai_base_url || "";
     document.getElementById("set-vai-model").value = s.vision_ai_model || "";
     document.getElementById("set-vai-key").value = s.vision_ai_key || "";
+    syncProviderFields();
     document.getElementById("set-vai-auto").value = s.vision_ai_auto ?? 5;
     document.getElementById("set-vai-photos").value = s.vision_ai_photos ?? 6;
     document.getElementById("set-vai-second").checked = s.vision_ai_second_pass !== false;
@@ -2837,6 +2840,7 @@ for (const id of Object.values(SPEED_FIELDS)) {
   if (el) el.addEventListener("input", () => { document.getElementById("set-speed-profile").value = "custom"; });
 }
 document.getElementById("set-vai-provider").addEventListener("change", async (e) => {
+  syncProviderFields();
   const p = (await loadPresets()).vision[e.target.value];
   if (!p || e.target.value === "custom") return;
   document.getElementById("set-vai-url").value = p.base_url || "";
@@ -2845,7 +2849,7 @@ document.getElementById("set-vai-provider").addEventListener("change", async (e)
 function visionFormValues() {
   return {
     vision_ai_enabled: document.getElementById("set-vai-enabled").checked,
-    vision_ai_provider: document.getElementById("set-vai-provider").value || "ollama",
+    vision_ai_provider: document.getElementById("set-vai-provider").value || "builtin",
     vision_ai_base_url: document.getElementById("set-vai-url").value.trim(),
     vision_ai_model: document.getElementById("set-vai-model").value.trim(),
     vision_ai_key: document.getElementById("set-vai-key").value.trim(),
@@ -2951,20 +2955,12 @@ function renderOllamaStatus(st) {
   const hu = st.hunter || {};
   if (st.running && hu.installed && !hu.up_to_date) parts.push(`<span class="warn">🎯 У «Авто-Охотника» новые знания — нажмите «🔁 Докачать / обновить» (без скачивания, пара секунд)</span>`);
   else if (st.running && !hu.installed) parts.push(`🎯 Свой ИИ «Авто-Охотник» ещё не собран — выберите его в списке и нажмите «📥 Скачать модель» (~1,9 ГБ)`);
+  else if (st.provider === "builtin" && st.vision_enabled) parts.push("сейчас ИИ-зрение работает на встроенном ИИ — Ollama не нужна");
   else if (st.provider && st.provider !== "ollama" && st.vision_enabled) parts.push(`сейчас ИИ-зрение работает через облако (${esc(st.provider)})`);
   box.innerHTML = parts.join(" · ");
   fillOllamaModels(st);
 
-  // строка в разделе «Слепая охота»
-  const line = document.getElementById("blind-model-line");
-  const lst = document.getElementById("blind-model-status");
-  const cloudReady = st.provider && st.provider !== "ollama" && st.vision_enabled;
-  line.classList.toggle("ready", !!(st.ready || cloudReady));
-  if (st.ready) lst.textContent = `👁 Модель для слепой охоты: ✅ ${st.current_model} готова`;
-  else if (cloudReady) lst.textContent = `👁 Модель для слепой охоты: ✅ облако (${st.provider})`;
-  else if (!st.installed) lst.textContent = "👁 Модель для слепой охоты: ❌ не установлена (нужна Ollama + vision-модель)";
-  else if (!st.running) lst.textContent = "👁 Модель для слепой охоты: ⚠️ Ollama не запущена";
-  else lst.textContent = "👁 Модель для слепой охоты: ❌ ещё не скачана или ИИ-зрение выключено";
+  renderBlindLine();
 
   // прогресс
   const job = st.job || {};
@@ -3001,6 +2997,7 @@ function syncVisionForm(st) {
   document.getElementById("set-vai-url").value = st.root || "http://localhost:11434";
   document.getElementById("set-vai-model").value = st.current_model || ollamaChosenModel();
   document.getElementById("vai-test-result").textContent = "";
+  syncProviderFields();
 }
 function scheduleOllamaPoll(ms) {
   clearTimeout(ollamaUI.timer);
@@ -3052,14 +3049,182 @@ document.getElementById("ollama-use-btn").addEventListener("click", async () => 
     const r = await api("POST", "/api/vision-ai/ollama/use", { model: ollamaChosenModel() });
     toast(`✅ ИИ-зрение включено: Ollama · ${r.model}`);
     await refreshOllama();
+    refreshLocalAI();
     syncVisionForm(ollamaUI.status || {});
     document.getElementById("set-vai-model").value = r.model;
   } catch (e) {
     toast(e.message, true);
   }
 });
+// ---------- v5.8 🧠 Встроенный ИИ: без Ollama — движок llama.cpp и модель скачиваются в data\ai ----------
+const localUI = { status: null, timer: null, inFlight: false, lastPhase: "" };
+const LOCAL_BUSY = ["downloading", "extracting", "starting"];
+function renderLocalAI(st) {
+  localUI.status = st;
+  const job = st.job || {};
+  const busy = LOCAL_BUSY.includes(job.phase);
+  const box = document.getElementById("local-ai-status");
+  const parts = [];
+  if (!st.supported) parts.push(`<span class="bad">● Для этого ПК (${esc(st.os)}) нет готовой сборки</span> — используйте Ollama или облако`);
+  else if (st.installed) {
+    parts.push(st.running ? `<span class="ok">● Встроенный ИИ работает</span>` : `<span class="ok">● Встроенный ИИ скачан</span> — запустится сам при первой проверке`);
+    if (st.ready) parts.push(`<span class="ok">✅ ИИ-зрение и 👁 Слепая охота работают на нём</span>`);
+    else if (st.provider !== "builtin") parts.push(`сейчас выбран другой ИИ (${esc(st.provider || "—")}) — нажмите «✅ Включить встроенный ИИ»`);
+    else if (!st.vision_enabled) parts.push(`ИИ-зрение выключено — нажмите «✅ Включить встроенный ИИ»`);
+    if (st.download_left > 0) parts.push(`для выбранного ускорения докачается ещё ${fmtGB(st.download_left)}`);
+  } else {
+    const got = (st.files || []).reduce((a, f) => a + (f.installed ? f.size : f.partial || 0), 0);
+    parts.push(`<span class="warn">● Ещё не скачан</span> — нужно ${fmtGB(st.download_left || st.size_total)}${got ? ` (часть уже есть: ${fmtGB(got)})` : ""}`);
+    if (st.ram_gb && st.ram_gb < 6) parts.push(`<span class="warn">на ПК ${st.ram_gb} ГБ ОЗУ — будет медленно, закройте лишние программы</span>`);
+  }
+  box.innerHTML = parts.join(" · ");
+  const sel = document.getElementById("local-ai-backend");
+  document.getElementById("local-ai-backend-row").classList.toggle("hidden", !st.gpu_option);
+  if (document.activeElement !== sel) sel.value = st.backend || "cpu";
+  const show = (id, on) => document.getElementById(id).classList.toggle("hidden", !on);
+  const inst = document.getElementById("local-ai-install-btn");
+  show("local-ai-install-btn", st.supported && !busy && (!st.installed || st.download_left > 0 || sel.value !== st.backend));
+  inst.textContent = st.installed ? "📥 Докачать / сменить ускорение" : `📥 Скачать встроенный ИИ (~${fmtGB(st.download_left || st.size_total)})`;
+  show("local-ai-use-btn", !busy && st.installed && !st.ready);
+  show("local-ai-start-btn", !busy && st.installed && !st.running);
+  show("local-ai-stop-btn", !busy && st.running);
+  show("local-ai-cancel-btn", busy && job.phase !== "starting");
+  show("local-ai-remove-btn", !busy && (st.installed || st.models_installed || st.runtime_installed));
+  const prog = document.getElementById("local-ai-progress");
+  prog.classList.toggle("hidden", !busy);
+  if (busy) {
+    document.getElementById("local-ai-progress-label").textContent = job.status || "…";
+    const pct = job.phase === "downloading" ? job.pct : 100;
+    document.getElementById("local-ai-progress-pct").textContent = job.phase === "downloading" && job.total ? `${job.pct}%` : "";
+    document.getElementById("local-ai-progress-fill").style.width = `${job.total || job.phase !== "downloading" ? pct : 3}%`;
+    const sub = [];
+    if (job.phase === "downloading" && job.total) sub.push(`${fmtGB(job.completed)} из ${fmtGB(job.total)}`);
+    if (job.speed_bps > 0) sub.push(`${(job.speed_bps / 1e6).toFixed(1)} МБ/с`);
+    if (job.eta_sec != null) sub.push(`осталось ~${fmtEta(job.eta_sec)}`);
+    sub.push("можно закрыть настройки — всё идёт в фоне");
+    document.getElementById("local-ai-progress-sub").textContent = sub.join(" · ");
+  }
+  if (localUI.lastPhase && LOCAL_BUSY.includes(localUI.lastPhase) && !busy) {
+    if (job.phase === "done") {
+      toast(`✅ ${job.message || "Готово"}`);
+      if (job.applied) syncLocalVisionForm();
+    } else if (job.phase === "error") toast(`❌ ${job.error}`, true);
+    else if (job.phase === "cancelled") toast("Скачивание остановлено — потом продолжится с того же места");
+  }
+  localUI.lastPhase = job.phase || "";
+  renderBlindLine();
+  if (busy) scheduleLocalPoll(1500);
+}
+function syncLocalVisionForm() {
+  document.getElementById("set-vai-enabled").checked = true;
+  document.getElementById("set-vai-provider").value = "builtin";
+  document.getElementById("set-vai-url").value = "http://127.0.0.1:9931";
+  document.getElementById("set-vai-model").value = "auto-hunter";
+  document.getElementById("set-vai-key").value = "";
+  document.getElementById("vai-test-result").textContent = "";
+  syncProviderFields();
+}
+function scheduleLocalPoll(ms) {
+  clearTimeout(localUI.timer);
+  localUI.timer = setTimeout(() => refreshLocalAI(), ms);
+}
+async function refreshLocalAI() {
+  if (localUI.inFlight) return;
+  localUI.inFlight = true;
+  try {
+    renderLocalAI(await api("GET", "/api/vision-ai/local"));
+  } catch (e) {
+    document.getElementById("local-ai-status").textContent = `Не удалось проверить встроенный ИИ: ${e.message}`;
+  } finally {
+    localUI.inFlight = false;
+  }
+}
+async function localAction(path, body) {
+  try {
+    const r = await api("POST", path, body);
+    localUI.lastPhase = "starting";
+    scheduleLocalPoll(400);
+    return r;
+  } catch (e) {
+    toast(e.message, true);
+    return null;
+  }
+}
+// «Слепая охота»: готова, если работает любой ИИ — встроенный, Ollama или облако
+function renderBlindLine() {
+  const line = document.getElementById("blind-model-line");
+  const lst = document.getElementById("blind-model-status");
+  const btn = document.getElementById("blind-model-btn");
+  const loc = localUI.status || {};
+  const oll = ollamaUI.status || {};
+  const provider = loc.provider || oll.provider || "";
+  const enabled = loc.vision_enabled ?? oll.vision_enabled;
+  let ready = false;
+  let text = "👁 ИИ для слепой охоты: ❌ ещё не скачан — нажмите «📥 Скачать встроенный ИИ» (без Ollama)";
+  if (provider === "builtin" && enabled && loc.installed) { ready = true; text = "👁 ИИ для слепой охоты: ✅ встроенный «Авто-Охотник» (без Ollama)"; }
+  else if (provider === "ollama" && oll.ready) { ready = true; text = `👁 ИИ для слепой охоты: ✅ Ollama · ${oll.current_model}`; }
+  else if (provider === "ollama" && enabled && oll.status !== undefined && !oll.running) text = "👁 ИИ для слепой охоты: ⚠️ выбрана Ollama, но она не запущена — или переключитесь на встроенный ИИ";
+  else if (provider && !["builtin", "ollama"].includes(provider) && enabled) { ready = true; text = `👁 ИИ для слепой охоты: ✅ облако (${provider})`; }
+  else if (loc.installed && !enabled) text = "👁 ИИ для слепой охоты: ⚠️ встроенный ИИ скачан, но ИИ-зрение выключено — нажмите «✅ Включить встроенный ИИ»";
+  line.classList.toggle("ready", ready);
+  lst.textContent = text;
+  btn.textContent = ready ? "⚙️ Настроить ИИ" : loc.installed ? "✅ Включить ИИ" : "📥 Скачать встроенный ИИ";
+}
+function syncProviderFields() {
+  const builtin = document.getElementById("set-vai-provider").value === "builtin";
+  for (const id of ["set-vai-url", "set-vai-model", "set-vai-key"]) {
+    const el = document.getElementById(id);
+    el.readOnly = builtin;
+    el.classList.toggle("readonly", builtin);
+  }
+}
+document.getElementById("local-ai-refresh-btn").addEventListener("click", refreshLocalAI);
+document.getElementById("local-ai-backend").addEventListener("change", () => localUI.status && renderLocalAI(localUI.status));
+document.getElementById("local-ai-install-btn").addEventListener("click", () => {
+  const st = localUI.status || {};
+  let apply = true;
+  if (st.provider && st.provider !== "builtin" && st.vision_enabled) {
+    apply = confirm(`Сейчас ИИ-зрение работает через «${st.provider}». После скачивания переключить его на встроенный ИИ (бесплатно, без Ollama)?`);
+  }
+  localAction("/api/vision-ai/local/install", { apply, backend: document.getElementById("local-ai-backend").value || "cpu" });
+});
+document.getElementById("local-ai-start-btn").addEventListener("click", () => localAction("/api/vision-ai/local/start"));
+document.getElementById("local-ai-cancel-btn").addEventListener("click", () => localAction("/api/vision-ai/local/cancel"));
+document.getElementById("local-ai-stop-btn").addEventListener("click", async () => {
+  try {
+    await api("POST", "/api/vision-ai/local/stop");
+    toast("Встроенный ИИ выгружен из памяти — при следующей проверке запустится сам");
+  } catch (e) {
+    toast(e.message, true);
+  }
+  refreshLocalAI();
+});
+document.getElementById("local-ai-use-btn").addEventListener("click", async () => {
+  try {
+    await api("POST", "/api/vision-ai/local/use");
+    toast("✅ ИИ-зрение включено: встроенный «Авто-Охотник» (без Ollama)");
+    syncLocalVisionForm();
+  } catch (e) {
+    toast(e.message, true);
+  }
+  refreshLocalAI();
+  refreshOllama();
+});
+document.getElementById("local-ai-remove-btn").addEventListener("click", async () => {
+  if (!confirm("Удалить скачанный встроенный ИИ (~1,6 ГБ)? Потом его можно скачать заново той же кнопкой.")) return;
+  try {
+    const r = await api("POST", "/api/vision-ai/local/remove");
+    toast(`🗑 Удалено, освобождено ${fmtGB(r.freed || 0)}`);
+  } catch (e) {
+    toast(e.message, true);
+  }
+  refreshLocalAI();
+});
+
 document.getElementById("blind-model-btn").addEventListener("click", () => {
-  const card = document.getElementById("ollama-card");
+  const useOllama = (ollamaUI.status || {}).provider === "ollama" && !(localUI.status || {}).installed;
+  if (useOllama) document.getElementById("ollama-details").open = true;
+  const card = document.getElementById(useOllama ? "ollama-card" : "local-ai-card");
   card.scrollIntoView({ behavior: "smooth", block: "center" });
   card.classList.remove("flash");
   void card.offsetWidth;
@@ -3382,7 +3547,7 @@ document.querySelectorAll('input[name="search-mode"]').forEach((r) => {
   r.addEventListener("change", () => { if (r.checked) setSearchMode(r.value, true); });
 });
 
-// v5.7 ℹ️ О программе: версия и ссылки берутся с сервера (официальный репозиторий — только ветка main)
+// v5.7 ℹ️ О программе: версия и ссылки берутся с сервера (репозиторий — ветка main, ZIP — рабочая ветка, v5.8)
 async function loadAbout() {
   try {
     const a = await api("GET", "/api/about");

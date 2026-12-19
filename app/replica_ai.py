@@ -367,6 +367,10 @@ def ai_vision_evidence(vai: dict, hype: bool) -> list[tuple[float, str, str]]:
     """v4.3: улики из вердикта vision-модели (смотрела на саму вещь)."""
     out: list[tuple[float, str, str]] = []
     verdict = vai.get("verdict")
+    if verdict == "original" and vai.get("brand_match") == "no":
+        # v5.8: «оригинал, но на фото другой бренд» — это оригинальный Zara, а не заявленный Stone Island:
+        # раньше такой ответ сильно тянул лот в «оригинал»
+        verdict = "mismatch"
     c = max(0, min(100, int(vai.get("confidence") or 0))) / 100
     reds = vai.get("red_flags") or []
     greens = vai.get("green_flags") or []
@@ -382,7 +386,7 @@ def ai_vision_evidence(vai: dict, hype: bool) -> list[tuple[float, str, str]]:
         # v5.2: «оригинал» без видимых бирок/логотипа весит меньше — модель могла судить по общему виду
         k = 1.0 if (tags_seen or vai.get("brand_visible") or vai.get("style_code")) else 0.6
         out.append((-(0.8 + 2.4 * c) * k, "vision_ok", f"👁️ ИИ-зрение ({int(c * 100)}%): {why}"[:200]))
-    else:
+    elif verdict != "mismatch":
         out.append((0.0, "vision_unclear", "👁️ ИИ-зрение: ключевые детали (бирки, логотип) на фото не видны"))
     if vai.get("brand_match") == "no":
         seen = str(vai.get("brand_seen") or "").strip()
@@ -508,7 +512,8 @@ def analyze(
     hard_text = hard  # продавец сам признал копию (до ступени 1)
     s1 = stage1_check(listing, market=econ.get("market_est"), cond=cond)
     loc, vai = vision_of(listing)
-    _seen_item = (vai.get("verdict") == "original" and int(vai.get("confidence") or 0) >= 55) or (
+    _seen_item = (vai.get("verdict") == "original" and int(vai.get("confidence") or 0) >= 55
+                  and vai.get("brand_match") != "no") or (
         int(loc.get("live") or 0) >= 2 and not int(loc.get("studio") or 0) and not loc.get("foreign"))
     if s1["hit"] and s1["rule"] == "new_cheap" and _seen_item:
         # v4.3: «новое за копейки» — это только цена; если вещь видно на живых фото / ИИ-зрение видит оригинал,

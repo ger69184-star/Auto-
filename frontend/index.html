@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Auto-Avito 5.7.0 — Avito · Юла · Мешок · комбайн ресейлера</title>
+  <title>Auto-Avito 5.8.0 — Avito · Юла · Мешок · комбайн ресейлера</title>
   <meta name="description" content="Auto-Avito — локальный комбайн ресейлера: поиск, оценка подлинности и расчёт маржи брендовых вещей на Avito, Юле и Мешке" />
   <meta name="theme-color" content="#0a0d14" />
   <meta name="color-scheme" content="dark light" />
@@ -25,7 +25,7 @@
         <div class="brand-left">
           <div class="logo-mark">A</div>
           <div class="logo-texts">
-            <div class="logo-title">Auto-Avito <span class="ver-tag">5.7.0</span></div>
+            <div class="logo-title">Auto-Avito <span class="ver-tag">5.8.0</span></div>
             <div class="logo-sub">Avito · Юла · Мешок</div>
           </div>
         </div>
@@ -665,7 +665,7 @@
               </div>
               <div class="blind-model-line" id="blind-model-line">
                 <span id="blind-model-status">👁 Модель для слепой охоты: проверяю…</span>
-                <button type="button" class="btn sm" id="blind-model-btn">📥 Скачать модель</button>
+                <button type="button" class="btn sm" id="blind-model-btn">📥 Скачать встроенный ИИ</button>
               </div>
               <label class="check-card">
                 <input type="checkbox" id="set-blind" />
@@ -883,11 +883,49 @@
               </div>
 
               <h3 class="section-title">👁️ Зрение: проверка оригинальности по фото</h3>
+              <div class="ollama-card local-ai-card" id="local-ai-card">
+                <div class="ollama-head">
+                  <div>
+                    <div class="check-title">🧠 Встроенный ИИ «Авто-Охотник» — без Ollama и без установки</div>
+                    <div class="muted">Одна кнопка: программа сама скачает движок llama.cpp и модель Qwen3-VL-2B (~1,6 ГБ) в папку <code>data\ai</code> — ничего не устанавливается в систему, права администратора не нужны. Работает офлайн на этом ПК, фото никуда не уходят. Знает архивные бренды, цены и народные названия, сам ищет цену в интернете. Прерванное скачивание продолжается с того же места</div>
+                  </div>
+                  <button type="button" class="btn sm" id="local-ai-refresh-btn" title="Обновить статус" aria-label="Обновить статус встроенного ИИ">🔄</button>
+                </div>
+                <div class="ollama-status" id="local-ai-status">Проверяю встроенный ИИ…</div>
+                <div class="form-grid-2 ollama-row" id="local-ai-backend-row">
+                  <div class="field">
+                    <label for="local-ai-backend">Ускорение</label>
+                    <select id="local-ai-backend">
+                      <option value="cpu">Процессор — работает на любом ПК</option>
+                      <option value="gpu">Видеокарта (Vulkan: NVIDIA / AMD / Intel) — в 3–10 раз быстрее</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label>&nbsp;</label>
+                    <div class="muted ollama-note" id="local-ai-note">Без видеокарты тоже работает — просто медленнее (1–3 минуты на лот)</div>
+                  </div>
+                </div>
+                <div class="ollama-actions">
+                  <button type="button" class="btn primary sm" id="local-ai-install-btn">📥 Скачать встроенный ИИ</button>
+                  <button type="button" class="btn sm hidden" id="local-ai-use-btn">✅ Включить встроенный ИИ</button>
+                  <button type="button" class="btn sm hidden" id="local-ai-start-btn">▶ Запустить</button>
+                  <button type="button" class="btn sm hidden" id="local-ai-stop-btn">⏹ Выгрузить из памяти</button>
+                  <button type="button" class="btn sm danger-outline hidden" id="local-ai-cancel-btn">✖ Отменить</button>
+                  <button type="button" class="btn sm danger-outline hidden" id="local-ai-remove-btn">🗑 Удалить файлы</button>
+                </div>
+                <div class="progress-wrap hidden" id="local-ai-progress">
+                  <div class="progress-top"><span id="local-ai-progress-label">Скачиваю…</span><span id="local-ai-progress-pct">0%</span></div>
+                  <div class="progress-track"><div class="progress-fill" id="local-ai-progress-fill" style="width:0%"></div></div>
+                  <div class="muted ollama-progress-sub" id="local-ai-progress-sub"></div>
+                </div>
+              </div>
+              <details class="ollama-details" id="ollama-details">
+              <summary>🦙 Или через Ollama — если она у вас уже установлена (необязательно)</summary>
               <div class="ollama-card" id="ollama-card">
                 <div class="ollama-head">
                   <div>
-                    <div class="check-title">📥 Модель для 👁 Слепой охоты и ИИ-зрения — скачать в один клик</div>
-                    <div class="muted">Бесплатно и офлайн: модель работает в Ollama прямо на этом ПК, фото никуда не уходят. Скачивается один раз (свой «🎯 Авто-Охотник» — всего ~1,9 ГБ, большие модели — 3–6 ГБ), прерванное скачивание продолжается с того же места. После скачивания ИИ-зрение включится само</div>
+                    <div class="check-title">🦙 Модель в Ollama — для тех, у кого Ollama уже стоит или нужны большие модели</div>
+                    <div class="muted">Необязательно: встроенному ИИ выше Ollama не нужна. Здесь можно скачать в Ollama «🎯 Авто-Охотника» (~1,9 ГБ) или модели побольше (3–6 ГБ, точнее читают бирки). Прерванное скачивание продолжается с того же места</div>
                   </div>
                   <button type="button" class="btn sm" id="ollama-refresh-btn" title="Обновить статус" aria-label="Обновить статус Ollama">🔄</button>
                 </div>
@@ -917,6 +955,7 @@
                   <div class="muted ollama-progress-sub" id="ollama-progress-sub"></div>
                 </div>
               </div>
+              </details>
               <label class="check-card">
                 <input type="checkbox" id="set-vision-local" />
                 <div>
@@ -935,7 +974,8 @@
                 <div class="field">
                   <label for="set-vai-provider">Где работает модель</label>
                   <select id="set-vai-provider">
-                    <option value="ollama">Ollama на этом ПК — бесплатно, офлайн (модель: кнопка «📥 Скачать модель» выше)</option>
+                    <option value="builtin">🧠 Встроенный ИИ — бесплатно, офлайн, без Ollama (кнопка «📥 Скачать встроенный ИИ» выше)</option>
+                    <option value="ollama">Ollama на этом ПК — бесплатно, офлайн (если Ollama установлена)</option>
                     <option value="proxyapi">ProxyAPI.ru — облако, оплата в рублях (~0.1–0.3 ₽ за лот)</option>
                     <option value="openrouter">OpenRouter — облако</option>
                     <option value="custom">Свой OpenAI-совместимый сервер</option>
@@ -952,7 +992,7 @@
                   <input id="set-vai-url" type="text" placeholder="http://localhost:11434" />
                 </div>
                 <div class="field">
-                  <label for="set-vai-key">API-ключ (для Ollama не нужен)</label>
+                  <label for="set-vai-key">API-ключ (для встроенного ИИ и Ollama не нужен)</label>
                   <input id="set-vai-key" type="password" autocomplete="off" placeholder="sk-..." />
                 </div>
               </div>
@@ -1241,7 +1281,7 @@
           <div class="page-head">
             <div>
               <h1>ℹ️ О программе</h1>
-              <p class="muted">Auto-Avito <span id="about-version">5.7.0</span> — локальный комбайн ресейлера брендовой одежды и обуви</p>
+              <p class="muted">Auto-Avito <span id="about-version">5.8.0</span> — локальный комбайн ресейлера брендовой одежды и обуви</p>
             </div>
           </div>
           <div class="about-grid">
@@ -1254,7 +1294,7 @@
                 <li>💰 Считает рыночную цену, чистую прибыль с комиссией и доставкой, ROI и прогноз продажи — лучшие сделки попадают в «🔥 Весь жир».</li>
                 <li>👁 ИИ-зрение и свой ИИ «🎯 Авто-Охотник» смотрят фото, находят вещи без бренда в названии («👁 Слепая охота») и пробивают цену в интернете.</li>
                 <li>📲 Присылает лучшие находки в Telegram, ведёт корзину «⭐ На выкуп» и статистику маржи.</li>
-                <li>🔒 Всё работает на вашем компьютере: база, настройки и ИИ — локально, без облака и регистрации.</li>
+                <li>🔒 Всё работает на вашем компьютере: база, настройки и ИИ — локально, без облака и регистрации. Встроенный ИИ скачивается кнопкой в Настройках — Ollama не нужна.</li>
               </ul>
             </div>
             <div class="panel about-card">
@@ -1264,10 +1304,10 @@
                   <span class="about-ico">✈️</span><span><b>Telegram автора</b><br /><span class="muted">@Negroid333larp</span></span></a>
                 <a class="about-link" id="about-repo" href="https://github.com/ger69184-star/Auto-/tree/main" target="_blank" rel="noopener noreferrer">
                   <span class="about-ico">🐙</span><span><b>Официальный репозиторий</b><br /><span class="muted">github.com/ger69184-star/Auto- · ветка <code>main</code></span></span></a>
-                <a class="about-link" id="about-zip" href="https://github.com/ger69184-star/Auto-/archive/refs/heads/main.zip" target="_blank" rel="noopener noreferrer">
-                  <span class="about-ico">📦</span><span><b>Скачать последнюю версию (ZIP)</b><br /><span class="muted">ветка main — или запустите <code>update.bat</code></span></span></a>
+                <a class="about-link" id="about-zip" href="https://github.com/ger69184-star/Auto-/archive/refs/heads/arena/937230a2-auto.zip" target="_blank" rel="noopener noreferrer">
+                  <span class="about-ico">📦</span><span><b>Скачать последнюю версию (ZIP)</b><br /><span class="muted">рабочая ветка <code>arena/937230a2-auto</code> — или запустите <code>update.bat</code></span></span></a>
               </div>
-              <p class="muted about-note">Скачивайте программу только из официального репозитория (ветка <code>main</code>) — копии с других сайтов могут быть изменены.</p>
+              <p class="muted about-note">Скачивайте программу только из официального репозитория github.com/ger69184-star/Auto- — копии с других сайтов могут быть изменены. Свежие версии и <code>update.bat</code> берутся из рабочей ветки <code>arena/937230a2-auto</code>.</p>
               <h3 class="section-title">🔀 Режимы поиска</h3>
               <ul class="about-list" id="about-modes">
                 <li>🧭 <b>v2 · Классика</b> — только Avito, запрос как есть (как в 2.0)</li>

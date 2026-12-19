@@ -39,6 +39,9 @@ DEFAULT_SPEED_PROFILE = "balanced"
 
 # v4.3: 👁️ ИИ-зрение — пресеты подключения (OpenAI-совместимый API или локальная Ollama)
 VISION_PRESETS = {
+    # v5.8 🧠 встроенный ИИ: программа сама скачивает движок llama.cpp и модель (~1,6 ГБ) — Ollama не нужна
+    "builtin": {"label": "Встроенный ИИ — без Ollama и без установки", "base_url": "http://127.0.0.1:9931",
+                "model": "auto-hunter"},
     "ollama": {"label": "Ollama на этом ПК (бесплатно, офлайн)", "base_url": "http://localhost:11434", "model": "auto-hunter"},
     "proxyapi": {"label": "ProxyAPI.ru (оплата в рублях)", "base_url": "https://api.proxyapi.ru/openai/v1", "model": "gpt-4.1-mini"},
     "openrouter": {"label": "OpenRouter", "base_url": "https://openrouter.ai/api/v1", "model": "google/gemini-2.5-flash"},
@@ -126,9 +129,10 @@ def defaults() -> dict:
         # v4.3: 👁️ зрение — осмотр всех фото кандидатов (локально) и ИИ-зрение (vision-модель)
         "vision_local": True,
         "vision_ai_enabled": False,
-        "vision_ai_provider": "ollama",
-        "vision_ai_base_url": VISION_PRESETS["ollama"]["base_url"],
-        "vision_ai_model": VISION_PRESETS["ollama"]["model"],
+        "vision_ai_provider": "builtin",  # v5.8: по умолчанию встроенный ИИ (Ollama не нужна)
+        "vision_ai_base_url": VISION_PRESETS["builtin"]["base_url"],
+        "vision_ai_model": VISION_PRESETS["builtin"]["model"],
+        "local_ai_backend": "cpu",  # v5.8 🧠 ускорение встроенного ИИ: cpu (любой ПК) | gpu (Vulkan, Windows x64)
         "vision_ai_key": "",
         "vision_ai_auto": 5,  # v5.2: 3 → 5 лотов на скан
         "vision_ai_photos": 6,  # v5.2: 4 → 6 (бирки, швы и фурнитура чаще попадают в выборку)
@@ -256,10 +260,16 @@ def _normalize(s: dict) -> dict:
             s[k] = SPEED_PROFILES[s["speed_profile"]][k]
     s["vision_local"] = _to_bool(s.get("vision_local", True))
     s["vision_ai_enabled"] = _to_bool(s.get("vision_ai_enabled", False))
-    vp = str(s.get("vision_ai_provider") or "ollama").strip().lower()
+    vp = str(s.get("vision_ai_provider") or "builtin").strip().lower()
     s["vision_ai_provider"] = vp if vp in VISION_PRESETS else "custom"
     s["vision_ai_base_url"] = str(s.get("vision_ai_base_url") or "").strip().rstrip("/")[:200]
     s["vision_ai_model"] = str(s.get("vision_ai_model") or "").strip()[:120]
+    if s["vision_ai_provider"] == "builtin":
+        # встроенный ИИ — всегда свой «Авто-Охотник»; адрес сервера программа выбирает сама
+        s["vision_ai_base_url"] = VISION_PRESETS["builtin"]["base_url"]
+        s["vision_ai_model"] = VISION_PRESETS["builtin"]["model"]
+    lb = str(s.get("local_ai_backend") or "cpu").strip().lower()
+    s["local_ai_backend"] = lb if lb in ("cpu", "gpu") else "cpu"
     s["vision_ai_key"] = str(s.get("vision_ai_key") or "").strip()[:300]
     s["vision_ai_auto"] = max(0, min(15, _to_int(s.get("vision_ai_auto"), 5)))
     s["vision_ai_photos"] = max(1, min(8, _to_int(s.get("vision_ai_photos"), 6)))
@@ -402,7 +412,7 @@ def save_settings(data: dict) -> dict:
         "speed_profile", "parallel_per_site", "photo_check_limit", "extra_pages",
         "vision_local", "vision_ai_enabled", "vision_ai_provider", "vision_ai_base_url", "vision_ai_model",
         "vision_ai_key", "vision_ai_auto", "vision_ai_photos", "vision_ai_second_pass", "vision_ai_hide",
-        "price_drop_pct", "price_drop_tg", "price_drop_top_hours", "sniper_peak_mode",
+        "local_ai_backend", "price_drop_pct", "price_drop_tg", "price_drop_top_hours", "sniper_peak_mode",
         "blind_hunt_enabled", "blind_queries", "blind_max_price", "blind_vision_limit", "blind_interval_min",
         "hunt_ai_web", "hunter_model_sig", "blind_youla", "youla_api", "search_mode", "blind_double_check",
         "cred_enabled", "min_photos", "cred_min_score",

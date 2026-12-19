@@ -1797,6 +1797,13 @@ select#m-type:disabled { opacity: .55; cursor: not-allowed; }
 .blind-model-line.ready { border-style: solid; border-color: rgba(34, 197, 94, .5); }
 .blind-model-line.ready #blind-model-btn { display: none; }
 .ollama-card.flash { animation: ollamaFlash 1.4s ease 2; }
+/* v5.8 🧠 встроенный ИИ — основной путь; Ollama — свёрнутый запасной вариант */
+.local-ai-card { border-left-color: var(--green); }
+.local-ai-card code { font-size: 12px; }
+.ollama-details { margin: 0 0 14px; }
+.ollama-details > summary { cursor: pointer; font-size: 13px; font-weight: 600; color: var(--muted); padding: 6px 2px; list-style: revert; }
+.ollama-details[open] > summary { margin-bottom: 4px; }
+input.readonly { opacity: .65; cursor: not-allowed; }
 @keyframes ollamaFlash { 50% { box-shadow: 0 0 0 3px rgba(168, 85, 247, .45); } }
 
 /* Полировка: видимый фокус с клавиатуры, уважение к «уменьшить анимацию», аккуратные скроллбары */
