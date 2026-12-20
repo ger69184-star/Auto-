@@ -266,12 +266,16 @@ def scan_marketplaces(
 
     results: dict[str, dict] = {}
     started = time.time()
+    # v5.10 ⏱ длительность охоты из Настроек: «Долгая» даёт площадкам вдвое больше времени на страницы
+    from app import hunt_time
+
+    _cfg = settings.load_settings()
     pool = ThreadPoolExecutor(max_workers=max(1, len(srcs)), thread_name_prefix="scan")
-    fetcher.set_scan_deadline(started + SOURCE_BUDGET_SEC)
+    fetcher.set_scan_deadline(started + hunt_time.source_budget(_cfg))
     junk_reasons_reset()
     try:
         futs = {pool.submit(_run_source, s, params, mode, _make_cb(s)): s for s in srcs}
-        done, not_done = wait(list(futs.keys()), timeout=SOURCE_TIMEOUT_SEC)
+        done, not_done = wait(list(futs.keys()), timeout=hunt_time.source_timeout(_cfg))
         for fut in done:
             src = futs[fut]
             try:

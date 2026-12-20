@@ -165,6 +165,8 @@ def defaults() -> dict:
         "search_mode": "v5",
         # v5.7 🧠 ИИ: вторая проверка спорных «ДА» слепой охоты (другой порядок фото) — меньше ложных находок
         "blind_double_check": True,
+        # v5.10 ⏱ длительность охоты: normal / long / xlong / max (app/hunt_time.py)
+        "hunt_duration": "long",
     }
 
 
@@ -303,6 +305,9 @@ def _normalize(s: dict) -> dict:
 
     s["search_mode"] = search_modes.normalize(s.get("search_mode"))
     s["blind_double_check"] = _to_bool(s.get("blind_double_check", True))
+    from app import hunt_time
+
+    s["hunt_duration"] = hunt_time.normalize(s.get("hunt_duration"))
     s["hunter_model_sig"] = str(s.get("hunter_model_sig") or "")[:40]
 
     mode = str(s.get("engine_mode") or "auto").lower()
@@ -419,7 +424,7 @@ def save_settings(data: dict) -> dict:
         "vision_ai_key", "vision_ai_auto", "vision_ai_photos", "vision_ai_second_pass", "vision_ai_hide",
         "local_ai_backend", "local_ai_model", "price_drop_pct", "price_drop_tg", "price_drop_top_hours", "sniper_peak_mode",
         "blind_hunt_enabled", "blind_queries", "blind_max_price", "blind_vision_limit", "blind_interval_min",
-        "hunt_ai_web", "hunter_model_sig", "blind_youla", "youla_api", "search_mode", "blind_double_check",
+        "hunt_ai_web", "hunter_model_sig", "blind_youla", "youla_api", "search_mode", "blind_double_check", "hunt_duration",
         "cred_enabled", "min_photos", "cred_min_score",
         *HUNTER_DEFAULTS.keys(),
     )
@@ -442,6 +447,9 @@ def save_settings(data: dict) -> dict:
         tmp.write_text(json.dumps(s, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(tmp, SETTINGS_PATH)
         _LOAD_CACHE.update(key=None, blob=None)
+    from app.privacy import harden_file
+
+    harden_file(SETTINGS_PATH)  # v5.10 🛡️ токен Telegram и ключ ИИ — файл только для владельца (Linux/macOS)
     try:
         from app import hunter
 

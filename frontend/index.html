@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Auto-Avito 5.9.0 — Avito · Юла · Мешок · комбайн ресейлера</title>
+  <title>Auto-Avito 5.10.0 — Avito · Юла · Мешок · комбайн ресейлера</title>
   <meta name="description" content="Auto-Avito — локальный комбайн ресейлера: поиск, оценка подлинности и расчёт маржи брендовых вещей на Avito, Юле и Мешке" />
   <meta name="theme-color" content="#0a0d14" />
   <meta name="color-scheme" content="dark light" />
@@ -25,7 +25,7 @@
         <div class="brand-left">
           <div class="logo-mark">A</div>
           <div class="logo-texts">
-            <div class="logo-title">Auto-Avito <span class="ver-tag">5.9.0</span></div>
+            <div class="logo-title">Auto-Avito <span class="ver-tag">5.10.0</span></div>
             <div class="logo-sub">Avito · Юла · Мешок</div>
           </div>
         </div>
@@ -73,6 +73,9 @@
         </button>
         <button class="nav-btn" data-tab="about">
           <span>ℹ️ О программе</span>
+        </button>
+        <button class="nav-btn nav-support" type="button" id="nav-support" title="Поддержать разработчика — карта ЮMoney">
+          <span>💛 Поддержать разработчика</span>
         </button>
       </nav>
 
@@ -151,6 +154,16 @@
               <label class="mode-pill" title="Как в версии 3.0: Avito + Юла + Мешок параллельно, бренды латиницей и кириллицей"><input type="radio" name="search-mode" value="v3" /><span>🛒 v3 · Мульти-площадки</span></label>
               <label class="mode-pill" title="Как сейчас (5.x): матрица запросов Smart Hunter, умный потолок цены и ⛏ дожим — максимум находок"><input type="radio" name="search-mode" value="v5" checked /><span>🎯 v5 · Smart Hunter</span></label>
               <span class="muted" id="search-mode-hint">все площадки, матрица запросов и дожим — максимум находок</span>
+            </div>
+            <div class="source-bar search-mode-bar" id="hunt-duration-bar">
+              <label class="preset-label" for="hunt-duration">⏱ Длительность охоты:</label>
+              <select id="hunt-duration" aria-describedby="hunt-duration-hint">
+                <option value="normal">⚡ Обычная</option>
+                <option value="long" selected>⏱ Долгая</option>
+                <option value="xlong">🕰 Очень долгая</option>
+                <option value="max">🌙 Без спешки</option>
+              </select>
+              <span class="muted" id="hunt-duration-hint">скан до ~7 мин, вдвое больше страниц успевает догрузиться, ИИ слепой охоты — до 20 мин</span>
             </div>
 
             <form id="manual-scan-form" class="scan-form">
@@ -723,6 +736,16 @@
                 <div class="muted" id="set-search-mode-desc">Фильтры качества (реплики, перекупы, мусор, достоверность) работают во всех режимах. Снайпер и «👁 Слепая охота» ищут по-своему.</div>
               </div>
               <div class="field">
+                <label for="set-hunt-duration">⏱ Длительность охоты (скан, догрузка карточек, проверка ИИ в «👁 Слепой охоте»)</label>
+                <select id="set-hunt-duration">
+                  <option value="normal">⚡ Обычная — как раньше: скан ~3,5 мин, ИИ — до 4 мин</option>
+                  <option value="long">⏱ Долгая — скан до ~7 мин, ИИ — до 20 мин (по умолчанию)</option>
+                  <option value="xlong">🕰 Очень долгая — скан до ~11 мин, ИИ — до 45 мин</option>
+                  <option value="max">🌙 Без спешки — скан до ~14 мин, ИИ — до 2 ч (на ночь, слабый ПК)</option>
+                </select>
+                <div class="muted">Если время ИИ вышло, охота не теряет находки: сохраняет всё проверенное, остальное посмотрит в следующий раз. Снайпер всегда быстрый.</div>
+              </div>
+              <div class="field">
                 <label for="set-default-min">💰 Пол цены, если «Цена от» пустая, ₽ (0 = без пола)</label>
                 <input id="set-default-min" type="number" min="0" max="1000000" step="1" />
                 <div class="muted">В поиске можно ставить любую цену — от 0 ₽ и без верхней границы. Этот пол работает, только когда «Цена от» не заполнена: отсекает «1 ₽»-заглушки и мелочь.</div>
@@ -1011,7 +1034,7 @@
                 </div>
                 <div class="field">
                   <label for="set-vai-key">API-ключ (для встроенного ИИ и Ollama не нужен)</label>
-                  <input id="set-vai-key" type="password" autocomplete="off" placeholder="sk-..." />
+                  <input id="set-vai-key" type="password" autocomplete="off" placeholder="sk-..." title="Сохранённый ключ показан маской ••••1234 и целиком из программы не выдаётся. Чтобы заменить — сотрите и вставьте новый" />
                 </div>
               </div>
               <div class="form-grid-2">
@@ -1235,7 +1258,7 @@
               </label>
               <div class="field">
                 <label for="set-tg-token">Токен бота</label>
-                <input id="set-tg-token" type="password" autocomplete="off" placeholder="123456789:AA…" />
+                <input id="set-tg-token" type="password" autocomplete="off" placeholder="123456789:AA…" title="Сохранённый токен показан маской ••••1234 и целиком из программы не выдаётся. Чтобы заменить — сотрите и вставьте новый" />
               </div>
               <div class="form-grid-2">
                 <div class="field">
@@ -1299,9 +1322,19 @@
           <div class="page-head">
             <div>
               <h1>ℹ️ О программе</h1>
-              <p class="muted">Auto-Avito <span id="about-version">5.9.0</span> — локальный комбайн ресейлера брендовой одежды и обуви</p>
+              <p class="muted">Auto-Avito <span id="about-version">5.10.0</span> — локальный комбайн ресейлера брендовой одежды и обуви</p>
             </div>
           </div>
+          <div class="panel about-card support-card" id="about-support">
+            <h3 class="section-title">💛 Поддержать разработчика</h3>
+            <p>Программа бесплатная и с открытым кодом. Если она помогла заработать — можно поддержать разработку новых версий переводом на карту <b>ЮMoney</b>:</p>
+            <div class="support-row">
+              <code class="support-card-num" id="support-card-num">5599 0021 5013 4445</code>
+              <button type="button" class="btn primary" id="support-copy-btn">📋 Скопировать номер</button>
+            </div>
+            <p class="muted">Переводите только на этот номер — его же вы увидите в README официального репозитория. Разработчик никогда не просит коды из СМС, пароли, токены Telegram-бота или ключи ИИ: их не знает никто, кроме вас.</p>
+          </div>
+
           <div class="about-grid">
             <div class="panel about-card">
               <h3 class="section-title">🧥 Что делает программа</h3>
@@ -1313,6 +1346,7 @@
                 <li>👁 ИИ-зрение и свой ИИ «🎯 Авто-Охотник» смотрят фото, находят вещи без бренда в названии («👁 Слепая охота») и пробивают цену в интернете.</li>
                 <li>📲 Присылает лучшие находки в Telegram, ведёт корзину «⭐ На выкуп» и статистику маржи.</li>
                 <li>🔒 Всё работает на вашем компьютере: база, настройки и ИИ — локально, без облака и регистрации. Встроенный ИИ скачивается кнопкой в Настройках — Ollama не нужна.</li>
+                <li>🛡️ Ваши данные под защитой: программа открыта только с этого компьютера, чужие сайты не могут обратиться к ней из браузера, токен Telegram, ключи ИИ и пароли прокси не показываются в интерфейсе и вырезаются из журналов.</li>
               </ul>
             </div>
             <div class="panel about-card">

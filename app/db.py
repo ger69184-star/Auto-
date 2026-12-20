@@ -566,6 +566,12 @@ def delete_filter(fid: int) -> bool:
 # ---------------------------------------------------------------------------
 # Scan Logs
 # ---------------------------------------------------------------------------
+def _redact(text) -> str:
+    from app.privacy import redact
+
+    return redact(text or "")
+
+
 def add_scan_log(entry: dict) -> None:
     conn = _connect()
     try:
@@ -588,7 +594,7 @@ def add_scan_log(entry: dict) -> None:
                 int(entry.get("fat_count", 0)),
                 str(entry.get("sources", "")),
                 1 if entry.get("blocked") else 0,
-                entry.get("warning_text", ""),
+                _redact(entry.get("warning_text", "")),  # v5.10 🛡️ без паролей прокси / токенов в журнале сканов
                 str(entry.get("hunter_stats", "") or ""),
             ),
         )

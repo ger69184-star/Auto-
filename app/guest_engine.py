@@ -206,6 +206,9 @@ class GuestProfile:
                 "profile": self.name, "user_agent": self.user_agent, "updated_at": int(time.time()),
                 "cookie_records": list(clean.values()),
             }, ensure_ascii=False, indent=1), encoding="utf-8")
+            from app.privacy import harden_file
+
+            harden_file(self.cookies_path)
         except Exception as e:  # noqa: BLE001
             log.debug("не сохранились куки %s: %s", self.name, e)
         return len(clean)
@@ -299,6 +302,9 @@ class MainProfile(GuestProfile):
             self.cookies_path.write_text(json.dumps({
                 "user_agent": self.user_agent, "updated_at": int(time.time()), "cookie_records": list(merged.values()),
             }, ensure_ascii=False, indent=1), encoding="utf-8")
+            from app.privacy import harden_file
+
+            harden_file(self.cookies_path)
         except Exception as e:  # noqa: BLE001
             log.debug("не сохранились куки основного профиля: %s", e)
         return len(merged)

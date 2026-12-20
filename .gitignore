@@ -15,3 +15,10 @@ data/
 .DS_Store
 .idea/
 .vscode/
+
+# Секреты и журналы — никогда не в репозиторий
+*.log
+*.tmp
+settings.json
+avito_cookies.json
+.env.*

@@ -121,7 +121,10 @@ def _call(token: str, method: str, payload: dict, timeout: int = 12) -> dict:
                 r = requests.post(API.format(token=token.strip(), method=method), json=payload, timeout=timeout)
                 data = r.json() if r.content else {}
             except Exception as e:  # noqa: BLE001
-                return {"ok": False, "description": f"сеть: {str(e)[:160]}"}
+                # v5.10 🛡️ текст ошибки requests содержит адрес …/bot<ТОКЕН>/… — токен вырезаем
+                from app.privacy import redact
+
+                return {"ok": False, "description": f"сеть: {redact(str(e))[:160]}"}
             finally:
                 _LAST_SENT[0] = time.time()
         if not isinstance(data, dict):

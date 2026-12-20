@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 import re
 import threading
+import time
 from collections import OrderedDict
 
 from app.config import BLIND_HUNT_MAX_PRICE, BLIND_HUNT_QUERIES
@@ -227,16 +228,31 @@ def ask(item: dict, cfg: dict, timeout: int = 90) -> dict:
     return res
 
 
-def judge(items: list[dict], cfg: dict, on_progress=None) -> tuple[list[dict], dict]:
+def judge(items: list[dict], cfg: dict, on_progress=None, deadline: float | None = None,
+          sink: dict | None = None) -> tuple[list[dict], dict]:
     """
     Прогоняет кандидатов через модель. Возвращает (находки с item["blind_find"], статистика).
     Находка = «ДА» с уверенностью ≥ MIN_CONFIDENCE.
+    v5.10 ⏱ deadline (time.time()) — бюджет ИИ из «Длительности охоты»: новый лот не начинаем, если его уже
+    не успеть (по среднему времени прошлых лотов), и честно отдаём найденное с stats["time_up"].
+    sink {"found": [], "stats": {}} — находки и статистика пишутся туда же по ходу, чтобы при жёстком таймауте
+    (зависшая модель) вызывающий код сохранил уже найденное.
     """
-    found: list[dict] = []
+    found: list[dict] = sink["found"] if sink is not None else []
     stats = {"asked": 0, "yes": 0, "errors": 0, "last_error": ""}
+    if sink is not None:
+        sink["stats"] = stats
     total = len(items)
     in_row = 0  # ошибок подряд
+    t_start = time.time()
     for i, it in enumerate(items, 1):
+        if deadline:
+            left = deadline - time.time()
+            avg = (time.time() - t_start) / stats["asked"] if stats["asked"] else 0.0
+            if left <= 0 or (avg and left < avg * 0.6):
+                stats["time_up"] = True
+                stats["left"] = total - i + 1
+                break
         if on_progress:
             try:
                 on_progress(i, max(1, total), f"👁 Слепая охота: ИИ смотрит {i}/{total} — {(it.get('title') or '')[:50]}")

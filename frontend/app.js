@@ -2829,6 +2829,7 @@ async function loadSettings() {
     document.getElementById("set-blind-double").checked = s.blind_double_check !== false;
     document.getElementById("set-search-mode").value = SEARCH_MODES[s.search_mode] ? s.search_mode : "v5";
     setSearchMode(s.search_mode, false);
+    setHuntDuration(s.hunt_duration, false);
     document.getElementById("set-min-photos").value = s.min_photos ?? 2;
     document.getElementById("set-cred-min").value = s.cred_min_score ?? 45;
     fillHunterForm(s);
@@ -3369,6 +3370,7 @@ document.getElementById("save-settings").addEventListener("click", async () => {
     blind_youla: document.getElementById("set-blind-youla").checked,
     blind_double_check: document.getElementById("set-blind-double").checked,
     search_mode: document.getElementById("set-search-mode").value,
+    hunt_duration: document.getElementById("set-hunt-duration").value,
   };
   if (!payload.sources_enabled.length) {
     toast("Оставьте включённой хотя бы одну площадку", true);
@@ -3594,6 +3596,52 @@ function setSearchMode(mode, save) {
   }
 }
 document.getElementById("set-search-mode").addEventListener("change", (e) => setSearchMode(e.target.value, false));
+
+// v5.10 💛 Поддержать разработчика — карта ЮMoney
+document.getElementById("nav-support").addEventListener("click", () => {
+  switchTab("about");
+  const el = document.getElementById("about-support");
+  if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+});
+document.getElementById("support-copy-btn").addEventListener("click", async () => {
+  const num = (document.getElementById("support-card-num").textContent || "").replace(/\s+/g, "");
+  try {
+    await navigator.clipboard.writeText(num);
+    toast("Номер карты ЮMoney скопирован — спасибо за поддержку! 💛");
+  } catch (_) {
+    // браузер запретил буфер обмена (не https / нет разрешения) — выделяем номер, чтобы скопировать Ctrl+C
+    const r = document.createRange();
+    r.selectNodeContents(document.getElementById("support-card-num"));
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(r);
+    toast("Номер выделен — нажмите Ctrl+C, чтобы скопировать");
+  }
+});
+
+// v5.10 ⏱ Длительность охоты — сколько времени на скан, догрузку карточек и проверку ИИ «Слепой охоты»
+const HUNT_DURATIONS = {
+  normal: { label: "⚡ Обычная", short: "как раньше: скан ~3,5 мин, ИИ слепой охоты — до 4 мин" },
+  long: { label: "⏱ Долгая", short: "скан до ~7 мин, вдвое больше страниц успевает догрузиться, ИИ слепой охоты — до 20 мин" },
+  xlong: { label: "🕰 Очень долгая", short: "скан до ~11 мин, ИИ слепой охоты — до 45 мин" },
+  max: { label: "🌙 Без спешки", short: "скан до ~14 мин, ИИ слепой охоты — до 2 ч: на ночь или для слабого ПК" },
+};
+function setHuntDuration(v, save) {
+  const d = HUNT_DURATIONS[v] ? v : "long";
+  for (const id of ["hunt-duration", "set-hunt-duration"]) {
+    const el = document.getElementById(id);
+    if (el) el.value = d;
+  }
+  const hint = document.getElementById("hunt-duration-hint");
+  if (hint) hint.textContent = HUNT_DURATIONS[d].short;
+  if (save) {
+    api("POST", "/api/settings", { hunt_duration: d })
+      .then(() => toast(`Длительность охоты: ${HUNT_DURATIONS[d].label}`))
+      .catch((e) => toast(e.message, true));
+  }
+}
+document.getElementById("hunt-duration").addEventListener("change", (e) => setHuntDuration(e.target.value, true));
+document.getElementById("set-hunt-duration").addEventListener("change", (e) => setHuntDuration(e.target.value, false));
 document.querySelectorAll('input[name="search-mode"]').forEach((r) => {
   r.addEventListener("change", () => { if (r.checked) setSearchMode(r.value, true); });
 });
@@ -3607,6 +3655,8 @@ async function loadAbout() {
     set("about-tg", a.telegram_url);
     set("about-repo", a.repo_branch_url);
     set("about-zip", a.repo_zip_url);
+    const sup = a.support || {};
+    if (sup.card_display) document.getElementById("support-card-num").textContent = sup.card_display;
     const cat = a.catalog || {};
     const catEl = document.getElementById("about-catalog");
     if (catEl && cat.brands) catEl.textContent = `📚 Встроенная база вещей: ${cat.brands} брендов в справочнике (всего программа знает ${cat.brands_total || cat.brands}), ${cat.models} моделей и линеек с ценами б/у, ${cat.aliases} русских и народных написаний`;

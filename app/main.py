@@ -19,7 +19,7 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 import app as app_meta
-from app import __version__, blacklist, catalog, db, fetcher, guest_engine, hunt_ai, hunter, local_ai, ollama_setup, photo_match, scheduler, search_modes, settings, telegram, vision, vision_ai, vision_local
+from app import __version__, blacklist, catalog, db, hunt_time, privacy, fetcher, guest_engine, hunt_ai, hunter, local_ai, ollama_setup, photo_match, scheduler, search_modes, settings, telegram, vision, vision_ai, vision_local
 from app.avito import unlock_avito_interactive
 from app.config import AVITO_BASE, BRAND_EST_RESALE, SOURCES, known_brands, normalize_sources, source_from_url
 from app.importer import fetch_item_any, import_text
@@ -35,6 +35,7 @@ from app.models import (
 )
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s", datefmt="%H:%M:%S")
+privacy.install_log_redaction()  # v5.10 🛡️ токены, ключи и пароли прокси не попадают в журнал
 logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
 log = logging.getLogger("app")
 
@@ -76,6 +77,8 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+# v5.10 🛡️ снаружи всего: чужой Host (DNS rebinding) и запросы с чужих сайтов (CSRF) отсекаются до обработчиков
+app.add_middleware(privacy.SecurityMiddleware)
 
 db.init_db()
 
@@ -110,6 +113,10 @@ def about():
         "download_branch": app_meta.DOWNLOAD_BRANCH,
         "download_branch_url": app_meta.DOWNLOAD_BRANCH_URL,
         "license": app_meta.LICENSE_NAME,
+        # v5.10 💛 поддержать разработчика — карта ЮMoney (номер карты для перевода публичный, как и Telegram)
+        "support": {"card": app_meta.SUPPORT_CARD, "bank": app_meta.SUPPORT_BANK,
+                    "card_display": " ".join(app_meta.SUPPORT_CARD[i:i + 4] for i in range(0, len(app_meta.SUPPORT_CARD), 4))},
+        "hunt_duration": hunt_time.describe(settings.load_settings()),
         "search_mode": settings.load_settings().get("search_mode", search_modes.DEFAULT_MODE),
         "search_modes": search_modes.public_list(),
         "catalog": catalog.stats(),
@@ -560,6 +567,7 @@ async def vision_ai_listing(lid: int):
 async def vision_ai_test(payload: dict | None = None):
     """Проверка подключения к vision-модели (можно передать несохранённые поля из формы настроек)."""
     cfg = settings.load_settings()
+    payload = privacy.restore_secrets(payload or {}, cfg)
     for k in ("vision_ai_provider", "vision_ai_base_url", "vision_ai_model", "vision_ai_key"):
         if payload and payload.get(k) is not None:
             cfg[k] = payload[k]
@@ -576,8 +584,11 @@ async def hunt_ai_listing(lid: int):
     if not l:
         raise HTTPException(404, "Лот не найден")
     cfg = settings.load_settings()
-    # v5.8: встроенный ИИ на процессоре думает дольше (запуск + 2 запроса к модели) — даём ему 8 минут
-    limit = 480 if cfg.get("vision_ai_provider") == "builtin" else 240
+    # v5.8: встроенный ИИ на процессоре думает дольше (запуск + 2 запроса к модели) — даём ему 8 минут.
+    # v5.10: модель 4B на процессоре — до 9 мин на запрос: лимит считается от её таймаута, а не фиксированные 8 мин
+    limit = 240
+    if cfg.get("vision_ai_provider") == "builtin":
+        limit = max(480, 2 * local_ai.min_timeout(cfg) + 180)
     try:
         res = await asyncio.wait_for(asyncio.to_thread(hunt_ai.investigate, l, cfg), timeout=limit)
     except asyncio.TimeoutError:  # noqa: UP041 — на Python 3.10 это другой класс
@@ -833,6 +844,7 @@ def get_cart(budget: int | None = None):
 async def telegram_test(payload: dict | None = None):
     cfg = settings.load_settings()
     if payload:
+        payload = privacy.restore_secrets(payload, cfg)
         cfg = {**cfg, **{k: v for k, v in payload.items() if k in ("tg_token", "tg_chat_id", "tg_min_profit")}}
     res = await asyncio.to_thread(telegram.send_test, cfg)
     if not res.get("ok"):
@@ -891,19 +903,20 @@ def export_csv():
 # ---------------------------------------------------------------------------
 @app.get("/api/settings")
 def get_settings():
-    return settings.load_settings()
+    # v5.10 🛡️ токен Telegram, ключ ИИ и пароли прокси — замаскированы («••••ab12»), наружу целиком не уходят
+    return privacy.public_settings(settings.load_settings())
 
 
 @app.post("/api/settings")
 def post_settings(payload: dict):
     before = settings.load_settings()
-    saved = settings.save_settings(payload)
+    saved = settings.save_settings(privacy.restore_secrets(payload, before))
     keys = ("commission_pct", "fat_min_profit", "fat_min_roi", "ship_cost_avito", "ship_cost_youla", "ship_cost_meshok",
             "pvz_cost", "packaging_cost", "season_enabled", "replica_ai_enabled", "replica_ai_strictness")
     if any(before.get(k) != saved.get(k) for k in keys):
         # Пороги «Весь жир» / комиссия / пересылка изменились -> пересчитываем сохранённые оценки
         db.recompute_assessments(float(saved.get("commission_pct", 7.0)))
-    return saved
+    return privacy.public_settings(saved)
 
 
 @app.post("/api/test-proxies")
@@ -931,9 +944,9 @@ async def test_proxies():
                     )
                 code = int(r.status_code)
                 ok = code == 200 and not fetcher.is_blocked_html(r.text or "")
-                results.append({"proxy": p, "status": code, "ok": ok})
-            except Exception as e:  # noqa: BLE001
-                results.append({"proxy": p, "ok": False, "error": str(e)[:140]})
+                results.append({"proxy": privacy.mask_proxy(p), "status": code, "ok": ok})
+            except Exception as e:  # noqa: BLE001 — v5.10 🛡️ пароль прокси не уходит в ответ и текст ошибки
+                results.append({"proxy": privacy.mask_proxy(p), "ok": False, "error": privacy.redact(str(e))[:140]})
         return {"results": results}
 
     return await asyncio.to_thread(_check_all)

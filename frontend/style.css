@@ -1840,3 +1840,12 @@ input.readonly { opacity: .65; cursor: not-allowed; }
 .lookup-result b { color: var(--text); }
 .lookup-result ul { margin: 4px 0 0; padding-left: 18px; }
 .ollama-hunter-note { font-size: 12.5px; }
+
+/* v5.10 💛 Поддержать разработчика */
+.nav-support { margin-top: 6px; border: 1px dashed color-mix(in srgb, #f5b301 55%, transparent); }
+.nav-support:hover { background: color-mix(in srgb, #f5b301 14%, transparent); }
+.support-card { margin-bottom: 16px; border-color: color-mix(in srgb, #f5b301 45%, var(--line)); }
+.support-row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin: 10px 0; }
+.support-card-num { font-size: 22px; letter-spacing: 2px; padding: 8px 14px; border-radius: 10px; border: 1px solid var(--line);
+  user-select: all; font-variant-numeric: tabular-nums; }
+#hunt-duration { max-width: 220px; }

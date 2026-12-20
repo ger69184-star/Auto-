@@ -8,7 +8,7 @@ import re
 import time
 from datetime import datetime, timezone
 
-from app import blacklist, credibility, db, fetcher, guest_engine, hunter, peak_time, settings, telegram, vision, vision_ai, vision_local
+from app import blacklist, credibility, db, fetcher, guest_engine, hunt_time, hunter, peak_time, settings, telegram, vision, vision_ai, vision_local
 from app.common import count_unreliable, count_junk_reason, deep_reseller_reason, stage1_reset, stage1_snapshot, unreliable_snapshot
 from app.avito import reset_all_engines
 from app.config import HIGH_FAKE_RISK_BRANDS, SOURCES, resolve_scan_sources
@@ -72,7 +72,10 @@ def _set_progress(step: int, total: int, label: str) -> None:
 def _check_stuck_running() -> bool:
     """Автоматически снимает флаг running, если предыдущая задача зависла дольше лимита."""
     if STATE["running"] and STATE.get("started_ts"):
-        if time.time() - float(STATE["started_ts"]) > STUCK_AFTER_SEC:
+        # v5.10: у каждого прогона свой лимит (долгая охота / слепая охота с ИИ на процессоре). Раньше общий
+        # лимит 270 с снимал блокировку посреди слепой охоты (до 7 мин), и параллельно стартовал второй скан.
+        limit = float(STATE.get("stuck_after") or STUCK_AFTER_SEC)
+        if time.time() - float(STATE["started_ts"]) > limit:
             log.warning("Предыдущий скан превысил лимит времени — сбрасываем блокировку.")
             STATE["running"] = False
             reset_all_engines(clear_cookies=False)
@@ -83,14 +86,21 @@ def _check_stuck_running() -> bool:
 _RUN_ID = [0]
 
 
-def _begin_run() -> int:
+def _begin_run(stuck_after: float | None = None) -> int:
     """
     v5.4.1: занять сканер. Возвращает номер прогона — снять флаг может только ЭТОТ прогон. Раньше скан,
     сброшенный как «зависший», доработав, снимал флаг running (и дедлайн) у уже идущего нового скана.
+    v5.10: stuck_after — через сколько секунд этот прогон считать зависшим (по умолчанию — по длительности охоты).
     """
     _RUN_ID[0] += 1
     STATE["running"] = True
     STATE["started_ts"] = time.time()
+    if stuck_after is None:
+        try:
+            stuck_after = hunt_time.stuck_after(settings.load_settings())
+        except Exception:  # noqa: BLE001
+            stuck_after = STUCK_AFTER_SEC
+    STATE["stuck_after"] = float(stuck_after)
     return _RUN_ID[0]
 
 
@@ -218,7 +228,7 @@ def _deep_fetch_candidates(cands: list[dict], cfg: dict) -> int:
     pool = ThreadPoolExecutor(max_workers=guest_engine.parallel_limit(), thread_name_prefix="deep")  # v4.2: ≤ 2 потока на площадку
     try:
         futs = {pool.submit(_one, it): it for it in todo}
-        done, _ = wait(list(futs), timeout=DEEP_FETCH_BUDGET_SEC)
+        done, _ = wait(list(futs), timeout=hunt_time.deep_fetch_budget(cfg))  # v5.10 ⏱: «Долгая» — вдвое дольше
         for fu in done:
             try:
                 res = fu.result()
@@ -244,7 +254,7 @@ def _inspect_candidates(cands: list[dict], cfg: dict) -> int:
         return 0
     todo.sort(key=lambda x: (0 if x.get("vision_pending") else 1, 0 if x.get("brand") in HIGH_FAKE_RISK_BRANDS else 1,
                              -(x.get("est_profit") or 0)))
-    budget = min(VISION_BUDGET_SEC, max(0.0, fetcher.time_left() - 20))
+    budget = min(hunt_time.vision_local_budget(cfg), max(0.0, fetcher.time_left() - 20))
     if budget < 4:
         return 0
     try:
@@ -573,7 +583,7 @@ async def run_manual_scan(params: dict) -> dict:
     try:
         res = await asyncio.wait_for(
             asyncio.to_thread(scan_marketplaces, params, sources, mode, _set_progress),
-            timeout=SCAN_TIMEOUT_SEC,
+            timeout=hunt_time.scan_timeout(cfg),
         )
 
         STATE["progress_label"] = "Оценка состояния, подделок, маржи и сохранение в базу…"
@@ -699,7 +709,7 @@ async def run_filter_scan(f: dict) -> dict:
     srcs = resolve_scan_sources(f.get("sources"), cfg.get("sources_enabled"))
     res = await asyncio.wait_for(
         asyncio.to_thread(scan_marketplaces, filter_to_params(f), srcs, "normal", None),
-        timeout=SCAN_TIMEOUT_SEC,
+        timeout=hunt_time.scan_timeout(cfg),
     )
     stored, new_cnt, c_cnt, fw_cnt, fat_cnt, by_src, replicas = await asyncio.to_thread(store_items_for_filter, res["items"], f)
     res["replicas_filtered"] = replicas
@@ -889,7 +899,7 @@ async def run_sniper_once(cfg: dict | None = None) -> dict:
     if _check_stuck_running():
         return {"skipped": True, "message": "Идёт другой скан"}
     batch = _next_sniper_batch(cfg)
-    run_token = _begin_run()
+    run_token = _begin_run(SNIPER_TIMEOUT_SEC + 60)  # снайпер всегда быстрый — от длительности охоты не зависит
     pipeline_reset()
     _set_progress(0, 1, f"🎯 Снайпер: {', '.join(batch)}")
     # v4.2: свой дедлайн — площадка сама остановится и отдаст собранное, недогруженное уйдёт в очередь повторов
@@ -932,7 +942,7 @@ async def run_sniper_once(cfg: dict | None = None) -> dict:
         STATE["progress_label"] = "Готово"
 
 
-BLIND_TIMEOUT_SEC = 420.0  # скан выдачи ~1 мин + до 8 vision-запросов по 10–40 с
+BLIND_TIMEOUT_SEC = 420.0  # ⚡ «Обычная» длительность (v5.10: реальный предел — hunt_time.blind_total)
 
 
 async def run_blind_hunt(cfg: dict | None = None) -> dict:
@@ -952,10 +962,11 @@ async def run_blind_hunt(cfg: dict | None = None) -> dict:
         return {"skipped": True, "message": "Идёт другой скан — подождите пару секунд."}
     qs = blind_hunt.queries(cfg)
     cap = blind_hunt.max_price(cfg)
-    run_token = _begin_run()
+    run_token = _begin_run(hunt_time.blind_total(cfg) + 60)
     pipeline_reset()
     _set_progress(0, 1, f"👁 Слепая охота: {', '.join(qs)} (≤ {cap} ₽, сначала новые)")
-    fetcher.set_scan_deadline(time.time() + 150)
+    search_budget = hunt_time.blind_search_budget(cfg)
+    fetcher.set_scan_deadline(time.time() + search_budget)
     try:
         from app.avito import scan_avito_pipeline
 
@@ -964,7 +975,7 @@ async def run_blind_hunt(cfg: dict | None = None) -> dict:
             query=", ".join(qs), item_type="both", region=cfg.get("region") or "all", pages=1, sort_avito="date",
             max_price=cap, only_delivery=False, expand_cyrillic=False, folk=False, on_progress=_set_progress,
             mode="sniper",
-        ), timeout=180)
+        ), timeout=search_budget + 30)
         items = list(res.get("items") or [])
         srcs_used = ["avito"]
         if cfg.get("blind_youla", True) and "youla" in (cfg.get("sources_enabled") or []) and fetcher.time_left() > 25:
@@ -974,7 +985,7 @@ async def run_blind_hunt(cfg: dict | None = None) -> dict:
 
                 yres = await asyncio.wait_for(asyncio.to_thread(
                     scan_youla, qs, item_type="both", region=cfg.get("region") or "all", pages=1, max_price=cap,
-                    on_progress=_set_progress), timeout=60)
+                    on_progress=_set_progress), timeout=max(60.0, min(120.0, fetcher.time_left() + 20)))
                 items += list(yres.get("items") or [])
                 srcs_used.append("youla")
                 res["raw_found"] = int(res.get("raw_found") or 0) + int(yres.get("raw_found") or 0)
@@ -983,8 +994,18 @@ async def run_blind_hunt(cfg: dict | None = None) -> dict:
                 log.info("Слепая охота: Юла не ответила: %s", e)
         fetcher.clear_scan_deadline()
         cands = blind_hunt.candidates(items, cfg, int(cfg.get("blind_vision_limit") or 8))
-        found, vstats = await asyncio.wait_for(
-            asyncio.to_thread(blind_hunt.judge, cands, cfg, _set_progress), timeout=BLIND_TIMEOUT_SEC - 180)
+        # v5.10 ⏱: у ИИ свой бюджет (Настройки → длительность охоты). judge останавливается МЕЖДУ лотами и отдаёт
+        # всё найденное; жёсткий таймаут — только страховка от зависшей модели (бюджет + один «длинный» лот).
+        ai_budget = hunt_time.blind_ai_budget(cfg)
+        sink: dict = {"found": [], "stats": {}}
+        try:
+            found, vstats = await asyncio.wait_for(
+                asyncio.to_thread(blind_hunt.judge, cands, cfg, _set_progress, time.time() + ai_budget, sink),
+                timeout=ai_budget + hunt_time.per_lot_ceiling(cfg))
+        except asyncio.TimeoutError:  # noqa: UP041 — модель зависла на лоте: сохраняем то, что уже нашли
+            found = list(sink["found"])
+            vstats = {"asked": 0, "yes": 0, "errors": 0, "last_error": "", **sink["stats"], "time_up": True}
+            vstats["last_error"] = vstats.get("last_error") or "модель не ответила вовремя"
         STATE["progress_label"] = "👁 Слепая охота: сохранение находок…"
         vf = {"id": None, "brands": "", "item_type": "both", "max_price": cap, "condition": "any"}
         stored, new_cnt, c_cnt, fw_cnt, fat_cnt, by_src, replicas = await asyncio.to_thread(store_items_for_filter, found, vf)
@@ -992,6 +1013,9 @@ async def run_blind_hunt(cfg: dict | None = None) -> dict:
         warnings = list(res.get("warnings") or [])
         if vstats.get("errors"):
             warnings.append(f"ИИ-зрение: {vstats['errors']} ошибок — {vstats.get('last_error') or ''}".strip())
+        if vstats.get("time_up"):
+            warnings.append(f"⏱ Время ИИ вышло ({int(ai_budget // 60)} мин): проверено {vstats['asked']} из {len(cands)}, "
+                            "остальные — в следующий раз. Больше времени — Настройки → «⏱ Длительность охоты»")
         await asyncio.to_thread(db.add_scan_log, {
             "mode": "blind", "query_label": "👁 " + ", ".join(qs), "engine": res.get("engine") or "",
             "raw_found": res.get("raw_found") or 0, "junk_filtered": res.get("junk_filtered") or 0, "stored": stored,
@@ -1002,6 +1026,7 @@ async def run_blind_hunt(cfg: dict | None = None) -> dict:
         })
         return {"skipped": False, "mode": "blind", "queries": qs, "max_price": cap, "raw_found": res.get("raw_found") or 0,
                 "candidates": len(cands), "asked": vstats["asked"], "yes": vstats["yes"], "stored": stored,
+                "time_up": bool(vstats.get("time_up")), "ai_budget_sec": int(ai_budget),
                 "newly_added": new_cnt, "replicas_filtered": replicas, "warnings": warnings,
                 "blocked": bool(res.get("blocked")), "pipeline": pipeline_report(replicas), "by_source": by_src}
     except asyncio.TimeoutError:  # noqa: UP041 — на Python 3.10 это другой класс
