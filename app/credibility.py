@@ -42,8 +42,10 @@ _FOREIGN_PHOTO_RE = re.compile(
 _SOLD_TITLE_RE = re.compile(r"(?<![а-яё])(?:продан[оаы]?|нет\s+в\s+наличии|резерв|забронирован[оаы]?)(?![а-яё])")
 _NOT_IN_STOCK_RE = re.compile(r"(?<![а-яё])нет\s+в\s+наличии(?![а-яё])")
 _PREPAY_RE = re.compile(r"(?<![а-яё])предоплат\w*")
+# v5.9: «скину фото как на картинке» — не оплата на карту (раньше «на карт» ловило «картинку», а «кин» — середину слов)
 _CARD_PAY_RE = re.compile(
-    r"(?:оплат\w*|перевод\w*|скин\w*|кин\w*)\s+(?:\S+\s+)?(?:на\s+карт|по\s+номеру\s+карт|на\s+сбер|на\s+тинькоф)"
+    r"(?<![а-яё])(?:оплат\w*|перевод\w*|скин\w*|кин\w*)\s+(?:\S+\s+)?"
+    r"(?:на\s+карт(?!инк|очк\w*\s+авито)|по\s+номеру\s+карт|на\s+сбер|на\s+тинькоф)"
     r"|(?<![а-яё])на\s+карту\s+(?:сбер|тинькоф|альфа|втб)"
 )
 _CONTACT_RE = re.compile(
@@ -78,6 +80,16 @@ _BRAND_FAMILY = (
     {"Tommy Hilfiger", "Tommy Jeans"},
     {"Calvin Klein", "Calvin Klein Jeans"},
 )
+
+
+def _num(v) -> int:
+    """Число из ответа ИИ/базы: 85, «85», «85%», 0.85 → 85; мусор → 0 (раньше «85%» роняло проверку)."""
+    from app import ai_json
+
+    try:
+        return int(ai_json.confidence(v, default=0))
+    except Exception:  # noqa: BLE001
+        return 0
 
 
 def _neg_hits(rx: re.Pattern, text: str) -> list[str]:
@@ -306,7 +318,7 @@ def check(listing: dict, cfg: dict | None = None, brand: str = "", category: str
     # --- 👁️ ИИ-зрение ---
     vai = vis.get("ai") if isinstance(vis.get("ai"), dict) else {}
     if vai and not vai.get("error") and vai.get("verdict"):
-        conf = int(vai.get("confidence") or 0)
+        conf = _num(vai.get("confidence"))
         other = str(vai.get("brand_seen") or "").strip()
         if vai.get("brand_match") == "no" and not (other and brand and _related(_brand_of(other), brand)):
             msg = f"👁️ ИИ-зрение: на фото {('бренд ' + other) if other else 'другой бренд'}, а заявлен {brand or 'другой'}"
@@ -343,14 +355,14 @@ def check(listing: dict, cfg: dict | None = None, brand: str = "", category: str
 
 
 SHORT = {
-    "few_photos": "меньше 2 фото", "price_bait": "цена-приманка («в лс»)", "sold": "продано / резерв",
+    "few_photos": "мало фото", "price_bait": "цена-приманка («в лс»)", "sold": "продано / резерв",
     "foreign_photo_text": "«фото не мои»", "card_pay": "оплата на карту", "prepay": "предоплата",
     "vision_brand": "ИИ-зрение: другой бренд", "vision_item": "ИИ-зрение: другая вещь",
 }
 
 
 def short(cred: dict) -> str:
-    """Причина для группировки в отчёте скана: «недостоверно: меньше 2 фото»."""
+    """Причина для группировки в отчёте скана: «недостоверно: мало фото»."""
     for i in cred.get("issues") or []:
         if i["sev"] == "hard":
             return "недостоверно: " + SHORT.get(i["code"], i["code"])

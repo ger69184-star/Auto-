@@ -140,8 +140,11 @@ function fmtPrice(p) {
 }
 
 function valOrNull(elId) {
-  const v = document.getElementById(elId).value.trim();
-  return v === "" ? null : Number(v);
+  // v5.9 💰: любая цена — «12 500», «12500.50», «0» → целые рубли; мусор/минус → без границы (а не ошибка 422)
+  const v = String(document.getElementById(elId).value || "").replace(/[\s\u00a0]/g, "").replace(",", ".");
+  if (v === "") return null;
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 0 ? Math.round(n) : null;
 }
 
 // v5.4 🔎: виды вещей (чипы «Что ищем», бейдж на карточке, фильтр ленты)
@@ -212,13 +215,40 @@ function switchTab(tab) {
   }
 }
 
+let brandsBase = "";
 async function initBrandsAutocomplete() {
   try {
     const r = await api("GET", "/api/brands");
     const dl = document.getElementById("brands-datalist");
-    dl.innerHTML = (r.brands || []).map((b) => `<option value="${esc(b)}"></option>`).join("");
+    brandsBase = (r.brands || []).map((b) => `<option value="${esc(b)}"></option>`).join("");
+    dl.innerHTML = brandsBase;
   } catch (_) {}
 }
+// v5.9 📚 подсказки из большой базы: бренды и модели по мере ввода (последняя часть после запятой)
+let suggestTimer = null;
+let suggestSeq = 0;
+function catalogSuggest(input) {
+  clearTimeout(suggestTimer);
+  suggestTimer = setTimeout(async () => {
+    const val = input.value;
+    const cut = val.lastIndexOf(",");
+    const head = cut >= 0 ? val.slice(0, cut + 1) + " " : "";
+    const part = (cut >= 0 ? val.slice(cut + 1) : val).trim();
+    const dl = document.getElementById("brands-datalist");
+    if (part.length < 2) { if (brandsBase) dl.innerHTML = brandsBase; return; }
+    const seq = ++suggestSeq;
+    try {
+      const r = await api("GET", `/api/catalog/suggest?q=${encodeURIComponent(part)}&limit=15`);
+      if (seq !== suggestSeq) return;
+      const opts = (r.items || []).map((x) => {
+        const band = x.band && x.band[0] ? ` · б/у ${Math.round(x.band[0] / 1000)}–${Math.round(x.band[1] / 1000)} тыс. ₽` : "";
+        return `<option value="${esc(head + x.query)}" label="${esc((x.kind === "model" ? "👟 модель" : "🏷 бренд") + band)}"></option>`;
+      });
+      if (opts.length) dl.innerHTML = opts.join("");
+    } catch (_) { /* подсказки не обязательны */ }
+  }, 180);
+}
+document.querySelectorAll('input[list="brands-datalist"]').forEach((el) => el.addEventListener("input", () => catalogSuggest(el)));
 
 async function loadFeedBrands() {
   try {
@@ -2764,6 +2794,7 @@ async function loadSettings() {
     document.getElementById("set-ai-drop").checked = s.replica_ai_drop !== false;
     document.getElementById("set-hide-resellers").checked = s.hide_resellers !== false;
     document.getElementById("set-price-cap").checked = s.smart_price_cap !== false;
+    document.getElementById("set-default-min").value = s.default_min_price ?? 300;
     document.getElementById("set-folk").checked = s.folk_queries === true;
     document.getElementById("set-ai-strictness").value = s.replica_ai_strictness || "max";
     // v4.3: профиль скорости и 👁️ зрение
@@ -3067,7 +3098,8 @@ function renderLocalAI(st) {
   const parts = [];
   if (!st.supported) parts.push(`<span class="bad">● Для этого ПК (${esc(st.os)}) нет готовой сборки</span> — используйте Ollama или облако`);
   else if (st.installed) {
-    parts.push(st.running ? `<span class="ok">● Встроенный ИИ работает</span>` : `<span class="ok">● Встроенный ИИ скачан</span> — запустится сам при первой проверке`);
+    const ml = st.model_label ? ` (${esc(st.model_label)})` : "";
+    parts.push(st.running ? `<span class="ok">● Встроенный ИИ работает${ml}</span>` : `<span class="ok">● Встроенный ИИ скачан${ml}</span> — запустится сам при первой проверке`);
     if (st.ready) parts.push(`<span class="ok">✅ ИИ-зрение и 👁 Слепая охота работают на нём</span>`);
     else if (st.provider !== "builtin") parts.push(`сейчас выбран другой ИИ (${esc(st.provider || "—")}) — нажмите «✅ Включить встроенный ИИ»`);
     else if (!st.vision_enabled) parts.push(`ИИ-зрение выключено — нажмите «✅ Включить встроенный ИИ»`);
@@ -3081,10 +3113,19 @@ function renderLocalAI(st) {
   const sel = document.getElementById("local-ai-backend");
   document.getElementById("local-ai-backend-row").classList.toggle("hidden", !st.gpu_option);
   if (document.activeElement !== sel) sel.value = st.backend || "cpu";
+  // v5.9 🧠 выбор модели: 2B (быстрая) / 4B (умнее)
+  const msel = document.getElementById("local-ai-model");
+  if (document.activeElement !== msel && !localUI.modelTouched) msel.value = st.model_size || "2b";
+  const want = (st.model_sizes || []).find((m) => m.id === msel.value) || {};
+  const switching = msel.value !== (st.model_size || "2b");
+  const mnote = document.getElementById("local-ai-model-note");
+  mnote.textContent = want.note ? `${want.note}${want.installed ? " · уже скачана" : ""}` : mnote.textContent;
+  if (want.ram_gb && st.ram_gb && st.ram_gb < want.ram_gb) mnote.textContent += ` · на ПК ${st.ram_gb} ГБ ОЗУ — может не хватить`;
   const show = (id, on) => document.getElementById(id).classList.toggle("hidden", !on);
   const inst = document.getElementById("local-ai-install-btn");
-  show("local-ai-install-btn", st.supported && !busy && (!st.installed || st.download_left > 0 || sel.value !== st.backend));
-  inst.textContent = st.installed ? "📥 Докачать / сменить ускорение" : `📥 Скачать встроенный ИИ (~${fmtGB(st.download_left || st.size_total)})`;
+  show("local-ai-install-btn", st.supported && !busy && (!st.installed || st.download_left > 0 || sel.value !== st.backend || switching));
+  if (switching) inst.textContent = want.installed && !want.download_left ? `🔁 Переключить на ${want.short || msel.value}` : `📥 Скачать ${want.short || msel.value} (~${fmtGB(want.download_left || want.size)})`;
+  else inst.textContent = st.installed ? "📥 Докачать / сменить ускорение" : `📥 Скачать встроенный ИИ (~${fmtGB(st.download_left || st.size_total)})`;
   show("local-ai-use-btn", !busy && st.installed && !st.ready);
   show("local-ai-start-btn", !busy && st.installed && !st.running);
   show("local-ai-stop-btn", !busy && st.running);
@@ -3186,7 +3227,16 @@ document.getElementById("local-ai-install-btn").addEventListener("click", () => 
   if (st.provider && st.provider !== "builtin" && st.vision_enabled) {
     apply = confirm(`Сейчас ИИ-зрение работает через «${st.provider}». После скачивания переключить его на встроенный ИИ (бесплатно, без Ollama)?`);
   }
-  localAction("/api/vision-ai/local/install", { apply, backend: document.getElementById("local-ai-backend").value || "cpu" });
+  localUI.modelTouched = false;
+  localAction("/api/vision-ai/local/install", {
+    apply,
+    backend: document.getElementById("local-ai-backend").value || "cpu",
+    model: document.getElementById("local-ai-model").value || "2b",
+  });
+});
+document.getElementById("local-ai-model").addEventListener("change", () => {
+  localUI.modelTouched = true;
+  if (localUI.status) renderLocalAI(localUI.status);
 });
 document.getElementById("local-ai-start-btn").addEventListener("click", () => localAction("/api/vision-ai/local/start"));
 document.getElementById("local-ai-cancel-btn").addEventListener("click", () => localAction("/api/vision-ai/local/cancel"));
@@ -3288,6 +3338,7 @@ document.getElementById("save-settings").addEventListener("click", async () => {
     replica_ai_drop: document.getElementById("set-ai-drop").checked,
     hide_resellers: document.getElementById("set-hide-resellers").checked,
     smart_price_cap: document.getElementById("set-price-cap").checked,
+    default_min_price: numOr(document.getElementById("set-default-min").value, 300),
     replica_ai_strictness: document.getElementById("set-ai-strictness").value || "max",
     // v4.3
     speed_profile: document.getElementById("set-speed-profile").value || "balanced",
@@ -3556,6 +3607,9 @@ async function loadAbout() {
     set("about-tg", a.telegram_url);
     set("about-repo", a.repo_branch_url);
     set("about-zip", a.repo_zip_url);
+    const cat = a.catalog || {};
+    const catEl = document.getElementById("about-catalog");
+    if (catEl && cat.brands) catEl.textContent = `📚 Встроенная база вещей: ${cat.brands} брендов в справочнике (всего программа знает ${cat.brands_total || cat.brands}), ${cat.models} моделей и линеек с ценами б/у, ${cat.aliases} русских и народных написаний`;
     const ul = document.getElementById("about-modes");
     if (ul && (a.search_modes || []).length) {
       ul.innerHTML = a.search_modes.map((m) => `<li${m.id === a.search_mode ? ' class="pos"' : ""}>${esc(m.icon)} <b>${esc(m.label)}</b>${m.id === a.search_mode ? " · выбран" : ""} — ${esc(m.desc)}</li>`).join("");
@@ -3591,6 +3645,13 @@ function lookupHtml(r) {
   rows.push(web.resale ? `♻️ Б/у: <b>~${fmtPrice(web.resale)}</b> (по ${web.resale_n} ценам)` : "♻️ Б/у: в выдаче цен не нашлось");
   if (comps.n) rows.push(`🧩 В вашей базе: ${comps.n} похожих, медиана <b>${fmtPrice(comps.median)}</b>, самый дешёвый ${fmtPrice(comps.min)}`);
   if (r.resale) rows.push(`🎯 Ориентир перепродажи: <b>~${fmtPrice(r.resale)}</b> <span class="muted">(${esc(r.resale_source || "")})</span>`);
+  const cat = r.catalog;
+  if (cat) {
+    const band = cat.band && cat.band[0] ? ` · б/у обычно <b>${fmtPrice(cat.band[0])}–${fmtPrice(cat.band[1])}</b>${cat.band_of && cat.band_of !== r.brand ? ` (${esc(cat.band_of)})` : ""}` : "";
+    rows.push(`📚 Справочник: ${esc(cat.segment || "")}${band}`);
+    if ((cat.models || []).length) rows.push(`<span class="muted">Модели: ${cat.models.map(esc).join(", ")}</span>`);
+    if (cat.tells) rows.push(`🔍 Оригинал: ${esc(cat.tells)}`);
+  }
   if (!r.internet) rows.push(`<span class="muted">🌐 Интернет не ответил (нет сети или поисковик временно ограничил запросы) — показаны данные базы</span>`);
   const src = (web.sources || []).slice(0, 6).map((s) => {
     let host = s.url;

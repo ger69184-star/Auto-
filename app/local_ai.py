@@ -6,6 +6,7 @@ v5.8 🧠 Встроенный ИИ — «Авто-Охотник» БЕЗ Ollam
     с файлами, ничего не устанавливается в систему, права администратора не нужны;
   * модель Qwen3-VL-2B-Instruct в формате GGUF (Q4_K_M, ~1,1 ГБ) и её «глаза» — mmproj (~0,45 ГБ) с HuggingFace
     (запасное зеркало hf-mirror.com). Итого ~1,6 ГБ — меньше, чем Ollama + модель (~1,9 ГБ + установщик).
+    v5.9: на выбор модель поумнее — Qwen3-VL-4B-Instruct (~3 ГБ, от 10 ГБ ОЗУ), настройка local_ai_model.
 
 Файлы проверяются по sha256, прерванное скачивание продолжается с того же места (HTTP Range).
 Сервер запускается сам при первом обращении к ИИ (только на 127.0.0.1, порт выбирается свободный), а через 15 минут
@@ -65,6 +66,22 @@ MODEL_FILES: tuple[dict, ...] = (
     {"name": "mmproj-Qwen3VL-2B-Instruct-Q8_0.gguf", "role": "mmproj", "size": 445053216,
      "sha256": "f9a68fabba69c3b81e153367b2c7521030b0fa8bb0de400c9599c8e6725f9c82"},
 )
+# --- v5.9 🧠 модель поумнее: Qwen3-VL-4B-Instruct (apache-2.0), ~3 ГБ — лучше узнаёт бренды, бирки и модели -------
+MODEL_REPO_4B = "Qwen/Qwen3-VL-4B-Instruct-GGUF"
+MODEL_FILES_4B: tuple[dict, ...] = (
+    {"name": "Qwen3VL-4B-Instruct-Q4_K_M.gguf", "role": "model", "size": 2497281664,
+     "sha256": "66358cb18bb6b3b1b6675aa412c7a88ef01d228f481184d13668e5201c730a0a"},
+    {"name": "mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf", "role": "mmproj", "size": 453974304,
+     "sha256": "30ba2c7dd3127a4561b6cba9d13d0f711c91bdb38742e2f56d73c8cb596bd06d"},
+)
+MODEL_SIZES = ("2b", "4b")
+DEFAULT_MODEL_SIZE = "2b"
+MODEL_INFO = {
+    "2b": {"label": "Qwen3-VL-2B — быстрая", "short": "2B", "ram_gb": 6,
+           "note": "~1,6 ГБ, от 6 ГБ ОЗУ, на процессоре 1–3 минуты на лот"},
+    "4b": {"label": "Qwen3-VL-4B — умнее", "short": "4B", "ram_gb": 10,
+           "note": "~3 ГБ, от 10 ГБ ОЗУ: точнее узнаёт бренды, бирки и модели, но в ~2 раза медленнее"},
+}
 HF_HOSTS = ("https://huggingface.co", "https://hf-mirror.com")
 
 # --- сервер ------------------------------------------------------------------------------------------------------
@@ -73,13 +90,14 @@ CTX = 12288  # как у «Авто-Охотника» в Ollama: системн
 IDLE_SLEEP_SEC = 900
 START_WAIT_SEC = 180.0  # первый запуск на слабом ПК: чтение 1,5 ГБ с диска
 MIN_TIMEOUT = {"cpu": 300, "gpu": 150}  # на процессоре 2B-модель с 6 фото думает 1–3 минуты
+SLOW_FACTOR = {"2b": 1.0, "4b": 1.8}  # 4B на том же железе думает почти вдвое дольше
 BACKENDS = ("cpu", "gpu")
 
 _LOCK = threading.Lock()        # состояние задачи скачивания
 _SRV_LOCK = threading.RLock()   # запуск/остановка сервера
 _CANCEL = threading.Event()
 _THREAD: list[threading.Thread | None] = [None]
-_SERVER: dict = {"proc": None, "port": 0, "pid": 0, "variant": "", "log": None}
+_SERVER: dict = {"proc": None, "port": 0, "pid": 0, "variant": "", "log": None, "size": ""}
 STATE: dict = {
     "phase": "idle",  # idle | downloading | extracting | starting | done | error | cancelled
     "status": "",
@@ -177,8 +195,31 @@ def system_server_exe() -> str:
     return shutil.which("llama-server") or ""
 
 
-def model_path(role: str) -> Path:
-    f = next(x for x in MODEL_FILES if x["role"] == role)
+def model_size(cfg: dict | None = None) -> str:
+    """Выбранная модель встроенного ИИ: «2b» (быстрая, по умолчанию) или «4b» (умнее)."""
+    if cfg is None:
+        try:
+            cfg = settings.load_settings()
+        except Exception:  # noqa: BLE001
+            cfg = {}
+    v = str((cfg or {}).get("local_ai_model") or DEFAULT_MODEL_SIZE).strip().lower()
+    return v if v in MODEL_SIZES else DEFAULT_MODEL_SIZE
+
+
+def _sz(size: str | None) -> str:
+    return size if size in MODEL_SIZES else model_size()
+
+
+def model_files(size: str | None = None) -> tuple[dict, ...]:
+    return MODEL_FILES_4B if _sz(size) == "4b" else MODEL_FILES
+
+
+def model_repo(size: str | None = None) -> str:
+    return MODEL_REPO_4B if _sz(size) == "4b" else MODEL_REPO
+
+
+def model_path(role: str, size: str | None = None) -> Path:
+    f = next(x for x in model_files(size) if x["role"] == role)
     return models_dir() / f["name"]
 
 
@@ -189,8 +230,18 @@ def _file_ok(path: Path, size: int) -> bool:
         return False
 
 
-def models_installed() -> bool:
-    return all(_file_ok(models_dir() / f["name"], f["size"]) for f in MODEL_FILES)
+def models_installed(size: str | None = None) -> bool:
+    return all(_file_ok(models_dir() / f["name"], f["size"]) for f in model_files(size))
+
+
+def _need_bytes(size: str) -> int:
+    need = 0
+    for f in model_files(size):
+        p = models_dir() / f["name"]
+        if not _file_ok(p, f["size"]):
+            part = p.with_name(p.name + ".part")
+            need += f["size"] - (part.stat().st_size if part.is_file() else 0)
+    return need
 
 
 def resolve_exe(cfg: dict | None = None) -> str:
@@ -202,11 +253,11 @@ def resolve_exe(cfg: dict | None = None) -> str:
 
 
 def installed(cfg: dict | None = None) -> bool:
-    return models_installed() and bool(resolve_exe(cfg))
+    return models_installed(model_size(cfg)) and bool(resolve_exe(cfg))
 
 
 def min_timeout(cfg: dict | None) -> int:
-    return MIN_TIMEOUT.get(backend_of(cfg), 300)
+    return int(MIN_TIMEOUT.get(backend_of(cfg), 300) * SLOW_FACTOR.get(model_size(cfg), 1.0))
 
 
 # ---------------------------------------------------------------------------
@@ -218,9 +269,10 @@ def status(cfg: dict | None = None) -> dict:
 
     backend = backend_of(cfg)
     variant = runtime_variant(backend)
+    size = model_size(cfg)
     files = []
     need = 0
-    for f in MODEL_FILES:
+    for f in model_files(size):
         p = models_dir() / f["name"]
         have = _file_ok(p, f["size"])
         part = p.with_name(p.name + ".part")
@@ -236,7 +288,10 @@ def status(cfg: dict | None = None) -> dict:
         job = dict(STATE)
     running = server_alive()
     provider = str(cfg.get("vision_ai_provider") or "")
-    is_installed = models_installed() and bool(exe)
+    is_installed = models_installed(size) and bool(exe)
+    rt_need = RUNTIME_ASSETS.get(variant, (0, ""))[0] if (variant and not own_exe) else 0
+    sizes = [{"id": k, **MODEL_INFO[k], "size": sum(f["size"] for f in model_files(k)),
+              "installed": models_installed(k), "download_left": _need_bytes(k) + rt_need} for k in MODEL_SIZES]
     return {
         "supported": bool(variant) or bool(system_server_exe()),
         "os": sys.platform,
@@ -246,10 +301,14 @@ def status(cfg: dict | None = None) -> dict:
         "runtime_installed": bool(exe),
         "runtime_exe": exe,
         "runtime_tag": RUNTIME_TAG,
-        "models_installed": models_installed(),
+        "models_installed": models_installed(size),
         "installed": is_installed,
         "files": files,
-        "size_total": sum(f["size"] for f in MODEL_FILES) + RUNTIME_ASSETS.get(variant, (0, ""))[0],
+        "model_size": size,
+        "model_label": MODEL_INFO[size]["label"],
+        "model_sizes": sizes,
+        "running_size": (_SERVER.get("size") or "") if running else "",
+        "size_total": sum(f["size"] for f in model_files(size)) + RUNTIME_ASSETS.get(variant, (0, ""))[0],
         "download_left": need if not (is_installed and own_exe) else 0,
         "running": running,
         "port": _SERVER["port"] if running else 0,
@@ -267,7 +326,7 @@ def ready_check(cfg: dict) -> tuple[bool, str]:
     """Для «Слепой охоты»: файлы скачаны и сервер поднимается (ошибку видно сразу, а не на каждом лоте)."""
     if not installed(cfg):
         return False, ("встроенный ИИ ещё не скачан — Настройки → 👁️ ИИ-зрение → 📥 Скачать встроенный ИИ "
-                       "(~1,6 ГБ, без Ollama)")
+                       f"({MODEL_INFO[model_size(cfg)]['note'].split(',')[0]}, без Ollama)")
     try:
         ensure_running(cfg)
     except Exception as e:  # noqa: BLE001
@@ -311,13 +370,20 @@ def _run_guarded(target, *args) -> None:
         _set(phase="error", error=str(e)[:300], status="ошибка", finished_at=time.time(), eta_sec=None, speed_bps=0)
 
 
-def start_install(apply: bool = True, backend: str | None = None) -> dict:
+def start_install(apply: bool = True, backend: str | None = None, model: str | None = None) -> dict:
     """📥 Скачать движок + модель (фоном), проверить, запустить и (apply) включить ИИ-зрение на встроенном ИИ."""
     if backend is not None:
         b = str(backend).lower()
         if b not in BACKENDS:
             return {"ok": False, "error": "Ускорение: «cpu» или «gpu»"}
         settings.save_settings({"local_ai_backend": b})
+    if model is not None:
+        m = str(model).strip().lower()
+        if m not in MODEL_SIZES:
+            return {"ok": False, "error": "Модель: «2b» (быстрая) или «4b» (умнее)"}
+        if busy():
+            return {"ok": False, "error": "Уже идёт скачивание — дождитесь окончания или отмените"}
+        settings.save_settings({"local_ai_model": m})
     cfg = settings.load_settings()
     if not runtime_variant(backend_of(cfg)) and not system_server_exe():
         return {"ok": False, "error": (f"Для этого ПК ({sys.platform}, {_machine() or '?'}) нет готовой сборки llama.cpp. "
@@ -536,7 +602,8 @@ def _install(apply: bool) -> None:
     backend = backend_of(cfg)
     variant = runtime_variant(backend)
     need_runtime = bool(variant) and not find_server_exe(variant)
-    todo = [f for f in MODEL_FILES if not _file_ok(models_dir() / f["name"], f["size"])]
+    msize = model_size(cfg)
+    todo = [f for f in model_files(msize) if not _file_ok(models_dir() / f["name"], f["size"])]
     total = sum(f["size"] for f in todo) + (RUNTIME_ASSETS.get(variant, (0, ""))[0] if need_runtime else 0)
     prog = _Progress(total)
     prog.add(0, force=True)
@@ -559,24 +626,25 @@ def _install(apply: bool) -> None:
         extract_runtime(archive, variant)
         archive.unlink(missing_ok=True)
     for f in todo:
-        urls = [f"{h}/{MODEL_REPO}/resolve/main/{f['name']}" for h in HF_HOSTS]
-        label = "модель Qwen3-VL-2B" if f["role"] == "model" else "«глаза» модели (mmproj)"
+        urls = [f"{h}/{model_repo(msize)}/resolve/main/{f['name']}" for h in HF_HOSTS]
+        label = f"модель Qwen3-VL-{MODEL_INFO[msize]['short']}" if f["role"] == "model" else "«глаза» модели (mmproj)"
         download_file(urls, models_dir() / f["name"], f["size"], f["sha256"], prog, label)
     _check_cancel()
     if not resolve_exe(cfg):
         raise RuntimeError("движок llama.cpp не найден после скачивания — нажмите «📥 Скачать встроенный ИИ» ещё раз")
     _set(phase="starting", status="запускаю встроенный ИИ (первый раз — до минуты)…", eta_sec=None, speed_bps=0,
          pct=100, file="")
-    if _SERVER.get("variant") and _SERVER.get("variant") != variant:
-        stop_server()  # переключили CPU ↔ GPU — перезапуск на новой сборке
+    if (_SERVER.get("variant") and _SERVER.get("variant") != variant) or \
+            (_SERVER.get("size") and _SERVER.get("size") != msize):
+        stop_server()  # переключили CPU ↔ GPU или 2B ↔ 4B — перезапуск на новой сборке / модели
     ensure_running(cfg)
     applied = False
     if apply:
         apply_settings()
         applied = True
     _set(phase="done", status="готово", finished_at=time.time(), applied=applied,
-         message=("🧠 Встроенный ИИ «Авто-Охотник» готов" + (": ИИ-зрение и 👁 Слепая охота работают без Ollama"
-                                                           if applied else "")))
+         message=(f"🧠 Встроенный ИИ «Авто-Охотник» ({MODEL_INFO[msize]['short']}) готов"
+                  + (": ИИ-зрение и 👁 Слепая охота работают без Ollama" if applied else "")))
 
 
 def apply_settings() -> dict:
@@ -660,8 +728,8 @@ def server_alive() -> bool:
     return bool(_SERVER.get("port")) and _health(int(_SERVER["port"]), 1.0) == 200
 
 
-def server_cmd(exe: str, port: int, backend: str) -> list[str]:
-    cmd = [exe, "-m", str(model_path("model")), "--mmproj", str(model_path("mmproj")),
+def server_cmd(exe: str, port: int, backend: str, size: str | None = None) -> list[str]:
+    cmd = [exe, "-m", str(model_path("model", size)), "--mmproj", str(model_path("mmproj", size)),
            "--host", "127.0.0.1", "--port", str(port), "-c", str(CTX), "-np", "1", "--alias", MODEL_ALIAS,
            "--no-webui", "-cram", "256", "--sleep-idle-seconds", str(IDLE_SLEEP_SEC)]
     if backend == "cpu":
@@ -676,9 +744,16 @@ def _adopt_previous() -> bool:
     except (OSError, ValueError):
         return False
     port = int(info.get("port") or 0)
-    if port and _health(port) in (200, 503) and _serves_our_model(port):
-        _SERVER.update(proc=None, port=port, pid=int(info.get("pid") or 0), variant=str(info.get("variant") or ""))
+    size = str(info.get("size") or DEFAULT_MODEL_SIZE)
+    if port and size == model_size() and _health(port) in (200, 503) and _serves_our_model(port):
+        _SERVER.update(proc=None, port=port, pid=int(info.get("pid") or 0), variant=str(info.get("variant") or ""),
+                       size=size)
         return True
+    if port and size != model_size() and _health(port) in (200, 503) and _serves_our_model(port):
+        # сервер прошлого запуска держит другую модель (2B ↔ 4B) — гасим, чтобы не занимал память
+        _SERVER.update(proc=None, port=port, pid=int(info.get("pid") or 0), variant="", size=size)
+        stop_server()
+        return False
     with contextlib.suppress(OSError):
         _pidfile().unlink()
     return False
@@ -696,7 +771,10 @@ def _log_tail(n: int = 6) -> str:
 def ensure_running(cfg: dict | None = None, wait_sec: float = START_WAIT_SEC) -> str:
     """Запустить llama-server (если ещё не работает) и дождаться загрузки модели → base URL OpenAI-API (…/v1)."""
     cfg = cfg if cfg is not None else settings.load_settings()
+    size = model_size(cfg)
     with _SRV_LOCK:
+        if _SERVER.get("port") and _SERVER.get("size") and _SERVER.get("size") != size:
+            stop_server()  # выбрали другую модель — перезапуск с ней
         port = int(_SERVER.get("port") or 0)
         proc = _SERVER.get("proc")
         if port and (proc is None or proc.poll() is None):
@@ -709,8 +787,9 @@ def ensure_running(cfg: dict | None = None, wait_sec: float = START_WAIT_SEC) ->
             stop_server()  # процесс упал или завис — убираем и запускаем заново
         elif _adopt_previous():
             return _wait_ready(None, int(_SERVER["port"]), wait_sec)
-        if not models_installed():
-            raise RuntimeError("встроенный ИИ ещё не скачан — Настройки → 👁️ ИИ-зрение → 📥 Скачать встроенный ИИ")
+        if not models_installed(size):
+            raise RuntimeError(f"модель {MODEL_INFO[size]['short']} встроенного ИИ ещё не скачана — Настройки → "
+                               "👁️ ИИ-зрение → 📥 Скачать встроенный ИИ")
         exe = resolve_exe(cfg)
         if not exe:
             raise RuntimeError("нет движка llama.cpp — нажмите «📥 Скачать встроенный ИИ» (докачает ~30 МБ)")
@@ -726,16 +805,17 @@ def ensure_running(cfg: dict | None = None, wait_sec: float = START_WAIT_SEC) ->
                     "cwd": str(Path(exe).parent)}
         if sys.platform == "win32":
             kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        cmd = server_cmd(exe, port, backend)
+        cmd = server_cmd(exe, port, backend, size)
         log.info("Встроенный ИИ: запускаю %s (порт %d, %s)", exe, port, backend)
         try:
             proc = subprocess.Popen(cmd, **kw)  # noqa: S603 — свой скачанный и проверенный по sha256 движок
         except OSError as e:
             logf.close()
             raise RuntimeError(f"не удалось запустить llama-server: {e}") from e
-        _SERVER.update(proc=proc, port=port, pid=proc.pid, variant=variant, log=logf)
+        _SERVER.update(proc=proc, port=port, pid=proc.pid, variant=variant, log=logf, size=size)
         with contextlib.suppress(OSError):
-            _pidfile().write_text(json.dumps({"pid": proc.pid, "port": port, "variant": variant}), encoding="utf-8")
+            _pidfile().write_text(json.dumps({"pid": proc.pid, "port": port, "variant": variant, "size": size}),
+                                  encoding="utf-8")
         return _wait_ready(proc, port, wait_sec)
 
 
@@ -783,7 +863,7 @@ def stop_server() -> dict:
         if lf is not None:
             with contextlib.suppress(Exception):
                 lf.close()
-        _SERVER.update(proc=None, port=0, pid=0, variant="", log=None)
+        _SERVER.update(proc=None, port=0, pid=0, variant="", log=None, size="")
         if was:
             with contextlib.suppress(OSError):
                 _pidfile().unlink()

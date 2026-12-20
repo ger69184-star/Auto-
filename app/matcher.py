@@ -822,6 +822,9 @@ _FUZZY_STOP = {
     "custom", "design", "designer", "brands", "branded", "store", "market", "sale", "supreme", "palace",
     "london", "milano", "paris", "japan", "italy", "france", "germany", "england", "russia", "moscow",
     "armand", "marina", "mariano", "carmen", "simona", "salmon", "dieselpunk",
+    # v5.9: бренды из большой базы, похожие на обычные слова («Phoenix» ≠ Phenix, «colors» ≠ Kolor)
+    "phoenix", "starter", "starters", "hockey", "henderson", "colors", "colour", "totem", "totems", "lotus",
+    "kanzler", "nobles", "dynamic", "material",
 }
 
 
@@ -910,6 +913,16 @@ def infer_brand_from_query(text: str, raw_query: str = "") -> str:
             and not any(kw in w.lower().replace("ё", "е") for kw in type_words)
         ]
         clean_brand = " ".join(words).strip()
+        # v5.9 📚 запрос — однозначная модель без бренда («геобаскеты», «нупси»): бренд из большой базы,
+        # если эта модель есть и в объявлении (под любым написанием)
+        try:
+            from app import catalog
+
+            hit = catalog.model_hits(cand, limit=1)
+            if hit and catalog.text_has_model(text, hit[0][0], hit[0][1].name):
+                return hit[0][0]
+        except Exception:  # noqa: BLE001
+            pass
         if len(clean_brand) >= 3 and clean_brand.lower().replace("ё", "е") in t_norm:
             return clean_brand.title() if clean_brand.isupper() or clean_brand.islower() else clean_brand
     return ""
@@ -2343,7 +2356,13 @@ def is_junk_listing(
     allow_kids: bool = False,
     strict_clothing_footwear: bool = True,
     blocked_sellers: list[str] | None = None,
+    price_floor: int = 300,
+    price_ceiling: int = 600_000,
 ) -> tuple[bool, str]:
+    """
+    price_floor / price_ceiling — v5.9 💰 «любая цена»: по умолчанию «< 300 ₽» — заглушка, «> 600 000 ₽» — аномалия;
+    если человек сам задал в поиске «от 50 ₽» или «до 2 000 000 ₽», границы подстраиваются под его коридор.
+    """
     title = (listing.get("title") or "").strip()
     desc = strip_boilerplate((listing.get("description") or "").strip())
     params = (listing.get("params") or "").strip()
@@ -2359,12 +2378,13 @@ def is_junk_listing(
             if b and (b == seller or (len(b) >= 4 and b in seller)):
                 return True, f"продавец в ЧС ({bs})"
 
-    if price is None or price < 300:
+    floor = max(1, int(price_floor or 0))
+    if price is None or price < floor:
         # Аукционы «от 1 рубля» на Мешке — не мусор, если это не фейковая цена фиксированного лота
         # v4.4: порог снова 300 ₽ (как в 4.1) — на 200–300 ₽ в выдаче в основном носки, бельё и мелочёвка
         if not (listing.get("deal_type") == "auction" and price and price >= 1):
-            return True, "фейковая/договорная цена (< 300 ₽)"
-    if price and price > 600_000:
+            return True, f"фейковая/договорная цена (< {floor} ₽)"
+    if price and price > max(600_000, int(price_ceiling or 0)):
         return True, "аномальная цена"
 
     title_norm = _norm(title)

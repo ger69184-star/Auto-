@@ -19,7 +19,7 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 import app as app_meta
-from app import __version__, blacklist, db, fetcher, guest_engine, hunt_ai, hunter, local_ai, ollama_setup, photo_match, scheduler, search_modes, settings, telegram, vision, vision_ai, vision_local
+from app import __version__, blacklist, catalog, db, fetcher, guest_engine, hunt_ai, hunter, local_ai, ollama_setup, photo_match, scheduler, search_modes, settings, telegram, vision, vision_ai, vision_local
 from app.avito import unlock_avito_interactive
 from app.config import AVITO_BASE, BRAND_EST_RESALE, SOURCES, known_brands, normalize_sources, source_from_url
 from app.importer import fetch_item_any, import_text
@@ -112,7 +112,28 @@ def about():
         "license": app_meta.LICENSE_NAME,
         "search_mode": settings.load_settings().get("search_mode", search_modes.DEFAULT_MODE),
         "search_modes": search_modes.public_list(),
+        "catalog": catalog.stats(),
     }
+
+
+@app.get("/api/catalog/suggest")
+def catalog_suggest(q: str = "", limit: int = 12):
+    """v5.9 📚 Подсказки поиска из большой базы: бренды и модели (латиница/кириллица) с ценой б/у."""
+    return {"items": catalog.suggest(q[:80], max(1, min(30, int(limit or 12))))}
+
+
+@app.get("/api/catalog/brand")
+def catalog_brand(name: str = ""):
+    """v5.9 📚 Карточка бренда: русские написания, цена б/у, сегмент, модели и признаки оригинала."""
+    card = catalog.brand_card(name[:80])
+    if not card:
+        raise HTTPException(404, "Бренда нет в справочнике")
+    return card
+
+
+@app.get("/api/catalog/stats")
+def catalog_stats():
+    return catalog.stats()
 
 
 @app.get("/api/search_modes")
@@ -649,11 +670,13 @@ async def vision_ai_local_status():
 
 @app.post("/api/vision-ai/local/install")
 def vision_ai_local_install(payload: dict | None = None):
-    """v5.8 📥 Скачать встроенный ИИ (движок llama.cpp + Qwen3-VL-2B, ~1,6 ГБ) фоном и включить на нём ИИ-зрение."""
+    """v5.8 📥 Скачать встроенный ИИ (движок llama.cpp + Qwen3-VL-2B ~1,6 ГБ или 4B ~3 ГБ) фоном и включить ИИ-зрение."""
     payload = payload or {}
     backend = payload.get("backend")
+    model = payload.get("model")
     res = local_ai.start_install(apply=payload.get("apply", True) is not False,
-                                 backend=str(backend) if backend is not None else None)
+                                 backend=str(backend) if backend is not None else None,
+                                 model=str(model) if model is not None else None)
     if not res.get("ok"):
         raise HTTPException(409 if "Уже идёт" in res.get("error", "") else 400, res.get("error"))
     return res

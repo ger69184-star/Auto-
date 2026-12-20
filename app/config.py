@@ -1747,3 +1747,39 @@ QUERY_SOFT_WORDS = (
     "хаки", "khaki", "navy", "olive", "оливковый", "розовые", "розовый", "pink", "желтые", "желтый", "yellow",
     "фиолетовые", "фиолетовый", "purple", "оранжевые", "оранжевый", "orange", "оверсайз", "oversize", "oversized",
 )
+
+
+# ---------------------------------------------------------------------------
+# v5.9 📚 Большая база вещей (app/catalog_data.py): новые бренды, русские написания, цены б/у.
+# Только ДОБАВЛЯЕМ (setdefault): существующие алиасы/цены программы не меняются. Написания из справочника
+# проходят тот же фильтр безопасности, что и модели (catalog.alias_ok): никаких коротких/обычных слов.
+# CATALOG_CANON: имя в справочнике → каноническое имя программы (C.P. Company → CP Company и т.п.).
+# ---------------------------------------------------------------------------
+_CATALOG_CANON_FIXED = {"Takahiromiyashita TheSoloist": "TheSoloist"}  # полное имя в справочнике, короткое — в программе
+
+
+def _merge_catalog() -> dict[str, str]:
+    from app.catalog import alias_ok, band_mid, parse_catalog
+
+    canon_map: dict[str, str] = {}
+    for _b in parse_catalog():
+        names = [_b.name] + _b.ru
+        existing = _CATALOG_CANON_FIXED.get(_b.name) or next((BRAND_ALIASES[n.lower()] for n in names if n.lower() in BRAND_ALIASES), None)
+        if existing is None:
+            existing = next((k for k in BRAND_EST_RESALE if k.lower() == _b.name.lower()), None)
+        canon = existing or _b.name
+        canon_map[_b.name] = canon
+        if not _b.generic and alias_ok(_b.name) and not existing:
+            BRAND_ALIASES.setdefault(_b.name.lower(), canon)
+        for _a in _b.ru:
+            if alias_ok(_a):
+                BRAND_ALIASES.setdefault(_a.lower().replace("ё", "е"), canon)
+        if canon not in BRAND_EST_RESALE and _b.lo and _b.hi and not (_b.generic and canon == _b.name):
+            BRAND_EST_RESALE[canon] = band_mid(_b.lo, _b.hi)
+        cyr = next((a for a in _b.ru if any("а" <= ch <= "я" for ch in a.lower()) and alias_ok(a)), "")
+        if cyr and not _b.generic:
+            BRAND_CYRILLIC_EQUIV.setdefault(canon.lower(), cyr)
+    return canon_map
+
+
+CATALOG_CANON: dict[str, str] = _merge_catalog()

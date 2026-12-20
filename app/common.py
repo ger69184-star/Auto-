@@ -100,6 +100,58 @@ def price_from_text(text, max_digits: int = 7) -> Optional[int]:
     return val if val > 0 else None
 
 
+PRICE_CAP_RUB = 100_000_000  # v5.9: «любая цена» — выше этого считаем опечаткой и границу не ставим
+DEFAULT_MIN_PRICE = 300  # пол цены, когда «Цена от» не задана (отсекает «1 ₽»-заглушки); настраивается, 0 = без пола
+
+
+def _price_num(v) -> int | None:
+    if v is None or (isinstance(v, str) and not v.strip()):
+        return None
+    try:
+        n = int(float(str(v).replace(" ", "").replace("\u00a0", "").replace(",", ".")))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if n < 0:
+        return None
+    return n if n <= PRICE_CAP_RUB else None
+
+
+def junk_price_window(min_price=None, max_price=None) -> tuple[int, int]:
+    """
+    (порог заглушки, порог аномалии) для фильтра мусора. «Цена от» не задана — как раньше 300 ₽;
+    задана явно (даже 0) — порог не выше неё (минимум 1 ₽: «0 ₽ / договорная» — всё равно заглушка).
+    """
+    lo = _price_num(min_price)
+    hi = _price_num(max_price) or 0
+    floor = 300 if lo is None else max(1, min(300, lo))
+    return floor, max(600_000, hi)
+
+
+def search_price_bounds(min_price=None, max_price=None, default_min: int | None = None) -> tuple[int, int]:
+    """
+    v5.9 💰 Любая цена в поиске. → (от, до) в рублях для запроса к площадке, 0 — граница не ставится.
+    * «Цена от» задана (в том числе 0 или 50 ₽) — берём как есть, никаких принудительных «минимум 300 ₽»;
+    * не задана (None/пусто) — пол из настройки default_min_price (по умолчанию 300, 0 = без пола);
+    * «Цена до» — любая; 0/пусто — без потолка; перепутанные местами границы меняются.
+    """
+    lo = _price_num(min_price)
+    hi = _price_num(max_price) or 0
+    if lo is None:
+        if default_min is None:
+            try:
+                from app import settings as _settings
+
+                default_min = int(_settings.load_settings().get("default_min_price", DEFAULT_MIN_PRICE) or 0)
+            except Exception:  # noqa: BLE001
+                default_min = DEFAULT_MIN_PRICE
+        lo = max(0, int(default_min or 0))
+        if hi and lo >= hi:
+            lo = 0  # пол по умолчанию не должен «съесть» узкий потолок пользователя (например, «до 200 ₽»)
+    if lo and hi and lo > hi:
+        lo, hi = hi, lo
+    return lo, hi
+
+
 def all_prices_in_text(text: str) -> list[int]:
     """Все цены в тексте карточки по порядку (нужно для «новая цена / старая цена»)."""
     out: list[int] = []
@@ -277,7 +329,7 @@ def _junk_group(reason: str) -> str:
     if not r:
         return "другое"
     if r.startswith("фейковая/договорная цена"):
-        return "цена < 300 ₽"
+        return "цена-заглушка" if "< 300 ₽" not in r else "цена < 300 ₽"
     if r.startswith("реплика/спам"):
         return "реплика / спам-фраза"
     if r.startswith("стоп-слово"):
@@ -449,11 +501,16 @@ def enrich_and_filter(
     strict_junk: bool = True,
     blocked_sellers: list[str] | None = None,
     antifake: bool | None = None,
+    min_price=None,
+    max_price=None,
 ) -> tuple[list[dict], int]:
     """
     Обогащает карточки и отсекает мусор/реплики/аксессуары/не тот тип. Возвращает (чистые, отсеяно).
     v4.0: ступень 1 антифейк-конвейера (размерные ряды, цены-приманки, спам брендами) + ЧС продавцов из blacklist.json.
+    v5.9 💰: min_price / max_price — коридор цены из поиска. Явное «от 50 ₽» опускает порог заглушек (300 ₽) до 50,
+    «до 2 000 000 ₽» поднимает порог «аномальной цены» — иначе фильтр мусора молча съедал то, что человек сам просил.
     """
+    junk_floor, junk_ceiling = junk_price_window(min_price, max_price)
     from app import blacklist, credibility, hunter
     from app.replica_ai import stage1_check
 
@@ -502,6 +559,8 @@ def enrich_and_filter(
             allow_kids=allow_kids,
             strict_clothing_footwear=strict_junk and not acc_wanted,
             blocked_sellers=blocked_sellers,
+            price_floor=junk_floor,
+            price_ceiling=junk_ceiling,
         )
         if junk:
             junk_cnt += 1

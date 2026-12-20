@@ -150,6 +150,16 @@ def brand_median(query: str) -> tuple[str, int | None]:
     if not q or "," in q:
         return "", None
     b = _detect_brand(q)
+    # v5.9 📚 модель из большой базы («Rick Owens Geobasket», «нупси», «Nike Dunk Low») — её цена б/у точнее
+    # средней цены бренда: коридор «зоны сделок» строится от неё
+    try:
+        from app import catalog
+
+        hit = catalog.model_hits(q, b, limit=1) if b else catalog.model_hits(q, limit=1)
+        if hit and hit[0][1].lo and hit[0][1].hi:
+            return b or hit[0][0], catalog.band_mid(hit[0][1].lo, hit[0][1].hi)
+    except Exception:  # noqa: BLE001 — справочник не должен ломать планировщик
+        pass
     base = BRAND_EST_RESALE.get(b) if b else None
     if not base:
         return b, None

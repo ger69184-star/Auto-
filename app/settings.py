@@ -99,6 +99,7 @@ def defaults() -> dict:
         # v4.5: «народные» запросы («кофта с компасом») по умолчанию выключены — они съедали страницы основного
         # запроса и приносили вещи без бренда; как в 3.x, основной запрос сканируется на всю глубину
         "folk_queries": False,
+        "default_min_price": 300,  # v5.9: пол цены, если «Цена от» не задана (0 = без пола; явная «Цена от» — любая)
         "smart_price_cap": True,  # v4.5: потолок цены в запросе ≈ 1.6× рынка бренда — на странице только потенциальные сделки
         "settings_rev": SETTINGS_REV,
         # v5.0: 🎯 Smart Hunter — веса 5-этапного алгоритма (config.HUNTER_DEFAULTS)
@@ -133,6 +134,7 @@ def defaults() -> dict:
         "vision_ai_base_url": VISION_PRESETS["builtin"]["base_url"],
         "vision_ai_model": VISION_PRESETS["builtin"]["model"],
         "local_ai_backend": "cpu",  # v5.8 🧠 ускорение встроенного ИИ: cpu (любой ПК) | gpu (Vulkan, Windows x64)
+        "local_ai_model": "2b",  # v5.9 🧠 модель встроенного ИИ: 2b (быстрая, ~1,6 ГБ) | 4b (умнее, ~3 ГБ)
         "vision_ai_key": "",
         "vision_ai_auto": 5,  # v5.2: 3 → 5 лотов на скан
         "vision_ai_photos": 6,  # v5.2: 4 → 6 (бирки, швы и фурнитура чаще попадают в выборку)
@@ -225,6 +227,7 @@ def _normalize(s: dict) -> dict:
     s["hide_resellers"] = _to_bool(s.get("hide_resellers", True))
     s["folk_queries"] = _to_bool(s.get("folk_queries", False))
     s["smart_price_cap"] = _to_bool(s.get("smart_price_cap", True))
+    s["default_min_price"] = max(0, min(1_000_000, _to_int(s.get("default_min_price"), 300)))
     s["settings_rev"] = SETTINGS_REV
     s["deep_fetch"] = _to_bool(s.get("deep_fetch", True))
     s["browser_block_media"] = _to_bool(s.get("browser_block_media", True))
@@ -270,6 +273,8 @@ def _normalize(s: dict) -> dict:
         s["vision_ai_model"] = VISION_PRESETS["builtin"]["model"]
     lb = str(s.get("local_ai_backend") or "cpu").strip().lower()
     s["local_ai_backend"] = lb if lb in ("cpu", "gpu") else "cpu"
+    lm = str(s.get("local_ai_model") or "2b").strip().lower()
+    s["local_ai_model"] = lm if lm in ("2b", "4b") else "2b"
     s["vision_ai_key"] = str(s.get("vision_ai_key") or "").strip()[:300]
     s["vision_ai_auto"] = max(0, min(15, _to_int(s.get("vision_ai_auto"), 5)))
     s["vision_ai_photos"] = max(1, min(8, _to_int(s.get("vision_ai_photos"), 6)))
@@ -288,7 +293,7 @@ def _normalize(s: dict) -> dict:
         bq = ", ".join(str(x).strip() for x in bq if str(x).strip())
     bq_parts = [p.strip() for p in str(bq).replace("\n", ",").replace(";", ",").split(",") if p.strip()][:6]
     s["blind_queries"] = ", ".join(bq_parts) or ", ".join(BLIND_HUNT_QUERIES)
-    s["blind_max_price"] = max(500, min(100_000, _to_int(s.get("blind_max_price"), BLIND_HUNT_MAX_PRICE)))
+    s["blind_max_price"] = max(100, min(1_000_000, _to_int(s.get("blind_max_price"), BLIND_HUNT_MAX_PRICE)))
     s["blind_vision_limit"] = max(1, min(20, _to_int(s.get("blind_vision_limit"), 8)))
     s["blind_interval_min"] = max(10, min(720, _to_int(s.get("blind_interval_min"), 30)))
     s["hunt_ai_web"] = _to_bool(s.get("hunt_ai_web", True))
@@ -405,14 +410,14 @@ def save_settings(data: dict) -> dict:
         "fat_min_profit", "fat_min_roi", "hide_high_fake",
         "pvz_cost", "packaging_cost", "season_enabled", "photo_check_scan",
         "replica_ai_enabled", "replica_ai_strictness", "replica_ai_drop", "hide_resellers",
-        "folk_queries", "smart_price_cap", "deep_fetch", "deep_fetch_limit", "sniper_enabled", "sniper_interval_sec", "sniper_night_mode", "sniper_queries",
+        "folk_queries", "smart_price_cap", "default_min_price", "deep_fetch", "deep_fetch_limit", "sniper_enabled", "sniper_interval_sec", "sniper_night_mode", "sniper_queries",
         "sniper_max_price", "sniper_only_delivery", "tg_enabled", "tg_token", "tg_chat_id", "tg_min_profit",
         "tg_only_green", "my_size", "my_shoe_size", "buy_budget", "my_city",
         "browser_block_media",
         "speed_profile", "parallel_per_site", "photo_check_limit", "extra_pages",
         "vision_local", "vision_ai_enabled", "vision_ai_provider", "vision_ai_base_url", "vision_ai_model",
         "vision_ai_key", "vision_ai_auto", "vision_ai_photos", "vision_ai_second_pass", "vision_ai_hide",
-        "local_ai_backend", "price_drop_pct", "price_drop_tg", "price_drop_top_hours", "sniper_peak_mode",
+        "local_ai_backend", "local_ai_model", "price_drop_pct", "price_drop_tg", "price_drop_top_hours", "sniper_peak_mode",
         "blind_hunt_enabled", "blind_queries", "blind_max_price", "blind_vision_limit", "blind_interval_min",
         "hunt_ai_web", "hunter_model_sig", "blind_youla", "youla_api", "search_mode", "blind_double_check",
         "cred_enabled", "min_photos", "cred_min_score",

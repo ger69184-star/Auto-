@@ -212,11 +212,29 @@ def _alias_vocab() -> tuple[tuple[str, str], ...]:
     return tuple(out)
 
 
+@lru_cache(maxsize=1024)
+def _is_model_word(f: str) -> bool:
+    """Фрагмент запроса — известная модель (MODEL_ALIASES или однозначная модель большой базы)."""
+    for rx, _canon in _MODEL_ALIAS_RX:
+        m = rx.search(f)
+        if m and m.group(0).strip() == f:
+            return True
+    try:
+        from app import catalog
+
+        hit = catalog.model_hits(f, limit=1)
+    except Exception:  # noqa: BLE001
+        return False
+    return bool(hit) and len(hit[0][2]) >= len(f) - 2
+
+
 def fuzzy_brand(fragment: str) -> tuple[str, str]:
     """Бренд с опечаткой: «rebook» → Reebok, «addidas» → Adidas, «balenciga» → Balenciaga. (бренд, алиас)."""
     f = _n(fragment)
     if len(f.replace(" ", "")) < 4 or f in _STOP:
         return "", ""
+    if _is_model_word(f):
+        return "", ""  # v5.9: «кортез» — модель Nike Cortez, а не опечатка в «кортейз» (Corteiz)
     best = (0.0, "", "")
     lat = _is_lat(f.replace(" ", "").replace("-", "").replace(".", ""))
     for a, canon in _alias_vocab():
@@ -336,10 +354,38 @@ def parse_part(part: str) -> dict:
         if brand:
             q = f"{brand} {q}".strip()
         query_text = re.sub(r"\s+", " ", q).strip()
+    cat_brand, cat_model, cat_band, alt = _catalog_model(raw, brand or "", model)
     return {
         "raw": raw, "brand": brand or "", "brand_text": brand_text, "model": model, "soft": soft, "kind": kind,
         "query": query_text, "fixes": fixes,
+        # v5.9 📚 модель из большой базы: её другие написания тоже засчитываются («геобаскеты» ↔ «Geobasket»)
+        "cat_brand": cat_brand, "cat_model": cat_model, "cat_band": cat_band, "alt": alt,
     }
+
+
+def _catalog_model(raw: str, brand: str, model: list[str]) -> tuple[str, str, list[int], list[str]]:
+    """(бренд, модель, [цена от, до], слова запроса, которые закрывает модель) по справочнику app/catalog."""
+    if not model:
+        return "", "", [], []
+    try:
+        from app import catalog
+
+        hits = []
+        for text in (raw, " ".join(model)):  # запрос как есть и после канонизации («геобаскеты» → «geobasket»)
+            hits = catalog.model_hits(text, brand, limit=1) if brand else catalog.model_hits(text, limit=1)
+            if hits:
+                break
+    except Exception:  # noqa: BLE001 — справочник не должен ломать разбор запроса
+        return "", "", [], []
+    if not hits:
+        return "", "", [], []
+    cb, m, found = hits[0]
+    covered = [c for name in [found, m.name, *m.aliases] for c in tokens(name)]
+    alt = [t for t in model if any(t == c or (len(c) >= 3 and (t.startswith(c) or c.startswith(t))) for c in covered)]
+    if not alt:
+        return "", "", [], []
+    band = [m.lo, m.hi] if m.lo else []
+    return cb, m.name, band, alt
 
 
 def parse_query(query: str) -> list[dict]:
@@ -361,7 +407,13 @@ def describe(query: str, kinds=None) -> dict:
         bits = []
         if p["brand"]:
             bits.append(p["brand"])
-        if p["model"]:
+        elif p.get("cat_brand"):
+            bits.append(f"{p['cat_brand']} (по модели)")
+        if p.get("cat_model"):
+            band = p.get("cat_band") or []
+            price = f", б/у ~{band[0] // 1000}–{band[1] // 1000} тыс. ₽" if len(band) == 2 else ""
+            bits.append(f"модель «{p['cat_model']}»{price}")
+        elif p["model"]:
             bits.append("модель «" + " ".join(p["model"]) + "»")
         if p["kind"]:
             bits.append(kind_label(p["kind"]))
@@ -487,6 +539,15 @@ def match_part(item: dict, p: dict, lot_toks: list[str] | None = None, kind: str
         else:
             miss.append(q)
         i += 1
+    if miss and p.get("cat_model") and any(q in p.get("alt", ()) for q in miss):
+        try:
+            from app import catalog
+
+            if catalog.text_has_model(text, p["cat_brand"], p["cat_model"]):
+                hits += [q for q in miss if q in p["alt"]]
+                miss = [q for q in miss if q not in p["alt"]]
+        except Exception:  # noqa: BLE001
+            pass
     brand_ok = True
     if p["brand"]:
         ib = (item.get("brand") or "").lower()
@@ -581,3 +642,4 @@ def apply(items: list[dict], query: str, kinds=None) -> tuple[list[dict], list[t
 def reset_cache() -> None:
     parse_part.cache_clear()
     _alias_vocab.cache_clear()
+    _is_model_word.cache_clear()

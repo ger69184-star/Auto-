@@ -56,6 +56,7 @@ class Base(unittest.TestCase):
         hunt_ai.clear_cache()
         youla._ATTR_LEVEL["level"] = 0
         youla._CITY_CACHE.clear()
+        youla._GQL_STATE["variant"] = 0
 
     def tearDown(self):
         for p in reversed(self.patches):
@@ -121,7 +122,9 @@ class YoulaFeedTests(Base):
         self.assertTrue(any(a["slug"] == "categories" for a in v["attributes"]))
         self.assertFalse(any(a["slug"] == "categories" for a in youla.graphql_attributes(None, None, 1)))
         self.assertEqual(youla.graphql_attributes(None, None, 2), [])
-        self.assertEqual(youla.graphql_attributes(None, None, 1)[0]["from"], 30000)  # минимум 300 ₽
+        self.assertEqual(youla.graphql_attributes(None, None, 1)[0]["from"], 30000)  # пол по умолчанию (настройка)
+        self.assertEqual(youla.graphql_attributes(0, None, 1), [])  # v5.9: явная «от 0» — без пола
+        self.assertEqual(youla.graphql_attributes(50, None, 1)[0]["from"], 5000)  # и ниже 300 ₽ тоже можно
         self.assertIsNone(youla.build_graphql_body("x")["variables"]["location"])     # вся Россия
         self.assertIn("feed(", b["query"])
 
@@ -157,6 +160,8 @@ class YoulaScanTests(Base):
         wardrobe, empty = fx("search_wardrobe.json"), fx("search_empty_live.json")
 
         def fake(site, url, payload=None, **kw):
+            if payload is None:  # v5.9: REST-лента «недоступна» — проверяем запасной GraphQL-путь
+                raise fetcher.BlockedError("youla: API отказал (HTTP 403)", status_code=403)
             calls.append(payload)
             attrs = (payload or {}).get("variables", {}).get("attributes") or []
             if reject_categories and any(a["slug"] == "categories" for a in attrs):

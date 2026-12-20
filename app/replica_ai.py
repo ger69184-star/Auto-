@@ -319,11 +319,14 @@ def _mixed_script_tokens(text: str) -> list[str]:
 
 def vision_of(listing: dict) -> tuple[dict, dict]:
     """(локальный осмотр фото, вердикт ИИ-зрения) из listing['vision'] (база) или listing['vision_local'] (скан)."""
-    vis = listing.get("vision") if isinstance(listing.get("vision"), dict) else {}
-    loc = vis.get("local") if isinstance(vis.get("local"), dict) else None
+    _v = listing.get("vision")
+    vis: dict = _v if isinstance(_v, dict) else {}
+    _l = vis.get("local")
+    loc: dict | None = _l if isinstance(_l, dict) else None
     if not loc and isinstance(listing.get("vision_local"), dict):
         loc = listing["vision_local"]
-    vai = vis.get("ai") if isinstance(vis.get("ai"), dict) else {}
+    _a = vis.get("ai")
+    vai: dict = _a if isinstance(_a, dict) else {}
     return loc or {}, vai
 
 
@@ -633,7 +636,8 @@ def analyze(
 
     # ---------------- фото ----------------
     catalog = _to_int_or_none(listing.get("catalog_photo"))
-    imgs = listing.get("images") if isinstance(listing.get("images"), list) else []
+    _imgs = listing.get("images")
+    imgs: list = _imgs if isinstance(_imgs, list) else []
     n_loc = int(loc.get("photos") or 0)
     if n_loc >= 2:
         # v4.3: 👁️ осмотрены ВСЕ фото — смотрим на то, как показана вещь, а не на одно первое фото

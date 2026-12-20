@@ -52,7 +52,7 @@ def max_price(cfg: dict | None = None) -> int:
         v = int((cfg or {}).get("blind_max_price") or BLIND_HUNT_MAX_PRICE)
     except (TypeError, ValueError):
         v = BLIND_HUNT_MAX_PRICE
-    return max(500, min(100_000, v))
+    return max(100, min(1_000_000, v))  # v5.9: любая цена — шире прежних 500…100 000
 
 
 def _key(item: dict) -> str:

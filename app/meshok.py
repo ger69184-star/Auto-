@@ -299,6 +299,8 @@ def scan_meshok(
         item_type=item_type,
         strict_junk=cfg.get("strict_junk_filter", True),
         blocked_sellers=cfg.get("blocked_sellers") or [],
+        min_price=min_price,
+        max_price=max_price,
     )
     clean, collapsed = collapse_clones(clean)
     return {

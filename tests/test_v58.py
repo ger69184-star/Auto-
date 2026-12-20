@@ -536,7 +536,7 @@ class TestAudit(unittest.TestCase):
 # ---------------------------------------------------------------------------
 class TestBranches(unittest.TestCase):
     def test_meta(self):
-        self.assertEqual(app_meta.__version__, "5.8.0")
+        self.assertGreaterEqual(tuple(int(x) for x in app_meta.__version__.split(".")), (5, 8, 0))
         self.assertEqual(app_meta.REPO_BRANCH, "main")
         self.assertEqual(app_meta.DOWNLOAD_BRANCH, "arena/937230a2-auto")
         self.assertEqual(app_meta.REPO_ZIP_URL,

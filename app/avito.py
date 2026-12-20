@@ -50,7 +50,14 @@ from app.fetcher import (
     is_genuine_empty_search_html,
     reset_http_session,
 )
-from app.common import collapse_clones, enrich_and_filter, enrich_item, parse_seller_meta, price_from_text
+from app.common import (
+    collapse_clones,
+    enrich_and_filter,
+    enrich_item,
+    parse_seller_meta,
+    price_from_text,
+    search_price_bounds,
+)
 from app.seller_trust import classify_profile_titles, parse_profile_counters
 from app.fetcher import looks_hard_blocked
 from app.matcher import (
@@ -495,10 +502,11 @@ def _build_avito_search_url(
         params.append("cd=1")
     if only_delivery:
         params.append("d=1")
-    eff_min = max(300, int(min_price)) if min_price else 300
-    params.append(f"pmin={eff_min}")
-    if max_price and int(max_price) > 0:
-        params.append(f"pmax={int(max_price)}")
+    lo, hi = search_price_bounds(min_price, max_price)  # v5.9: любая цена, без принудительного «от 300 ₽»
+    if lo:
+        params.append(f"pmin={lo}")
+    if hi:
+        params.append(f"pmax={hi}")
     if query.strip():
         params.append(f"q={quote(query.strip())}")
     if sort_avito == "date":
@@ -1297,6 +1305,8 @@ def scan_avito_pipeline(
             item_type=item_type,
             strict_junk=strict_junk,
             blocked_sellers=blocked_sellers,
+            min_price=min_price,
+            max_price=max_price,
         )
 
     clean_items, junk_filtered = _enrich_and_filter(deduped)

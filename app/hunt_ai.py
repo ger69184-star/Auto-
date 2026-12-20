@@ -97,12 +97,34 @@ def knowledge_text(limit: int = 110) -> str:
     brands = "; ".join(f"{b} {_k(v)}" for b, v in _top_brands(limit))
     folk = "; ".join(f"«{a}» = {b}" for a, b in FOLK_HINTS)
     checks = "; ".join(f"{b}: {t}" for b, t in list(BRAND_CHECKS.items())[:14])
+    try:  # v5.9 📚 большая база: самые ценные модели с ценой б/у (по их силуэту/названию модель узнаёт находку)
+        from app import catalog
+
+        models = catalog.prompt_digest(1800 if limit >= 100 else 700)
+    except Exception:  # noqa: BLE001
+        models = ""
     return (
         f"ЦЕННЫЕ БРЕНДЫ (типичная цена б/у на Авито, ₽): {brands}.\n"
-        f"НАРОДНЫЕ НАЗВАНИЯ: {folk}.\n"
+        + (f"ЦЕННЫЕ МОДЕЛИ (б/у, ₽): {models}.\n" if models else "")
+        + f"НАРОДНЫЕ НАЗВАНИЯ: {folk}.\n"
         f"ПРИЗНАКИ ОРИГИНАЛА: {checks}.\n"
         f"МАСС-МАРКЕТ (не находка): {', '.join(MASS_MARKET)}, noname с рынка."
     )
+
+
+# v5.9 🧠 как думать: короткие правила и примеры — маленькой модели они заметно повышают точность
+REASONING_RULES = (
+    "КАК РЕШАТЬ: 1) бренд — только если видишь логотип/бирку/фирменную деталь или он есть в названии; догадку по "
+    "крою пиши с уверенностью ниже 50. 2) Цена б/у — из справки (база программы, интернет, справочник модели), "
+    "а не из памяти; без данных честно ставь 0. 3) Брать — только если перепродажа минус 10% комиссии заметно выше "
+    "цены лота (выгода от 2000 ₽ и от 50% цены). 4) Признаки подделки: кривой шрифт, дешёвая фурнитура, нет бирок "
+    "состава, цена в разы ниже рынка у нового товара, «под оригинал», «люкс копия» — это мимо. 5) Масс-маркет и "
+    "noname — мимо, даже если похоже на дизайнерскую вещь.\n"
+    "ПРИМЕРЫ: «Куртка Stone Island, патч с компасом, 4500 ₽» + б/у ~15 тыс. → брать (выгода ~9 тыс.). "
+    "«Rick Owens Geobasket, 70000 ₽» + б/у 35–90 тыс. → смотреть (цена рыночная). «Кроссовки Balenciaga Triple S "
+    "новые, 3990 ₽» → мимо (новая вещь люкса за 4 тыс. — почти наверняка реплика). «Худи Zara oversize, 500 ₽» → мимо "
+    "(масс-маркет)."
+)
 
 
 def system_prompt() -> str:
@@ -113,6 +135,7 @@ def system_prompt() -> str:
         "ПРАВИЛА: отвечай только на русском и только JSON без пояснений вокруг. Не выдумывай: не уверен — так и "
         "скажи (низкая уверенность, ответ НЕТ). Масс-маркет и реплики — не находка. Цены — в рублях, целыми числами. "
         "Справку из интернета и из базы программы считай важнее своей памяти, но проверяй здравым смыслом.\n"
+        + REASONING_RULES + "\n"
         + knowledge_text()
     )
 
@@ -144,7 +167,7 @@ def prompt_knowledge(cfg: dict) -> str:
         return ""
     if provider == "ollama" and is_hunter_model(str(cfg.get("vision_ai_model") or "")):
         return ""
-    return "\nСПРАВКА ПРОГРАММЫ:\n" + knowledge_text(45) + "\n"
+    return "\nСПРАВКА ПРОГРАММЫ:\n" + REASONING_RULES + "\n" + knowledge_text(45) + "\n"
 
 
 # ---------------------------------------------------------------------------
@@ -367,6 +390,8 @@ LOOK_PROMPT = (
     "Посмотри на фото вещи из объявления. Определи бренд (по логотипам, биркам, фурнитуре, крою), что это за вещь "
     "и линейку/модель, если узнаёшь. Оцени, стоит ли её брать перекупщику: архив/люкс/редкий стритвир — да, "
     "масс-маркет/реплика/неясно — нет.\n"
+    "Сначала прочитай текст на бирках и логотипах (он важнее силуэта), потом сравни с моделями из справки. "
+    "Не видишь бренда — brand пусто и answer НЕТ; не выдумывай модель, если не узнал её.\n"
     'Верни ТОЛЬКО JSON: {"answer": "ДА" или "НЕТ", "brand": "бренд или пусто", "item": "что за вещь, 1–4 слова", '
     '"model": "линейка/модель или пусто", "style": "стиль 2–5 слов", "confidence": 0-100, '
     '"search_query": "запрос для поиска цены в интернете (бренд + модель/вещь)", "tells": "по каким деталям понял"}'
@@ -374,7 +399,9 @@ LOOK_PROMPT = (
 DECIDE_PROMPT = (
     "Лот: «{title}», цена {price} ₽, площадка {source}.{brand_line}\n"
     "СПРАВКА ИЗ ИНТЕРНЕТА И БАЗЫ ПРОГРАММЫ:\n{dossier}\n"
-    "Оцени сделку для перепродажи. Верни ТОЛЬКО JSON: {{\"verdict\": \"брать\" / \"смотреть\" / \"мимо\", "
+    "Оцени сделку для перепродажи: сравни цену лота с ценой б/у из справки (медиана похожих лотов и б/у из "
+    "интернета точнее справочника, справочник точнее догадки), вычти 10% комиссии, проверь признаки реплики. "
+    "Верни ТОЛЬКО JSON: {{\"verdict\": \"брать\" / \"смотреть\" / \"мимо\", "
     "\"retail_rub\": розничная цена новой или 0, \"resale_rub\": реальная цена продажи б/у на Авито или 0, "
     "\"summary\": \"итог 1–2 предложения\", \"risks\": \"главный риск или пусто\"}}"
 )
@@ -446,10 +473,12 @@ def _what(item: dict, look: dict | None = None) -> str:
     return re.sub(r"^\W+", "", lab).split(" / ")[0] if lab else ""
 
 
-def dossier_text(web: dict, comps: dict, info: str) -> str:
+def dossier_text(web: dict, comps: dict, info: str, catalog_line: str = "") -> str:
     lines = []
     if info:
         lines.append(f"О бренде: {info}")
+    if catalog_line:
+        lines.append(f"Справочник программы: {catalog_line}")
     if web.get("retail"):
         lines.append(f"Розница в интернете: медиана {web['retail']} ₽ (по {web['retail_n']} ценам)")
     if web.get("resale"):
@@ -462,8 +491,23 @@ def dossier_text(web: dict, comps: dict, info: str) -> str:
     return "\n".join(lines) or "интернет и база ничего не дали"
 
 
+def catalog_price(item: dict, brand: str) -> tuple[int, str]:
+    """v5.9 📚 Цена б/у по справочнику: модель из названия/описания → её коридор, иначе ничего (бренд — ниже)."""
+    try:
+        from app import catalog
+
+        text = f"{item.get('title') or ''} {item.get('model_hint') or ''} {str(item.get('description') or '')[:400]}"
+        lo, hi, what = catalog.price_band(brand, text)
+        canon = catalog.resolve_brand(brand) if brand else ""
+    except Exception:  # noqa: BLE001
+        return 0, ""
+    if not lo or not hi or not what or what == canon:
+        return 0, ""  # узнали только бренд — для него есть BRAND_EST_RESALE
+    return catalog.band_mid(lo, hi), f"справочник: {what} б/у {lo}–{hi} ₽"
+
+
 def fallback_prices(item: dict, web: dict, comps: dict, brand: str) -> tuple[int | None, int | None, str]:
-    """Без модели: перепродажа = похожие в базе → б/у из интернета → оценка бренда программы."""
+    """Без модели: перепродажа = похожие в базе → б/у из интернета → модель из справочника → оценка бренда."""
     from app.config import BRAND_EST_RESALE
 
     resale, src = None, ""
@@ -471,9 +515,25 @@ def fallback_prices(item: dict, web: dict, comps: dict, brand: str) -> tuple[int
         resale, src = comps["median"], f"медиана {comps['n']} похожих лотов в базе"
     elif web.get("resale"):
         resale, src = web["resale"], f"медиана {web['resale_n']} цен б/у из интернета"
-    elif brand and BRAND_EST_RESALE.get(brand):
-        resale, src = int(BRAND_EST_RESALE[brand]), "средняя цена бренда в программе"
+    else:
+        cp, csrc = catalog_price(item, brand)
+        if cp:
+            resale, src = cp, csrc
+        elif brand and BRAND_EST_RESALE.get(brand):
+            resale, src = int(BRAND_EST_RESALE[brand]), "средняя цена бренда в программе"
     return web.get("retail"), resale, src
+
+
+def catalog_line(brand: str, item: dict, look: dict | None = None) -> str:
+    """Строка справочника для досье: сегмент, цена б/у бренда/модели, ценные модели, признаки оригинала."""
+    look = look or {}
+    try:
+        from app import catalog
+
+        text = f"{item.get('title') or ''} {look.get('model') or ''} {look.get('item') or ''}"
+        return catalog.knowledge_line(brand, text, models=4)
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 def research(item: dict, look: dict | None = None, use_web: bool = True) -> dict:
@@ -483,6 +543,13 @@ def research(item: dict, look: dict | None = None, use_web: bool = True) -> dict
     look = look or {}
     guess = look.get("brand") or ""
     brand = (item.get("brand") or "").strip() or detect_brand(guess) or guess
+    if not brand:
+        try:  # v5.9 📚 бренд по однозначной модели («Geobasket», «Nuptse») в названии или догадке модели
+            from app import catalog
+
+            brand = catalog.infer_brand(f"{item.get('title') or ''} {look.get('model') or ''}")
+        except Exception:  # noqa: BLE001
+            brand = ""
     what = _what(item, look)
     q_brand, q_what = brand, what
     if look.get("search_query") and brand and brand.lower() in look["search_query"].lower():
@@ -491,7 +558,8 @@ def research(item: dict, look: dict | None = None, use_web: bool = True) -> dict
                                                                      "resale_n": 0, "sources": [], "query": ""}
     info = brand_info(brand) if (use_web and brand) else ""
     comps = similar_local({**item, "brand": brand})
-    return {"brand": brand, "what": what, "web": web, "info": info, "comps": comps}
+    return {"brand": brand, "what": what, "web": web, "info": info, "comps": comps,
+            "catalog": catalog_line(brand, item, look) if brand else ""}
 
 
 def decide(item: dict, rs: dict, cfg: dict, timeout: int = 60) -> dict:
@@ -499,13 +567,14 @@ def decide(item: dict, rs: dict, cfg: dict, timeout: int = 60) -> dict:
     from app import vision_ai
 
     price = int(item.get("price") or 0)
-    retail, resale, src = fallback_prices(item, rs["web"], rs["comps"], rs["brand"])
+    retail, resale, src = fallback_prices({**item, "model_hint": rs.get("what") or ""}, rs["web"], rs["comps"],
+                                          rs["brand"])
     dec = {"verdict": "", "retail": retail or 0, "resale": resale or 0, "summary": "", "risks": "", "by": "цифры"}
     if vision_ai.configured(cfg):
         prompt = DECIDE_PROMPT.format(
             title=str(item.get("title") or "")[:120], price=price or "?", source=item.get("source") or "avito",
             brand_line=f" Бренд: {rs['brand']}." if rs.get("brand") else "",
-            dossier=dossier_text(rs["web"], rs["comps"], rs.get("info") or ""),
+            dossier=dossier_text(rs["web"], rs["comps"], rs.get("info") or "", rs.get("catalog") or ""),
         ) + prompt_knowledge(cfg)
         try:
             md = parse_decision(vision_ai.call_model([], prompt, cfg, timeout=timeout))
@@ -583,7 +652,7 @@ def investigate(item: dict, cfg: dict, photos: int = 3, use_web: bool | None = N
         dec["error"] = err
     sources = [s["url"] for s in (rs["web"].get("sources") or [])][:6]
     return {"look": look, "brand": rs["brand"], "what": rs["what"], "web": rs["web"], "info": rs["info"],
-            "comps": rs["comps"], "decision": dec, "sources": sources, "error": err,
+            "comps": rs["comps"], "catalog": rs.get("catalog") or "", "decision": dec, "sources": sources, "error": err,
             "elapsed_sec": round(time.time() - t0, 1), "at": time.strftime("%Y-%m-%d %H:%M")}
 
 
@@ -595,7 +664,15 @@ def lookup(query: str, cfg: dict | None = None) -> dict:
     q = re.sub(r"\s+", " ", (query or "").strip())[:120]
     if not q:
         return {"ok": False, "error": "Введите бренд и вещь, например «Stone Island куртка»"}
+    from app import catalog
+
     brand = detect_brand(q)
+    if not brand:
+        hit = catalog.find_models(q, limit=1)  # v5.9 📚 «геобаскеты» → Rick Owens Geobasket
+        if hit:
+            brand = hit[0][0]
+            q_full = f"{brand} {hit[0][1].name}"
+            q = q if brand.lower() in q.lower() else q_full
     what = re.sub(re.escape(brand), "", q, flags=re.I).strip() if brand else ""
     if brand:
         for al in sorted({a for a in _aliases_for(brand)}, key=len, reverse=True):
@@ -607,8 +684,13 @@ def lookup(query: str, cfg: dict | None = None) -> dict:
     info = brand_info(brand) if brand else ""
     comps = similar_local(item)
     _, resale, src = fallback_prices(item, web, comps, brand)
+    card = catalog.brand_card(brand) if brand else None
+    band = catalog.price_band(brand, q) if brand else (0, 0, "")
     return {"ok": True, "query": q, "brand": brand, "what": what, "kind": kind, "web": web, "info": info,
             "comps": comps, "resale": resale, "resale_source": src,
+            "catalog": ({"segment": card["segment"], "band": [band[0], band[1]], "band_of": band[2],
+                         "tells": card["tells"],
+                         "models": [m["name"] for m in card["models"]][:12]} if card else None),
             "internet": bool(web.get("sources")) or bool(info)}
 
 
